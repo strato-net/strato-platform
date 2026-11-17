@@ -1,6 +1,6 @@
 cabal-version: 1.22
 
--- This file has been generated from package.yaml by hpack version 0.38.1.
+-- This file has been generated from package.yaml by hpack version 0.39.6.
 --
 -- see: https://github.com/sol/hpack
 
@@ -87,6 +87,31 @@ executable exprs-needed
     , solid-vm-parser
     , solid-vm-static-analysis
     , text
+  default-language: Haskell2010
+
+test-suite caught-failure-fork-check
+  type: exitcode-stdio-1.0
+  main-is: ForkMain.hs
+  other-modules:
+      CaughtFailureForkSpec
+  hs-source-dirs:
+      fork-test
+      tests
+  ghc-options: -O2 -threaded -rtsopts
+  build-depends:
+      base
+    , blockapps-data
+    , common-log
+    , composable-monads-base
+    , hflags
+    , hspec
+    , lens
+    , solid-vm
+    , solid-vm-model
+    , strato-conf
+    , strato-model
+    , text
+    , vm-tools
   default-language: Haskell2010
 
 test-suite solid-vm-native-check
@@ -204,31 +229,6 @@ benchmark codebench
     , solid-vm-model
     , solid-vm-parser
     , solid-vm-static-analysis
-    , strato-model
-    , text
-    , vm-tools
-  default-language: Haskell2010
-
-test-suite caught-failure-fork-check
-  type: exitcode-stdio-1.0
-  main-is: ForkMain.hs
-  other-modules:
-      CaughtFailureForkSpec
-  hs-source-dirs:
-      fork-test
-      tests
-  ghc-options: -O2 -threaded -rtsopts
-  build-depends:
-      base
-    , blockapps-data
-    , common-log
-    , composable-monads-base
-    , hflags
-    , hspec
-    , lens
-    , solid-vm
-    , solid-vm-model
-    , strato-conf
     , strato-model
     , text
     , vm-tools
