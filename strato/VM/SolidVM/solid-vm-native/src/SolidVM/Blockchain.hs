@@ -674,7 +674,7 @@ argsToVals = traverse literalValue
         CC.AddressLiteral _ a -> pure $ SAddress a False
         CC.BoolLiteral _ b -> pure $ SBool b
         CC.HexaLiteral _ s -> pure $ SBytes $ either ((throw . ParseError "hexadecimal argument")) id (B16.decode (DT.encodeUtf8 s))
-        CC.ArrayExpression _ xs -> SArray . V.fromList . map Constant <$> traverse literalValue xs
+        CC.ArrayExpression _ xs -> (\vs -> SArray (maybe undeterminedType typeOfValue (listToMaybe vs)) . V.fromList $ map Constant vs) <$> traverse literalValue xs
         CC.ObjectLiteral _ fields -> SStruct "" . M.map Constant <$> traverse literalValue fields
         _ -> throw (InvalidArguments "transaction argument must be a literal" (unparseExpression expression))
 

@@ -30,13 +30,13 @@ push (SReference apt) _ vals = do
   writeBuiltinVariable @engine (Constant $ SReference lenPath) (SInteger $ fromIntegral (len + 1 :: Int))
   writeBuiltinVariable @engine (Constant $ SReference $ apt `MS.snoc` MS.Index (BC.pack $ show len)) av
   pure $ Constant (SInteger $ fromIntegral (len + 1))
-push (SArray vec) (Just variable) vals | mutable variable = do
+push (SArray t vec) (Just variable) vals | mutable variable = do
   let av = case vals of
              [] -> SNULL
              (a:_) -> a
   newVar <- createVar av
   let newArr = V.snoc vec newVar
-  writeBuiltinVariable @engine variable (SArray newArr)
+  writeBuiltinVariable @engine variable (SArray t newArr)
   pure $ Constant (SInteger $ fromIntegral $ V.length newArr)
   where
     mutable (Variable _) = True

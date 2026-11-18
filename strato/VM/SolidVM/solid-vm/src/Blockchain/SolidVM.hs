@@ -756,12 +756,12 @@ runStatement st@(CC.SimpleStatement (CC.ExpressionStatement ep@(CC.Binary _ "=" 
   pVal <- weakGetVar pVar
 
   case pVal of
-    SArray fs -> do
+    SArray elementT fs -> do
       indVal <- getVar =<< expToVar indExp
       case indVal of
         SIntegral ind -> do
           when ((ind >= toInteger (V.length fs) || 0 > ind)) (throw (InvalidWrite "Cannot assign a value outside the allocated space for an array" (unparseStatement st)))
-          setArrayElement pVar fs (fromIntegral ind) srcVal
+          setArrayElement pVar elementT fs (fromIntegral ind) srcVal
           return Nothing
         _ -> throw (TypeError ("array index value (" ++ (T.unpack (renderValueShallow indVal)) ++ ") is not an integer") (unparseStatement st))
     SMap theMap -> do
@@ -1037,8 +1037,8 @@ runStatement x = throw (UnknownStatement "unknown statement in call to runStatem
 -- the array is not rebuilt, so every name that refers to the array sees it. An
 -- array that was built from plain values has no cells yet and is given them
 -- here, once. Before it, the array is rebuilt around a new cell.
-setArrayElement :: MonadSM m => Variable -> V.Vector Variable -> Int -> Value -> m ()
-setArrayElement array cells slot value = memoryReferenceForkActive >>= \case
+setArrayElement :: MonadSM m => Variable -> SVMType.Type -> V.Vector Variable -> Int -> Value -> m ()
+setArrayElement array elementT cells slot value = memoryReferenceForkActive >>= \case
   False -> rebuild cells
   True -> case plainValue (cells V.! slot) of
     Nothing -> flip setVar value =<< typedElement array (cells V.! slot)
@@ -1046,7 +1046,7 @@ setArrayElement array cells slot value = memoryReferenceForkActive >>= \case
   where
     rebuild from = do
       cell <- liftIO $ Variable <$> newIORef value
-      setVar array . SArray $ from V.// [(slot, cell)]
+      setVar array . SArray elementT $ from V.// [(slot, cell)]
     plainValue (Constant plain) = Just plain
     plainValue (TypedVariable _ var) = plainValue var
     plainValue (Variable _) = Nothing
@@ -1380,11 +1380,11 @@ expToVar' x@(CC.MemberAccess _ expr name) = do
     (SContractItem a _, n) -> evaluateAddressMember a False n
     (SContract _ a, n) -> evaluateAddressMember a True n
     (r@(SReference _), "push") -> return $ Constant $ SPush r Nothing
-    (a@(SArray _), "push") -> return $ Constant $ SPush a (Just var)
+    (a@(SArray _ _), "push") -> return $ Constant $ SPush a (Just var)
     (SNULL, "push") -> case var of
       Constant r -> pure . Constant $ SPush r Nothing
-      _ -> pure . Constant $ SPush (SArray V.empty) (Just var)
-    (SArray theVector, "length") -> return $ Constant $ SInteger $ fromIntegral $ V.length theVector
+      _ -> pure . Constant $ SPush (SArray undeterminedType V.empty) (Just var)
+    (SArray _ theVector, "length") -> return $ Constant $ SInteger $ fromIntegral $ V.length theVector
     (SString s, "length") -> Constant . SInteger . fromIntegral <$> Metered.stringLength (T.pack s)
     (SBytes bs, "length") -> return . Constant . SInteger . fromIntegral $ B.length bs
     (SNULL, "length") -> return . Constant $ SInteger 0
@@ -1407,7 +1407,7 @@ expToVar' x@(CC.IndexAccess _ parent (Just mIndex)) = do
         _ -> pure ()
       val <- getVar var
       case (val, theIndex) of
-        (SArray theVector, SIntegral i) -> do
+        (SArray _ theVector, SIntegral i) -> do
           if i < 0 || i >= fromIntegral (length theVector)
             then throw (IndexOutOfBounds ("index value was " ++ (format i) ++ ", but the array length was " ++ (format $ length theVector)) $ unparseExpression x)
             else typedElement var $ theVector V.! fromIntegral i
@@ -1433,7 +1433,7 @@ expToVar' x@(CC.IndexAccess _ parent (Just mIndex)) = do
             Just (SAddress _ p) -> pure $ Constant $ SAddress 0x0 p
             Just (SStruct n _) -> pure $ Constant $ SStruct n M.empty
             Just (SEnumVal t n _) -> pure $ Constant $ SEnumVal t n 0
-            Just (SArray _) -> pure $ Constant $ SArray mempty
+            Just (SArray t _) -> pure $ Constant $ SArray t mempty
             Just (SContractItem _ n) -> pure $ Constant $ SContractItem 0x0 n
             Just (SMap _) -> pure $ Constant $ SMap M.empty
             _ -> throw (TypeError "Type of Mapping not allowed" (format [(renderValueShallow key, value) | (key, value) <- M.toList theMap]))
@@ -1551,7 +1551,8 @@ expToVar' (CC.ArrayExpression _ exps) = do
         Constant _ -> pure var
   vars <- for exps $ snapshot <=< expToVar
   --  return $ Constant $ SArray (error "array type from array literal not known") $ V.fromList vars
-  return $ Constant $ SArray $ V.fromList vars
+  elementT <- maybe (pure undeterminedType) (fmap typeOfValue . weakGetVar) (listToMaybe vars)
+  return $ Constant $ SArray elementT $ V.fromList vars
 expToVar' expression@(CC.Ternary _ condition expr1 expr2) = do
   inferred <- expressionTypeFor expression
   unsigned <- case inferred of
@@ -1590,7 +1591,7 @@ expToVar' (CC.FunctionCall _ (CC.NewExpression _ (SVMType.Array {SVMType.entry =
       v <- createDefaultValueWith (decrementGas 1) cc ctract t >>= enforceUnsignedType t
       Gas fields <- subtract before . _gasUsed <$> getGasInfo
       Metered.allocate (len * max 1 fields)
-      Constant . SArray . V.fromList <$> traverse (const $ createVar v) [1..len]
+      Constant . SArray t . V.fromList <$> traverse (const $ createVar v) [1..len]
     _ -> throw (ArityMismatch "new array" 1 (length args))
 expToVar' (CC.FunctionCall _ (CC.NewExpression _ (SVMType.UnknownLabel contractName') Nothing) args) = do
   ro <- readOnly <$> getCurrentCallInfo
@@ -1968,12 +1969,12 @@ expToVar' ep@(CC.Binary _ "=" dst@(CC.IndexAccess _ parent (Just indExp)) src) =
   !pVar <- expToVar parent
   !pVal <- weakGetVar pVar
   case pVal of
-    SArray fs -> do
+    SArray elementT fs -> do
       indVal <- getVar =<< expToVar indExp
       case indVal of
         SIntegral ind -> do
           when ((ind >= toInteger (V.length fs) || 0 > ind)) (throw (InvalidWrite "Cannot assign a value outside the allocated space for an array" (unparseExpression ep)))
-          setArrayElement pVar fs (fromIntegral ind) srcVal
+          setArrayElement pVar elementT fs (fromIntegral ind) srcVal
           return $ Constant $ SBool True
         _ -> throw (TypeError ("array index value (" ++ (T.unpack (renderValueShallow indVal)) ++ ") is not an integer") (unparseExpression ep))
     SMap theMap -> do
@@ -2291,7 +2292,7 @@ cryptoInteger :: Value -> Integer
 cryptoInteger = either ((throw . TypeError "getIntVal") . T.unpack . renderValueShallow) id . getIntValEither
 
 intsArray :: [Integer] -> Value
-intsArray = SArray . V.fromList . map (Constant . SInteger)
+intsArray = SArray (SVMType.Int (Just True) Nothing) . V.fromList . map (Constant . SInteger)
 
 poseidonMetered :: MonadSM m => [Value] -> m Value
 poseidonMetered xs = cryptoResult xs $ SInteger <$> CryptoBuiltin.poseidon (map cryptoInteger xs)
@@ -2460,7 +2461,7 @@ callBuiltin "ecMul" [a, b, c] = do
   (x, y) <- CryptoBuiltin.ecMul (cryptoInteger a) (cryptoInteger b) (cryptoInteger c)
   pure . STuple . V.fromList $ Constant <$> [SInteger x, SInteger y]
 callBuiltin "ecPairing" [SVariadic xs] = ecPairingMetered =<< traverse int xs
-callBuiltin "ecPairing" [SArray xs] = ecPairingMetered =<< traverse getInt (V.toList xs)
+callBuiltin "ecPairing" [SArray _ xs] = ecPairingMetered =<< traverse getInt (V.toList xs)
 callBuiltin "ecPairing" xs = ecPairingMetered =<< traverse int xs
 callBuiltin "bls12381G1Add" [SBytes b] = SBytes <$> CryptoBuiltin.bls12381G1Add b
 callBuiltin "bls12381G1Add" [a, b, c, d] = do
@@ -2468,7 +2469,7 @@ callBuiltin "bls12381G1Add" [a, b, c, d] = do
   pure . STuple . V.fromList $ Constant <$> [SInteger x, SInteger y]
 callBuiltin "bls12381G1Msm" [SBytes b] = SBytes <$> CryptoBuiltin.bls12381G1Msm b
 callBuiltin "bls12381G1Msm" [SVariadic xs] = bls12381G1MsmFromInts xs
-callBuiltin "bls12381G1Msm" [SArray xs] = bls12381G1MsmFromInts =<< traverse weakGetVar (V.toList xs)
+callBuiltin "bls12381G1Msm" [SArray _ xs] = bls12381G1MsmFromInts =<< traverse weakGetVar (V.toList xs)
 callBuiltin "bls12381G1Msm" xs = bls12381G1MsmFromInts xs
 callBuiltin "bls12381G2Add" [SBytes b] = SBytes <$> CryptoBuiltin.bls12381G2Add b
 callBuiltin "bls12381G2Add" [a, b, c, d, e, f, g, h] = do
@@ -2478,11 +2479,11 @@ callBuiltin "bls12381G2Add" [a, b, c, d, e, f, g, h] = do
   pure . STuple . V.fromList $ Constant <$> [SInteger x, SInteger y, SInteger z, SInteger w]
 callBuiltin "bls12381G2Msm" [SBytes b] = SBytes <$> CryptoBuiltin.bls12381G2Msm b
 callBuiltin "bls12381G2Msm" [SVariadic xs] = bls12381G2MsmFromInts xs
-callBuiltin "bls12381G2Msm" [SArray xs] = bls12381G2MsmFromInts =<< traverse weakGetVar (V.toList xs)
+callBuiltin "bls12381G2Msm" [SArray _ xs] = bls12381G2MsmFromInts =<< traverse weakGetVar (V.toList xs)
 callBuiltin "bls12381G2Msm" xs = bls12381G2MsmFromInts xs
 callBuiltin "bls12381Pairing" [SBytes b] = SBool <$> CryptoBuiltin.bls12381Pairing b
 callBuiltin "bls12381Pairing" [SVariadic xs] = bls12381PairingFromInts xs
-callBuiltin "bls12381Pairing" [SArray xs] = bls12381PairingFromInts =<< traverse weakGetVar (V.toList xs)
+callBuiltin "bls12381Pairing" [SArray _ xs] = bls12381PairingFromInts =<< traverse weakGetVar (V.toList xs)
 callBuiltin "bls12381Pairing" xs = bls12381PairingFromInts xs
 callBuiltin "bls12381MapFpToG1" [SBytes b] = SBytes <$> CryptoBuiltin.mapFpToG1 b
 callBuiltin "bls12381MapFp2ToG2" [SBytes b] = SBytes <$> CryptoBuiltin.mapFp2ToG2 b
@@ -2491,23 +2492,23 @@ callBuiltin "bls12381HashToCurveG2" [SBytes msg, SBytes dst] = cryptoResult [SBy
 callBuiltin "bls12381DecompressG1" [SBytes b] = SBytes <$> CryptoBuiltin.decompressG1 b
 callBuiltin "bls12381DecompressG2" [SBytes b] = SBytes <$> CryptoBuiltin.decompressG2 b
 callBuiltin "poseidon" [SVariadic xs] = poseidonMetered xs
-callBuiltin "poseidon" [SArray xs] = poseidonMetered =<< traverse weakGetVar (V.toList xs)
+callBuiltin "poseidon" [SArray _ xs] = poseidonMetered =<< traverse weakGetVar (V.toList xs)
 callBuiltin "poseidon" xs = poseidonMetered xs
 callBuiltin "poseidon2" [SVariadic xs] = poseidon2Metered xs
-callBuiltin "poseidon2" [SArray xs] = poseidon2Metered =<< traverse weakGetVar (V.toList xs)
+callBuiltin "poseidon2" [SArray _ xs] = poseidon2Metered =<< traverse weakGetVar (V.toList xs)
 callBuiltin "poseidon2" xs = poseidon2Metered xs
 callBuiltin "poseidon2Compress" [a, b] = SInteger <$> CryptoBuiltin.poseidon2Compress (cryptoInteger a) (cryptoInteger b)
 -- Parametrized Poseidon2 (see Builtins.P2Instance): params select a
 -- registered instance; results come back as a uint256[] of canonical elements.
-callBuiltin "poseidon2Permute" [SBytes p, SArray xs] = poseidon2PermuteMetered p =<< traverse weakGetVar (V.toList xs)
+callBuiltin "poseidon2Permute" [SBytes p, SArray _ xs] = poseidon2PermuteMetered p =<< traverse weakGetVar (V.toList xs)
 callBuiltin "poseidon2Permute" [SBytes p, SVariadic xs] = poseidon2PermuteMetered p xs
 callBuiltin "poseidon2Permute" (SBytes p : xs) = poseidon2PermuteMetered p xs
-callBuiltin "poseidon2Hash" [SBytes p, SArray xs, n] = do
+callBuiltin "poseidon2Hash" [SBytes p, SArray _ xs, n] = do
   ins <- traverse weakGetVar (V.toList xs)
   poseidon2HashMetered p ins =<< int n
 callBuiltin "poseidon2Hash" [SBytes p, SVariadic xs, n] = poseidon2HashMetered p xs =<< int n
 callBuiltin "poseidon2HashBytes" [SBytes p, SBytes d, n] = poseidon2HashBytesMetered p d =<< int n
-callBuiltin "poseidon2gl" [SArray xs] = do
+callBuiltin "poseidon2gl" [SArray _ xs] = do
   ins <- traverse weakGetVar (V.toList xs)
   poseidon2glValues ins
 callBuiltin "poseidon2gl" [SVariadic xs] = poseidon2glValues xs
@@ -2689,8 +2690,8 @@ resolveArgRef src contract cc argType arg = case arg of
               elems <- for [0 .. l' - 1] $ \i ->
                 resolveArgRef src contract cc t' (SReference $ r `MS.snoc` MS.Index (BC.pack $ show i))
               vars <- traverse createVar elems
-              pure . SArray $ V.fromList vars
-            _ -> pure $ SArray V.empty
+              pure . SArray t' $ V.fromList vars
+            _ -> pure $ SArray t' V.empty
         SVMType.Struct _ s -> do
           case (M.lookup s $ contract ^. CC.structs) <|> (M.lookup s $ cc ^. CC.flStructs) of
             Just defs -> do
@@ -2711,11 +2712,11 @@ resolveArgRef src contract cc argType arg = case arg of
             Nothing -> pure arg
         _ -> createDefaultValueWith (decrementGas 1) cc contract argType
       v' -> pure v'
-  SArray vs ->
+  SArray elementT vs ->
     let t' = case argType of
                SVMType.Array t'' _ -> t''
                _ -> argType
-     in SArray <$> traverse (fmap Constant . resolveArgRef src contract cc t' <=< weakGetVar) vs
+     in SArray elementT <$> traverse (fmap Constant . resolveArgRef src contract cc t' <=< weakGetVar) vs
   SMap m ->
     let t' = case argType of
                SVMType.Mapping _ _ t'' _ _ -> t''
@@ -2953,10 +2954,10 @@ runTheCallWithVars address' codeAddr contract' funcName hsh cc theFunction argVa
         -- Only if: 1) fork is enabled, AND 2) location is Memory (or no location for backward compat)
         Just var | passByRefEnabled -> case (v, mLoc) of
           -- Explicitly marked as memory - pass by reference for arrays/structs
-          (SArray _, Just CC.Memory) -> pure var
+          (SArray _ _, Just CC.Memory) -> pure var
           (SStruct _ _, Just CC.Memory) -> pure var
           -- No location annotation - use type-based heuristic (backward compat after fork)
-          (SArray _, Nothing) -> pure var
+          (SArray _ _, Nothing) -> pure var
           (SStruct _ _, Nothing) -> pure var
           -- Explicitly marked as storage or calldata, or other types - pass by value
           _ -> liftIO $ fmap Variable $ newIORef v
@@ -3528,15 +3529,15 @@ validateFunctionArguments cc contract' func argVals = mapM_ chargeInnerAggregate
             then pure . Just $ SStruct u x
             else pure Nothing
         (SContract r x, SVMType.UnknownLabel u) -> pure . bool Nothing (Just $ SContract r x) $ r == u
-        (SArray vs, SVMType.Array y ml) ->
+        (SArray _ vs, SVMType.Array y ml) ->
           if (Just $ V.length vs) `SVMType.maybeEq` (fromIntegral <$> ml)
-            then fmap SArray . sequence <$> traverse (fmap (fmap Constant) . marshalValue . (y,) <=< getVar) vs
+            then fmap (SArray y) . sequence <$> traverse (fmap (fmap Constant) . marshalValue . (y,) <=< getVar) vs
             else pure Nothing
-        (SArray vs, SVMType.Variadic) -> Just . SVariadic . V.toList <$> traverse getVar vs
+        (SArray _ vs, SVMType.Variadic) -> Just . SVariadic . V.toList <$> traverse getVar vs
         (SVariadic x, SVMType.Variadic) -> pure . Just $ SVariadic x
         (SVariadic vs, SVMType.Array y ml) ->
           if (Just $ length vs) `SVMType.maybeEq` (fromIntegral <$> ml)
-            then fmap (SArray . V.fromList . map Constant) . sequence <$> traverse (marshalValue . (y,)) vs
+            then fmap (SArray y . V.fromList . map Constant) . sequence <$> traverse (marshalValue . (y,)) vs
             else pure Nothing
         (r@(SReference _), _) -> pure $ Just r
         (SNULL, t') -> Just <$> createDefaultValueWith (decrementGas 1) cc contract' t'
@@ -3546,7 +3547,7 @@ validateFunctionArguments cc contract' func argVals = mapM_ chargeInnerAggregate
         let go [(_, CC.IndexedType _ SVMType.Variadic _)] [SVariadic args] = pure $ Just [(SVMType.Variadic, SVariadic args)]
             go [(_, CC.IndexedType _ SVMType.Variadic _)] args = pure $ Just [(SVMType.Variadic, SVariadic args)]
             go nts [SVariadic args] = go nts args
-            go nts@(_:_:_) [SArray args] = go nts . V.toList =<< traverse getVar args
+            go nts@(_:_:_) [SArray _ args] = go nts . V.toList =<< traverse getVar args
             go ((_, CC.IndexedType _ t _):nts) (v:args) = (((t, v):) <$>) <$> go nts args
             go [] [] = pure $ Just []
             go _ _ = pure Nothing

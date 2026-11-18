@@ -18,7 +18,7 @@ import qualified Data.Set as S
 import qualified Data.Vector as V
 import SolidVM.Model.Event (Event (..))
 import SolidVM.Model.TypedArg
-import SolidVM.Model.Value (Value (..), Variable (..))
+import SolidVM.Model.Value (Value (..), Variable (..), undeterminedType)
 import Test.Hspec
 
 testAddr :: Address
@@ -107,7 +107,7 @@ spec = do
     it "converts SArray of primitives to TAArray (reading IORefs)" $ do
       ref1 <- newIORef (SInteger 1)
       ref2 <- newIORef (SInteger 2)
-      let arr = SArray (V.fromList [Variable ref1, Variable ref2])
+      let arr = SArray undeterminedType (V.fromList [Variable ref1, Variable ref2])
       valueToTypedArg arr `shouldReturn` Just (TAArray [TAInt 1, TAInt 2])
 
     it "converts SStruct to TAStruct (canonically ordered by field name)" $ do
@@ -163,7 +163,7 @@ spec = do
     it "event with array arg is recovered through IORef deref" $ do
       ref1 <- newIORef (SInteger 11)
       ref2 <- newIORef (SInteger 22)
-      let arrVal = SArray (V.fromList [Variable ref1, Variable ref2])
+      let arrVal = SArray undeterminedType (V.fromList [Variable ref1, Variable ref2])
           ev =
             Event
               { evTxHash = zeroHash,

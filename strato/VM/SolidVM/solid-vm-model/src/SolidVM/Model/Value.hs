@@ -11,6 +11,8 @@
 module SolidVM.Model.Value
   ( Variable (..),
     Value (.., SIntegral),
+    undeterminedType,
+    typeOfValue,
     unsignedInteger,
     integerResult,
     coerceUnsignedValue,
@@ -109,7 +111,7 @@ data Value
   | SStructDef SolidString
   | SStruct SolidString (Map SolidString Variable)
   | STuple (Vector Variable)
-  | SArray (Vector Variable)
+  | SArray SVMType.Type (Vector Variable) -- ^ the element type and the elements
   | SMap (Map Value Variable)
   | SFunction SolidString (Maybe CC.Contract) -- Nothing means it's a builtin function
   | SBuiltinVariable SolidString
@@ -146,6 +148,27 @@ pattern SIntegral n <- (integerValue -> Just n) where
   SIntegral n = SInteger n
 
 {-# COMPLETE SIntegral, SDecimal, SString, SBool, SAddress, SUserDefined, SEnum, SEnumVal, SStructDef, SStruct, STuple, SArray, SMap, SFunction, SBuiltinVariable, SSetterGetter, SContractDef, SContractItem, SContract, SContractFunction, SPush, SNULL, SReference, SHexDecodeAndTrim, SStringConcat, SDeferredConstant, SAddressToAscii, SBreak, SContinue, SBytes, SVariadic #-}
+
+-- | The type recorded where none is at hand: an array read back from JSON or
+-- the binary form, or written as an empty literal.
+undeterminedType :: SVMType.Type
+undeterminedType = SVMType.Variadic
+
+-- | The type of a value.
+typeOfValue :: Value -> SVMType.Type
+typeOfValue value = case value of
+  SInteger _ -> SVMType.Int (Just True) Nothing
+  SUnsigned _ -> SVMType.Int (Just False) Nothing
+  SDecimal _ -> SVMType.Decimal
+  SString _ -> SVMType.String Nothing
+  SBytes _ -> SVMType.Bytes Nothing Nothing
+  SBool _ -> SVMType.Bool
+  SAddress _ payable -> SVMType.Address payable
+  SContract name _ -> SVMType.Contract name
+  SStruct name _ -> SVMType.UnknownLabel name
+  SEnumVal name _ _ -> SVMType.UnknownLabel name
+  SArray element _ -> SVMType.Array element Nothing
+  _ -> undeterminedType
 
 integerValue :: Value -> Maybe Integer
 integerValue (SInteger n) = Just n
@@ -203,7 +226,7 @@ toNull (SAddress 0 _) = SNULL
 toNull (SContract _ 0) = SNULL
 toNull (SEnumVal _ _ 0) = SNULL
 toNull (SBytes bs) | B.null bs = SNULL
-toNull (SArray vs) | V.null vs = SNULL
+toNull (SArray _ vs) | V.null vs = SNULL
 toNull v = v
 
 instance Eq Value where
@@ -259,7 +282,7 @@ rlpEncodeValue (SAddress a _) = rlpEncode a
 rlpEncodeValue (SEnumVal _ _ i) = rlpEncode i
 rlpEncodeValue (SStruct _ m) = RLPArray $ rlpEncodeVariable . snd <$> M.toList m
 rlpEncodeValue (STuple v) = RLPArray $ rlpEncodeVariable <$> V.toList v
-rlpEncodeValue (SArray v) = RLPArray $ rlpEncodeVariable <$> V.toList v
+rlpEncodeValue (SArray _ v) = RLPArray $ rlpEncodeVariable <$> V.toList v
 rlpEncodeValue (SVariadic vs) = rlpEncodeValues vs
 rlpEncodeValue (SContract _ a) = rlpEncode a
 rlpEncodeValue (SUserDefined _ _ v) = rlpEncodeValue v
@@ -293,7 +316,7 @@ rlpLegacyValue :: Value -> Value
 rlpLegacyValue = \case
   SStruct n m -> SStruct n $ legacyVar <$> m
   STuple v -> STuple $ legacyVar <$> v
-  SArray v -> SArray $ legacyVar <$> v
+  SArray t v -> SArray t $ legacyVar <$> v
   SVariadic vs -> SVariadic $ rlpLegacyValue <$> vs
   v@SNULL -> v
   v@SReference{} -> v
@@ -355,7 +378,7 @@ coerceUnsignedValue ct cc t value = case (t, value) of
   (SVMType.Int (Just False) _, SReference _) -> pure value
   (SVMType.Int (Just False) _, _) -> throw (TypeError "expected unsigned integer" (show value))
   (SVMType.Int _ _, SUnsigned n) -> pure (SInteger $ toInteger n)
-  (SVMType.Array element _, SArray items) -> SArray <$> traverse (typed element) items
+  (SVMType.Array element _, SArray _ items) -> SArray element <$> traverse (typed element) items
   (SVMType.Mapping _ _ element _ _, SMap items) -> SMap <$> traverse (typed element) items
   (SVMType.UserDefined _ actual, _) -> coerceUnsignedValue ct cc actual value
   (SVMType.Struct _ name, _) -> coerceUnsignedValue ct cc (SVMType.UnknownLabel name) value
@@ -393,14 +416,14 @@ createVar :: MonadIO m => Value -> m Variable
 createVar val = createVar' =<< case val of
   SStruct n m -> SStruct n <$> traverse toVar m
   STuple vs -> STuple <$> traverse toVar vs
-  SArray vs -> SArray <$> traverse toVar vs
+  SArray t vs -> SArray t <$> traverse toVar vs
   SMap m -> SMap <$> traverse toVar m
   SPush v mv -> SPush v <$> traverse toVar mv
   _ -> pure val
 
 --TODO- defaultValue is deprecated, will be removed...  Instead use createDefaultValue
 defaultValue :: CC.Contract -> SVMType.Type -> Value
-defaultValue _ (SVMType.Array _ _) = SArray V.empty
+defaultValue _ (SVMType.Array element _) = SArray element V.empty
 defaultValue _ (SVMType.Mapping _ _ _ _ _) = SMap M.empty
 defaultValue _ (SVMType.Int _ _) = SInteger 0
 defaultValue _ SVMType.Bool = SBool False
@@ -444,7 +467,7 @@ createDefaultValueWith ::
   CC.Contract ->
   SVMType.Type ->
   m Value
-createDefaultValueWith _ _ _ (SVMType.Array _ _) = return $ SArray V.empty
+createDefaultValueWith _ _ _ (SVMType.Array element _) = return $ SArray element V.empty
 createDefaultValueWith _ _ _ (SVMType.Mapping _ _ _ _ _) = return $ SMap M.empty
 createDefaultValueWith _ _ _ (SVMType.Int _ _) = return $ SInteger 0
 createDefaultValueWith _ _ _ SVMType.Bool = return $ SBool False
@@ -510,7 +533,7 @@ valueTypeName (SEnumVal n _ _) = "EnumVal(" ++ show n ++ ")"
 valueTypeName (SStructDef n) = "StructDef(" ++ show n ++ ")"
 valueTypeName (SStruct n _) = "Struct(" ++ show n ++ ")"
 valueTypeName (STuple _) = "Tuple"
-valueTypeName (SArray _) = "Array"
+valueTypeName (SArray _ _) = "Array"
 valueTypeName (SMap _) = "Map"
 valueTypeName (SFunction n _) = "Function(" ++ show n ++ ")"
 valueTypeName (SBuiltinVariable n) = "BuiltinVariable(" ++ show n ++ ")"
@@ -562,7 +585,7 @@ forceLoadVar = forceLoadVal <=< weakGetVar
         forceLoadVal v = case v of
           SStruct n m -> SStruct n . fmap Constant <$> traverse forceLoadVar m
           STuple vs -> STuple . fmap Constant <$> traverse forceLoadVar vs
-          SArray vs -> SArray . fmap Constant <$> traverse forceLoadVar vs
+          SArray t vs -> SArray t . fmap Constant <$> traverse forceLoadVar vs
           SMap m -> SMap . fmap Constant <$> traverse forceLoadVar m
           _ -> pure v
 
@@ -578,7 +601,7 @@ renderValueShallow = \case
   SEnumVal enumName valName _ -> labelToText enumName <> "." <> labelToText valName
   SStruct sname _ -> "<struct " <> labelToText sname <> ">"
   STuple _ -> "<tuple>"
-  SArray _ -> "<array>"
+  SArray _ _ -> "<array>"
   SMap _ -> "<mapping>"
   v -> T.take 100 . T.pack $ show v
 
@@ -595,7 +618,7 @@ renderValue = go False
     go _ (SEnumVal tn vn _) = labelToText tn <> "." <> labelToText vn
     go b (SAddress a _) = T.pack . bool id show b $ show a
     go _ (STuple v) = "[" <> T.intercalate ", " (map (go True . getConst) (V.toList v)) <> "]"
-    go _ (SArray v) = "[" <> T.intercalate ", " (map (go True . getConst) (V.toList v)) <> "]"
+    go _ (SArray _ v) = "[" <> T.intercalate ", " (map (go True . getConst) (V.toList v)) <> "]"
     go _ (SStruct name m) =
       labelToText name <> "{"
         <> T.intercalate ", " [T.pack (show (labelToString n)) <> ": " <> go True (getConst var) | (n, var) <- M.toList m]
@@ -626,7 +649,7 @@ instance ToJSON Value where
   toJSON (SEnumVal tn vn vi) = object ["t" .= ("enum" :: String), "tn" .= tn, "vn" .= vn, "vi" .= vi]
   toJSON (SStruct n vs) = object ["t" .= ("struct" :: String), "n" .= n, "v" .= M.map toJSON vs]
   toJSON (STuple items) = object ["t" .= ("tup" :: String), "v" .= map toJSON (V.toList items)]
-  toJSON (SArray items) = object ["t" .= ("arr" :: String), "v" .= map toJSON (V.toList items)]
+  toJSON (SArray _ items) = object ["t" .= ("arr" :: String), "v" .= map toJSON (V.toList items)]
   toJSON (SContract n a) = object ["t" .= ("contract" :: String), "n" .= n, "v" .= show a]
   toJSON SNULL = toJSON ()
   toJSON (SBytes bs) = object ["t" .= ("bytes" :: String), "v" .= BC.unpack (B16.encode bs)]
@@ -644,7 +667,7 @@ instance FromJSON Value where
       "enum" -> SEnumVal <$> o .: "tn" <*> o .: "vn" <*> o .: "vi"
       "struct" -> SStruct <$> o .: "n" <*> o .: "v"
       "tup" -> STuple . V.fromList <$> o .: "v"
-      "arr" -> SArray . V.fromList <$> o .: "v"
+      "arr" -> SArray undeterminedType . V.fromList <$> o .: "v"
       "contract" -> SContract <$> o .: "n" <*> (read <$> o .: "v")
       "bytes" -> do
         hex <- o .: "v"
@@ -669,7 +692,7 @@ instance Binary.Binary Value where
     SEnumVal tn vn vi -> tag 5 >> Binary.put tn >> Binary.put vn >> Binary.put vi
     SStruct n vs -> tag 6 >> Binary.put n >> Binary.put (M.map snapshot vs)
     STuple items -> tag 7 >> Binary.put (map snapshot (V.toList items))
-    SArray items -> tag 8 >> Binary.put (map snapshot (V.toList items))
+    SArray _ items -> tag 8 >> Binary.put (map snapshot (V.toList items))
     SContract n a -> tag 9 >> Binary.put n >> Binary.put a
     SBytes bs -> tag 10 >> Binary.put bs
     _ -> tag 11
@@ -690,7 +713,7 @@ instance Binary.Binary Value where
       5 -> SEnumVal <$> Binary.get <*> Binary.get <*> Binary.get
       6 -> SStruct <$> Binary.get <*> (M.map Constant <$> Binary.get)
       7 -> STuple . V.fromList . map Constant <$> Binary.get
-      8 -> SArray . V.fromList . map Constant <$> Binary.get
+      8 -> SArray undeterminedType . V.fromList . map Constant <$> Binary.get
       9 -> SContract <$> Binary.get <*> Binary.get
       10 -> SBytes <$> Binary.get
       11 -> pure SNULL

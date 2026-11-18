@@ -228,7 +228,7 @@ spec = do
         value -> expectationFailure $ show value
     it "dereferences mutable array elements for standard and packed encoding" $ do
       element <- createVar $ SInteger 7
-      let array = SArray $ V.singleton element
+      let array = SArray undeterminedType $ V.singleton element
       Values.abiEncode [array] `shouldReturn` ABI.encodeUint256 32 <> ABI.encodeUint256 1 <> ABI.encodeUint256 7
       Values.abiEncodePacked [array] `shouldReturn` ABI.encodeUint256 7
     it "preserves head offsets, byte lengths, and right padding" $ do

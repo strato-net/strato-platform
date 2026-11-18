@@ -1244,7 +1244,7 @@ rlpForkValues vs = do
   pure $ if forked then vs' else rlpLegacyValue <$> vs'
   where
     readCells value = case value of
-      SArray cells -> SArray <$> traverse readCell cells
+      SArray t cells -> SArray t <$> traverse readCell cells
       STuple cells -> STuple <$> traverse readCell cells
       SStruct name fields -> SStruct name <$> traverse readCell fields
       SMap entries -> SMap <$> traverse readCell entries

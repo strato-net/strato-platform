@@ -20,7 +20,7 @@ variadic values = invoke (32 * fromIntegral (length values)) (pure (Original.var
 push :: forall engine m. (MonadBuiltinGas m, MonadValueOperations engine m) => Value -> Maybe Variable -> ValList -> m Variable
 push array variable values = mapM_ chargeCopy values >> memoryPush (memoryLength array) >> Original.push @engine array variable values
   where
-    memoryLength (SArray elements) = V.length elements
+    memoryLength (SArray _ elements) = V.length elements
     memoryLength _ = 0
 stringConcat :: MonadBuiltinGas m => [String] -> m String
 stringConcat values = chargeOperation (fromIntegral (sum (map length values))) >> pure (Original.stringConcat values)

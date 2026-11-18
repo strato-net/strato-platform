@@ -101,7 +101,7 @@ valueToTypedArg v = case v of
   SString s -> pure $ Just (TAString s)
   SBytes b -> pure $ Just (TABytes b)
   SEnumVal _ _ w32 -> pure $ Just (TAInt (fromIntegral w32))
-  SArray vec -> do
+  SArray _ vec -> do
     args <- traverse variableToTypedArg (V.toList vec)
     pure $ Just $ TAArray (catMaybes args)
   STuple vec -> do
