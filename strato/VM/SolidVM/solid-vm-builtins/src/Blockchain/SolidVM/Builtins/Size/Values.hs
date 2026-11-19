@@ -43,7 +43,7 @@ chargeNested = \case
   SStruct _ fields -> mapM_ element fields
   SArray _ values -> mapM_ element values
   STuple values -> mapM_ element values
-  SMap entries -> mapM_ element entries
+  SMap _ _ entries -> mapM_ element entries
   SVariadic values -> mapM_ chargeNested values
   SUserDefined _ _ value -> chargeNested value
   _ -> pure ()
@@ -67,7 +67,7 @@ chargeInnerAggregates = \case
   SStruct _ fields -> mapM_ element fields
   SArray _ values -> mapM_ element values
   STuple values -> mapM_ element values
-  SMap entries -> mapM_ element entries
+  SMap _ _ entries -> mapM_ element entries
   _ -> pure ()
   where
     element variable = do

@@ -110,7 +110,7 @@ toBasic currentBlockNum = \case
 
 setVar :: MonadSM m => Variable -> Value -> m ()
 setVar (Constant dst) src = setVal dst src
-setVar (Variable var) val = Metered.localWrite >> (liftIO . writeIORef var =<< memoryValue val)
+setVar (Variable _ var) val = Metered.localWrite >> (liftIO . writeIORef var =<< memoryValue val)
 setVar (TypedVariable t var) val = enforceUnsignedType t val >>= setVar var
 
 -- | A value as memory holds it. An array built from plain values is given a
@@ -126,10 +126,10 @@ memoryValue value = case value of
   where
     plain (Constant _) = True
     plain (TypedVariable _ var) = plain var
-    plain (Variable _) = False
+    plain (Variable _ _) = False
     plainValue (TypedVariable _ var) = plainValue var
     plainValue (Constant v) = pure v
-    plainValue (Variable ref) = liftIO (readIORef ref)
+    plainValue (Variable _ ref) = liftIO (readIORef ref)
 
 assignmentValue :: MonadSM m => Variable -> Value -> m Variable
 assignmentValue destination original = case original of
@@ -315,7 +315,7 @@ getVar (Constant (STuple vct)) = do
       )
       vct
   return $ STuple resolved
-getVar (Constant (SMap mp)) = do
+getVar (Constant (SMap keyT valueT mp)) = do
   resolved <-
     mapM
       ( \var -> do
@@ -323,17 +323,17 @@ getVar (Constant (SMap mp)) = do
           return $ Constant v
       )
       mp
-  return $ SMap resolved
+  return $ SMap keyT valueT resolved
 getVar (Constant (SPush v (Just var))) = do
   resolved <- getVar var
   return $ SPush v (Just $ Constant resolved)
 getVar (Constant v) = return v
-getVar (Variable v) = liftIO $ readIORef v
+getVar (Variable _ v) = liftIO $ readIORef v
 getVar (TypedVariable t v) = do
   value <- getVar v
   case value of
     SArray _ _ -> pure value
-    SMap _ -> pure value
+    SMap _ _ _ -> pure value
     SStruct _ _ -> pure value
     _ -> enforceUnsignedType t value
 
@@ -352,7 +352,7 @@ forceValueWith load = \case
   SStruct n m -> SStruct n <$> traverse forceVar m
   STuple vs -> STuple <$> traverse forceVar vs
   SArray t vs -> SArray t <$> traverse forceVar vs
-  SMap m -> SMap <$> traverse forceVar m
+  SMap k v m -> SMap k v <$> traverse forceVar m
   v -> pure v
   where
     forceVar var = Constant <$> (load var >>= forceValueWith load)

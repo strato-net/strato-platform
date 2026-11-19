@@ -764,14 +764,14 @@ runStatement st@(CC.SimpleStatement (CC.ExpressionStatement ep@(CC.Binary _ "=" 
           setArrayElement pVar elementT fs (fromIntegral ind) srcVal
           return Nothing
         _ -> throw (TypeError ("array index value (" ++ (T.unpack (renderValueShallow indVal)) ++ ") is not an integer") (unparseStatement st))
-    SMap theMap -> do
+    SMap keyT valueT theMap -> do
       theIndex <- getVar =<< expToVar indExp
       case pVar of
         TypedVariable (SVMType.Mapping _ keyType _ _ _) _ -> void $ enforceUnsignedType keyType theIndex
         _ -> pure ()
-      cell <- liftIO $ Variable <$> newIORef srcVal
+      cell <- liftIO $ Variable valueT <$> newIORef srcVal
       let newMap = M.insert theIndex cell theMap
-      setVar pVar (SMap newMap)
+      setVar pVar (SMap keyT valueT newMap)
       return Nothing
     SBytes bs -> do
       indVal <- getVar =<< expToVar indExp
@@ -1045,11 +1045,11 @@ setArrayElement array elementT cells slot value = memoryReferenceForkActive >>= 
     Just _ -> rebuild =<< for cells (\cell -> maybe (pure cell) createVar (plainValue cell))
   where
     rebuild from = do
-      cell <- liftIO $ Variable <$> newIORef value
+      cell <- liftIO $ Variable elementT <$> newIORef value
       setVar array . SArray elementT $ from V.// [(slot, cell)]
     plainValue (Constant plain) = Just plain
     plainValue (TypedVariable _ var) = plainValue var
-    plainValue (Variable _) = Nothing
+    plainValue (Variable _ _) = Nothing
 
 while :: MonadSM m => m Bool -> m (Maybe Value) -> m (Maybe Value)
 while condition code = do
@@ -1417,7 +1417,7 @@ expToVar' x@(CC.IndexAccess _ parent (Just mIndex)) = do
         (SVariadic theList, SIntegral i) -> case theList !? fromInteger i of
           Just v -> pure $ Constant v
           Nothing -> throw (IndexOutOfBounds ("index out of range: " ++ (format i)) $ unparseExpression x)
-        (SMap theMap, _) -> case theMap M.!? theIndex of
+        (SMap _ _ theMap, _) -> case theMap M.!? theIndex of
           Just v -> typedElement var v
           Nothing | TypedVariable (SVMType.Mapping _ _ valueType _ _) _ <- var -> do
             contract <- getCurrentContract
@@ -1435,7 +1435,7 @@ expToVar' x@(CC.IndexAccess _ parent (Just mIndex)) = do
             Just (SEnumVal t n _) -> pure $ Constant $ SEnumVal t n 0
             Just (SArray t _) -> pure $ Constant $ SArray t mempty
             Just (SContractItem _ n) -> pure $ Constant $ SContractItem 0x0 n
-            Just (SMap _) -> pure $ Constant $ SMap M.empty
+            Just (SMap k v _) -> pure $ Constant $ SMap k v M.empty
             _ -> throw (TypeError "Type of Mapping not allowed" (format [(renderValueShallow key, value) | (key, value) <- M.toList theMap]))
         (SReference _, _) -> Constant . SReference <$> expToPath x
         _ -> throw (TypeError "unsupported types for index access" $ format (renderValueShallow val, renderValueShallow theIndex, T.pack (unparseExpression x)))
@@ -1546,7 +1546,7 @@ expToVar' (CC.TupleExpression _ exps) = do
 expToVar' (CC.ArrayExpression _ exps) = do
   -- an element holds the value its variable had here, not the variable's cell
   let snapshot var = case var of
-        Variable cell -> Constant <$> liftIO (readIORef cell)
+        Variable _ cell -> Constant <$> liftIO (readIORef cell)
         TypedVariable t inner -> TypedVariable t <$> snapshot inner
         Constant _ -> pure var
   vars <- for exps $ snapshot <=< expToVar
@@ -1977,14 +1977,14 @@ expToVar' ep@(CC.Binary _ "=" dst@(CC.IndexAccess _ parent (Just indExp)) src) =
           setArrayElement pVar elementT fs (fromIntegral ind) srcVal
           return $ Constant $ SBool True
         _ -> throw (TypeError ("array index value (" ++ (T.unpack (renderValueShallow indVal)) ++ ") is not an integer") (unparseExpression ep))
-    SMap theMap -> do
+    SMap keyT valueT theMap -> do
       theIndex <- getVar =<< expToVar indExp
       case pVar of
         TypedVariable (SVMType.Mapping _ keyType _ _ _) _ -> void $ enforceUnsignedType keyType theIndex
         _ -> pure ()
-      cell <- liftIO $ Variable <$> newIORef srcVal
+      cell <- liftIO $ Variable valueT <$> newIORef srcVal
       let newMap = M.insert theIndex cell theMap
-      setVar pVar (SMap newMap)
+      setVar pVar (SMap keyT valueT newMap)
       return $ Constant $ SBool True
     SBytes bs -> do
       indVal <- getVar =<< expToVar indExp
@@ -2717,11 +2717,11 @@ resolveArgRef src contract cc argType arg = case arg of
                SVMType.Array t'' _ -> t''
                _ -> argType
      in SArray elementT <$> traverse (fmap Constant . resolveArgRef src contract cc t' <=< weakGetVar) vs
-  SMap m ->
+  SMap keyT valueT m ->
     let t' = case argType of
                SVMType.Mapping _ _ t'' _ _ -> t''
                _ -> argType
-     in SMap <$> traverse (fmap Constant . resolveArgRef src contract cc t' <=< weakGetVar) m
+     in SMap keyT valueT <$> traverse (fmap Constant . resolveArgRef src contract cc t' <=< weakGetVar) m
   SStruct n vs -> SStruct n <$> traverse (fmap Constant . resolveArgRef src contract cc argType <=< weakGetVar) vs
   _ -> pure arg
 
@@ -2744,7 +2744,7 @@ addLocalVariable :: MonadSM m => SolidString -> Value -> m ()
 addLocalVariable name value = do
   Metered.localWrite
   --  initializeStorage (AddressedPath (Left LocalVar) . MS.singleton $ BC.pack name) value
-  newVariable <- liftIO . fmap Variable . newIORef =<< memoryValue value
+  newVariable <- liftIO . fmap (Variable (typeOfValue value)) . newIORef =<< memoryValue value
   addLocalBinding name newVariable
 
 addLocalBinding :: MonadSM m => SolidString -> Variable -> m ()
@@ -2766,7 +2766,7 @@ addTypedLocalVariable :: MonadSM m => SVMType.Type -> SolidString -> Value -> m 
 addTypedLocalVariable typ name value = do
   Metered.localWrite
   checked <- memoryValue =<< enforceUnsignedType typ value
-  var <- liftIO $ fmap Variable $ newIORef checked
+  var <- liftIO $ fmap (Variable typ) $ newIORef checked
   typed <- typedVariable typ var
   addLocalBinding name typed
 
@@ -2960,9 +2960,9 @@ runTheCallWithVars address' codeAddr contract' funcName hsh cc theFunction argVa
           (SArray _ _, Nothing) -> pure var
           (SStruct _ _, Nothing) -> pure var
           -- Explicitly marked as storage or calldata, or other types - pass by value
-          _ -> liftIO $ fmap Variable $ newIORef v
+          _ -> liftIO $ fmap (Variable typ) $ newIORef v
         -- Pre-fork or no Variable provided, create new IORef (pass by value)
-        _ -> liftIO $ fmap Variable $ newIORef v
+        _ -> liftIO $ fmap (Variable typ) $ newIORef v
       typed <- typedVariable typ newVar
       return (n, typed)
   let args = [(fromMaybe "" n, v) | (n, _, v) <- argsWithLoc]

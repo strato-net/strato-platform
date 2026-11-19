@@ -88,11 +88,11 @@ resolveArgRef src contract cc argType arg = case arg of
                SVMType.Array t'' _ -> t''
                _ -> argType
      in SArray elementT <$> traverse (fmap Constant . resolveArgRef src contract cc t' <=< weakGetVar) vs
-  SMap m ->
+  SMap keyT valueT m ->
     let t' = case argType of
                SVMType.Mapping _ _ t'' _ _ -> t''
                _ -> argType
-     in SMap <$> traverse (fmap Constant . resolveArgRef src contract cc t' <=< weakGetVar) m
+     in SMap keyT valueT <$> traverse (fmap Constant . resolveArgRef src contract cc t' <=< weakGetVar) m
   SStruct n vs -> SStruct n <$> traverse (fmap Constant . resolveArgRef src contract cc argType <=< weakGetVar) vs
   _ -> pure arg
 

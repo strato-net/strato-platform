@@ -81,13 +81,13 @@ import qualified SolidVM.Model.Storable as MS
 import qualified SolidVM.Model.Type as SVMType
 
 data Variable
-  = Variable (IORef Value)
+  = Variable SVMType.Type (IORef Value) -- ^ the type of what it holds and the cell
   | Constant Value
   | TypedVariable SVMType.Type Variable
   deriving (Eq)
 
 instance Show Variable where
-  show (Variable _) = "<variable>"
+  show (Variable _ _) = "<variable>"
   show (Constant v) = "Constant: " ++ show v
   show (TypedVariable _ v) = show v
 
@@ -112,7 +112,7 @@ data Value
   | SStruct SolidString (Map SolidString Variable)
   | STuple (Vector Variable)
   | SArray SVMType.Type (Vector Variable) -- ^ the element type and the elements
-  | SMap (Map Value Variable)
+  | SMap SVMType.Type SVMType.Type (Map Value Variable) -- ^ the key type, the value type and the entries
   | SFunction SolidString (Maybe CC.Contract) -- Nothing means it's a builtin function
   | SBuiltinVariable SolidString
   | SSetterGetter String (Maybe Value)
@@ -168,6 +168,7 @@ typeOfValue value = case value of
   SStruct name _ -> SVMType.UnknownLabel name
   SEnumVal name _ _ -> SVMType.UnknownLabel name
   SArray element _ -> SVMType.Array element Nothing
+  SMap k v _ -> SVMType.Mapping Nothing k v Nothing Nothing
   _ -> undeterminedType
 
 integerValue :: Value -> Maybe Integer
@@ -204,7 +205,7 @@ instance Store Variable where
 
 snapshotVariable :: Variable -> Value
 snapshotVariable (Constant c) = c
-snapshotVariable (Variable _) = SNULL
+snapshotVariable (Variable _ _) = SNULL
 snapshotVariable (TypedVariable _ v) = snapshotVariable v
 
 deriving instance Generic (DecimalRaw i)
@@ -266,7 +267,7 @@ instance RLPSerializable Value where
   rlpDecode x = throw (InternalError ("RLP decoding of Value is not supported: " ++ show x))
 
 rlpEncodeVariable :: Variable -> RLPObject
-rlpEncodeVariable (Variable _) = rlpEncodeValue SNULL
+rlpEncodeVariable (Variable _ _) = rlpEncodeValue SNULL
 rlpEncodeVariable (Constant v) = rlpEncodeValue v
 rlpEncodeVariable (TypedVariable _ v) = rlpEncodeVariable v
 
@@ -286,7 +287,7 @@ rlpEncodeValue (SArray _ v) = RLPArray $ rlpEncodeVariable <$> V.toList v
 rlpEncodeValue (SVariadic vs) = rlpEncodeValues vs
 rlpEncodeValue (SContract _ a) = rlpEncode a
 rlpEncodeValue (SUserDefined _ _ v) = rlpEncodeValue v
-rlpEncodeValue (SMap m) = RLPArray [RLPArray [rlpEncodeValue k, rlpEncodeVariable v] | (k, v) <- M.toList m]
+rlpEncodeValue (SMap _ _ m) = RLPArray [RLPArray [rlpEncodeValue k, rlpEncodeVariable v] | (k, v) <- M.toList m]
 rlpEncodeValue (SContractFunction a f) = RLPArray [rlpEncode a, rlpEncode f]
 rlpEncodeValue (SEnum n) = rlpEncodeTagged "enum" [rlpEncode n]
 rlpEncodeValue (SStructDef n) = rlpEncodeTagged "structDef" [rlpEncode n]
@@ -379,7 +380,7 @@ coerceUnsignedValue ct cc t value = case (t, value) of
   (SVMType.Int (Just False) _, _) -> throw (TypeError "expected unsigned integer" (show value))
   (SVMType.Int _ _, SUnsigned n) -> pure (SInteger $ toInteger n)
   (SVMType.Array element _, SArray _ items) -> SArray element <$> traverse (typed element) items
-  (SVMType.Mapping _ _ element _ _, SMap items) -> SMap <$> traverse (typed element) items
+  (SVMType.Mapping _ keyT element _ _, SMap _ _ items) -> SMap keyT element <$> traverse (typed element) items
   (SVMType.UserDefined _ actual, _) -> coerceUnsignedValue ct cc actual value
   (SVMType.Struct _ name, _) -> coerceUnsignedValue ct cc (SVMType.UnknownLabel name) value
   (SVMType.UnknownLabel name, _) | prefix : rest <- T.splitOn "." name, not (null rest), Just owner <- M.lookup prefix (cc ^. CC.contracts) ->
@@ -405,7 +406,7 @@ valEquals ct cc lhs rhs = case (lhs, rhs) of
   _ -> lhs == rhs
 
 createVar' :: MonadIO m => Value -> m Variable
-createVar' val = liftIO $ Variable <$> newIORef val
+createVar' val = liftIO $ Variable (typeOfValue val) <$> newIORef val
 
 toVar :: MonadIO m => Variable -> m Variable
 toVar (Constant val) = createVar val
@@ -417,14 +418,14 @@ createVar val = createVar' =<< case val of
   SStruct n m -> SStruct n <$> traverse toVar m
   STuple vs -> STuple <$> traverse toVar vs
   SArray t vs -> SArray t <$> traverse toVar vs
-  SMap m -> SMap <$> traverse toVar m
+  SMap k v m -> SMap k v <$> traverse toVar m
   SPush v mv -> SPush v <$> traverse toVar mv
   _ -> pure val
 
 --TODO- defaultValue is deprecated, will be removed...  Instead use createDefaultValue
 defaultValue :: CC.Contract -> SVMType.Type -> Value
 defaultValue _ (SVMType.Array element _) = SArray element V.empty
-defaultValue _ (SVMType.Mapping _ _ _ _ _) = SMap M.empty
+defaultValue _ (SVMType.Mapping _ k v _ _) = SMap k v M.empty
 defaultValue _ (SVMType.Int _ _) = SInteger 0
 defaultValue _ SVMType.Bool = SBool False
 defaultValue _ (SVMType.Address _) = (SAddress 0) False
@@ -468,7 +469,7 @@ createDefaultValueWith ::
   SVMType.Type ->
   m Value
 createDefaultValueWith _ _ _ (SVMType.Array element _) = return $ SArray element V.empty
-createDefaultValueWith _ _ _ (SVMType.Mapping _ _ _ _ _) = return $ SMap M.empty
+createDefaultValueWith _ _ _ (SVMType.Mapping _ k v _ _) = return $ SMap k v M.empty
 createDefaultValueWith _ _ _ (SVMType.Int _ _) = return $ SInteger 0
 createDefaultValueWith _ _ _ SVMType.Bool = return $ SBool False
 createDefaultValueWith _ _ _ (SVMType.Address _) = return $ (SAddress 0) False
@@ -534,7 +535,7 @@ valueTypeName (SStructDef n) = "StructDef(" ++ show n ++ ")"
 valueTypeName (SStruct n _) = "Struct(" ++ show n ++ ")"
 valueTypeName (STuple _) = "Tuple"
 valueTypeName (SArray _ _) = "Array"
-valueTypeName (SMap _) = "Map"
+valueTypeName (SMap _ _ _) = "Map"
 valueTypeName (SFunction n _) = "Function(" ++ show n ++ ")"
 valueTypeName (SBuiltinVariable n) = "BuiltinVariable(" ++ show n ++ ")"
 valueTypeName (SSetterGetter n _) = "SetterGetter(" ++ n ++ ")"
@@ -566,17 +567,17 @@ instance Format Value where
 
 instance Format Variable where
   format (Constant value) = T.unpack (renderValueShallow value)
-  format (Variable _) = "variable"
+  format (Variable _ _) = "variable"
   format (TypedVariable _ variable) = format variable
 
 getConst :: Variable -> Value
 getConst (Constant v) = v
-getConst (Variable _) = SNULL
+getConst (Variable _ _) = SNULL
 getConst (TypedVariable _ v) = getConst v
 
 weakGetVar :: MonadIO m => Variable -> m Value
 weakGetVar (Constant c) = return c
-weakGetVar (Variable v) = liftIO $ readIORef v
+weakGetVar (Variable _ v) = liftIO $ readIORef v
 weakGetVar (TypedVariable _ v) = weakGetVar v
 
 forceLoadVar :: MonadIO m => Variable -> m Value
@@ -586,7 +587,7 @@ forceLoadVar = forceLoadVal <=< weakGetVar
           SStruct n m -> SStruct n . fmap Constant <$> traverse forceLoadVar m
           STuple vs -> STuple . fmap Constant <$> traverse forceLoadVar vs
           SArray t vs -> SArray t . fmap Constant <$> traverse forceLoadVar vs
-          SMap m -> SMap . fmap Constant <$> traverse forceLoadVar m
+          SMap keyT valueT m -> SMap keyT valueT . fmap Constant <$> traverse forceLoadVar m
           _ -> pure v
 
 -- | Shallow, pure rendering of a value: scalars verbatim, compounds
@@ -602,7 +603,7 @@ renderValueShallow = \case
   SStruct sname _ -> "<struct " <> labelToText sname <> ">"
   STuple _ -> "<tuple>"
   SArray _ _ -> "<array>"
-  SMap _ -> "<mapping>"
+  SMap _ _ _ -> "<mapping>"
   v -> T.take 100 . T.pack $ show v
 
 -- | JSON-ish text form of a fully evaluated value (only 'Constant' cells;
@@ -623,7 +624,7 @@ renderValue = go False
       labelToText name <> "{"
         <> T.intercalate ", " [T.pack (show (labelToString n)) <> ": " <> go True (getConst var) | (n, var) <- M.toList m]
         <> "}"
-    go _ (SMap m) =
+    go _ (SMap _ _ m) =
       "{"
         <> T.intercalate ", " [go True key <> ": " <> go True (getConst var) | (key, var) <- M.toList m]
         <> "}"
@@ -634,7 +635,7 @@ renderValue = go False
 
 instance ToJSON Variable where
   toJSON (Constant v) = toJSON v
-  toJSON (Variable _) = toJSON SNULL
+  toJSON (Variable _ _) = toJSON SNULL
   toJSON (TypedVariable _ v) = toJSON v
 
 instance FromJSON Variable where
@@ -700,7 +701,7 @@ instance Binary.Binary Value where
       tag :: Word8 -> Binary.Put
       tag = Binary.put
       snapshot (Constant c) = c
-      snapshot (Variable _) = SNULL
+      snapshot (Variable _ _) = SNULL
       snapshot (TypedVariable _ v') = snapshot v'
   get = do
     t <- Binary.get :: Binary.Get Word8

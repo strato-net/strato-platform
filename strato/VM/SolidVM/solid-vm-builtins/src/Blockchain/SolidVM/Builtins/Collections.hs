@@ -39,7 +39,7 @@ push (SArray t vec) (Just variable) vals | mutable variable = do
   writeBuiltinVariable @engine variable (SArray t newArr)
   pure $ Constant (SInteger $ fromIntegral $ V.length newArr)
   where
-    mutable (Variable _) = True
+    mutable (Variable _ _) = True
     mutable (TypedVariable _ inner) = mutable inner
     mutable _ = False
 push v mv argVals = throw (InvalidArguments "push" (format (renderValueShallow v, mv, map renderValueShallow argVals)))

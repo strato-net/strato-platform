@@ -107,13 +107,13 @@ spec = do
     it "converts SArray of primitives to TAArray (reading IORefs)" $ do
       ref1 <- newIORef (SInteger 1)
       ref2 <- newIORef (SInteger 2)
-      let arr = SArray undeterminedType (V.fromList [Variable ref1, Variable ref2])
+      let arr = SArray undeterminedType (V.fromList [Variable undeterminedType ref1, Variable undeterminedType ref2])
       valueToTypedArg arr `shouldReturn` Just (TAArray [TAInt 1, TAInt 2])
 
     it "converts SStruct to TAStruct (canonically ordered by field name)" $ do
       refA <- newIORef (SInteger 7)
       refB <- newIORef (SAddress testAddr False)
-      let structVal = SStruct "S" (M.fromList [("a", Variable refA), ("b", Variable refB)])
+      let structVal = SStruct "S" (M.fromList [("a", Variable undeterminedType refA), ("b", Variable undeterminedType refB)])
       valueToTypedArg structVal
         `shouldReturn` Just (TAStruct [("a", TAInt 7), ("b", TAAddress testAddr)])
 
@@ -163,7 +163,7 @@ spec = do
     it "event with array arg is recovered through IORef deref" $ do
       ref1 <- newIORef (SInteger 11)
       ref2 <- newIORef (SInteger 22)
-      let arrVal = SArray undeterminedType (V.fromList [Variable ref1, Variable ref2])
+      let arrVal = SArray undeterminedType (V.fromList [Variable undeterminedType ref1, Variable undeterminedType ref2])
           ev =
             Event
               { evTxHash = zeroHash,

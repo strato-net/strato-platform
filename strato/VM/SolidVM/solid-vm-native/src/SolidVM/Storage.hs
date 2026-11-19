@@ -99,7 +99,7 @@ toBasic currentBlockNum = \case
 
 setVar :: MonadSM m => Variable -> Value -> m ()
 setVar (Constant dst) src = setVal dst src
-setVar (Variable var) val = Metered.localWrite >> liftIO (writeIORef var val)
+setVar (Variable _ var) val = Metered.localWrite >> liftIO (writeIORef var val)
 setVar (TypedVariable t var) val = checkTypedValue t val >>= setVar var
 
 checkTypedValue :: MonadSM m => SVMType.Type -> Value -> m Value
@@ -201,7 +201,7 @@ getVar (Constant (STuple vct)) = do
       )
       vct
   return $ STuple resolved
-getVar (Constant (SMap mp)) = do
+getVar (Constant (SMap keyT valueT mp)) = do
   resolved <-
     mapM
       ( \var -> do
@@ -209,12 +209,12 @@ getVar (Constant (SMap mp)) = do
           return $ Constant v
       )
       mp
-  return $ SMap resolved
+  return $ SMap keyT valueT resolved
 getVar (Constant (SPush v (Just var))) = do
   resolved <- getVar var
   return $ SPush v (Just $ Constant resolved)
 getVar (Constant v) = return v
-getVar (Variable v) = liftIO $ readIORef v
+getVar (Variable _ v) = liftIO $ readIORef v
 getVar (TypedVariable t v) = getVar v >>= checkTypedValue t
 
 -- | Fully evaluate a value: every nested cell and storage reference is
@@ -232,7 +232,7 @@ forceValueWith load = \case
   SStruct n m -> SStruct n <$> traverse forceVar m
   STuple vs -> STuple <$> traverse forceVar vs
   SArray t vs -> SArray t <$> traverse forceVar vs
-  SMap m -> SMap <$> traverse forceVar m
+  SMap k v m -> SMap k v <$> traverse forceVar m
   v -> pure v
   where
     forceVar var = Constant <$> (load var >>= forceValueWith load)

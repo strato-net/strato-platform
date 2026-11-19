@@ -116,6 +116,6 @@ valueToTypedArg v = case v of
 -- | Resolve an aggregate's 'Variable' back to a 'TypedArg', reading
 -- the IORef when present.
 variableToTypedArg :: MonadIO m => Variable -> m (Maybe TypedArg)
-variableToTypedArg (Variable ref) = liftIO (readIORef ref) >>= valueToTypedArg
+variableToTypedArg (Variable _ ref) = liftIO (readIORef ref) >>= valueToTypedArg
 variableToTypedArg (TypedVariable _ var) = variableToTypedArg var
 variableToTypedArg (Constant val) = valueToTypedArg val

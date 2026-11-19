@@ -1247,11 +1247,11 @@ rlpForkValues vs = do
       SArray t cells -> SArray t <$> traverse readCell cells
       STuple cells -> STuple <$> traverse readCell cells
       SStruct name fields -> SStruct name <$> traverse readCell fields
-      SMap entries -> SMap <$> traverse readCell entries
+      SMap k v entries -> SMap k v <$> traverse readCell entries
       SVariadic values -> SVariadic <$> traverse readCells values
       _ -> pure value
     readCell cell = case cell of
-      Variable ref -> fmap Constant . readCells =<< liftIO (readIORef ref)
+      Variable _ ref -> fmap Constant . readCells =<< liftIO (readIORef ref)
       Constant plain -> Constant <$> readCells plain
       TypedVariable t inner -> TypedVariable t <$> readCell inner
 
