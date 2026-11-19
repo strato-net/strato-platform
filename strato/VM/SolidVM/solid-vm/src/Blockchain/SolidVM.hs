@@ -45,7 +45,6 @@ import qualified Blockchain.SolidVM.Builtins.Crypto.Metered as CryptoBuiltin
 import qualified Blockchain.SolidVM.Builtins.Events.Metered as MeteredEvents
 import qualified Blockchain.SolidVM.Builtins.Functions.Metered as Builtin
 import qualified Blockchain.SolidVM.Builtins.Operators.Metered as Operators
-import Blockchain.SolidVM.Execution
 import Blockchain.SolidVM.CodeCollectionDB
 import qualified Blockchain.SolidVM.Environment as Env
 import Blockchain.SolidVM.Exception
@@ -2328,9 +2327,32 @@ poseidon2HashBytesMetered params input n = intsArray <$> CryptoBuiltin.poseidon2
 poseidon2glValues :: MonadSM m => [Value] -> m Value
 poseidon2glValues values = intsArray <$> CryptoBuiltin.poseidon2gl (map cryptoInteger values)
 
-instance MonadContractCreation Interpreted SM where
-  prepareContractSource = compileSourceForCreation True
-  runContractConstructor = create'
+-- | Compile the source of a contract being created. The interpreter type
+-- checks it.
+compileForCreation :: MonadSM m => String -> m (Keccak256, CC.CodeCollection)
+compileForCreation source = do
+  -- Because of the current testnet stateroot problem with contracts using an older version of
+  -- create/create2 with incomplete codeptrs, this pragma will allow new contract using the
+  -- create/create2 features to work correctly but unfortunately, even without the pragma, the contracts
+  -- will still work but will have incorrect codeptrs.
+  -- Thus, when the testnet wipes, this pragma can largely be removed because the old contracts on the
+  -- testnet won't exist anymore and the stateroot mismatches will be fixed.
+  isRunningTests <- Env.runningTests <$> getEnv
+  opts <- parseOptionsForCurrentBlock
+  pair@(hsh, cc) <- codeCollectionFromSourceWith opts isRunningTests True (DT.encodeUtf8 $ T.pack source)
+  addNewCodeCollection hsh cc
+  pure pair
+
+-- | The create builtins: make a contract from source, at the creator's next
+-- address or, given a salt, at the address the salt fixes.
+createContract :: MonadSM m => Maybe Value -> String -> String -> ValList -> m Address
+createContract salt name source args = do
+  Builtin.chargeCreation source
+  Builtin.checkCreation salt name source args
+  creator <- getCurrentAddress
+  (hsh, cc) <- compileForCreation source
+  address <- Builtin.creationAddress salt creator hsh name args
+  Builtin.createdAddress <$> create' creator address hsh cc (stringToLabel name) args
 
 callBuiltin :: MonadSM m => SolidString -> [Value] -> m Value
 callBuiltin "variadic" [SVariadic vs] = SVariadic <$> Builtin.variadic vs
@@ -2419,7 +2441,7 @@ callBuiltin "__solidvm_b16decode" args = throw (TypeError "b16decode" $ format (
 callBuiltin "__solidvm_normalizeHex" [SString input] =
   SString <$> Builtin.normalizeHex input
 callBuiltin "__solidvm_normalizeHex" args = throw (TypeError "normalizeHex" $ format (map renderValueShallow args))
-callBuiltin "log" args = SNULL <$ Builtin.log @Interpreted args
+callBuiltin "log" args = SNULL <$ Builtins.logValues args
 callBuiltin "keccak256" [SBytes bs] = SBytes <$> Builtin.keccak256 bs
 callBuiltin "keccak256" args = SString <$> (Builtin.keccak256Hex . rlpEncodeValues =<< rlpForkValues args)
 callBuiltin "ecrecover" [h', v', r', s'] = do
@@ -2526,10 +2548,10 @@ callBuiltin "assert" [cond] = pure . const SNULL =<< Builtin.assert =<< getBoolV
 
 callBuiltin "create" (cName : src : argVals) = do
   (contractName', contractSrc) <- (,) <$> getStringVal cName <*> getStringVal src
-  flip SAddress False <$> Builtin.create @Interpreted contractName' contractSrc argVals
+  flip SAddress False <$> createContract Nothing contractName' contractSrc argVals
 callBuiltin "create2" (salt : n : src : argVals) = do
   (contractName', contractSrc) <- (,) <$> getStringVal n <*> getStringVal src
-  flip SAddress False <$> Builtin.create2 @Interpreted salt contractName' contractSrc argVals
+  flip SAddress False <$> createContract (Just salt) contractName' contractSrc argVals
 callBuiltin "setBlockContext" [proposer', prevProposer', prevIntended', prevRound'] = do
   proposer <- getAddressVal proposer'
   prevProposer <- getAddressVal prevProposer'

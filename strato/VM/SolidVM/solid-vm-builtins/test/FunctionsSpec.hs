@@ -9,7 +9,6 @@ import Blockchain.SolidVM.GasInfo (MonadBuiltinGas (..))
 import BlockApps.Logging (runLogging)
 import Blockchain.Data.AddressStateDB
 import qualified Blockchain.Data.BlockHeader as BlockHeader
-import Blockchain.SolidVM.Execution
 import qualified Blockchain.SolidVM.Environment as Env
 import Blockchain.SolidVM.GasInfo (GasInfo (..))
 import Blockchain.SolidVM.Builtins.Size.Values (ValueArguments (..))
@@ -56,11 +55,6 @@ instance MonadBuiltinGas Metered where
     charges <- ask
     liftIO $ modifyIORef' charges (++ [amount])
 
-data TestEngine
-
-instance MonadContractCreation TestEngine SM where
-  prepareContractSource _ = error "unexpected compilation"
-  runContractConstructor _ _ _ _ _ _ = error "unexpected constructor"
 
 runBuiltin :: Bool -> SM a -> IO (Env.Environment, Either SolidException a)
 runBuiltin testing body = fst <$> (runEff . runLogging . runMemContextM (const $ pure Nothing) Nothing $
@@ -286,7 +280,7 @@ spec = do
         Left TooMuchGas{} -> pure ()
         other -> expectationFailure $ show other
     it "rejects an empty create input before compilation or allocation" $ do
-      (_, result) <- runBuiltin False $ B.create @TestEngine "" "source" []
+      (_, result) <- runBuiltin False $ B.checkCreation Nothing "" "source" []
       result `shouldBe` Left (InvalidArguments
         "The contract name and src arguments for the create function should not be empty" "[SString \"\",SString \"source\"]")
     it "validates blockhash before querying state" $ do
