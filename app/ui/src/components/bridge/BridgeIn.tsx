@@ -32,7 +32,8 @@ import {
   simulateDeposit,
   validateRouterContract,
 } from "@/lib/bridge/contractService";
-import { normalizeError } from "@/lib/bridge/utils";
+import { normalizeError, addPendingDeposit, removePendingDeposit, findRecentPendingDeposit } from "@/lib/bridge/utils";
+import type { PendingDeposit } from "@/lib/bridge/types";
 import EarnApyTooltip from "@/components/earn/EarnApyTooltip";
 import { buildEarnApyMap } from "@/utils/earnUtils";
 import { ensureHexPrefix, formatBalance, safeParseUnits, formatUnits, truncateAddress, truncateDecimals } from "@/utils/numberUtils";
@@ -404,6 +405,9 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
   const [progressError, setProgressError] = useState<string>();
   const [progressIsNative, setProgressIsNative] = useState(true);
   const [progressIsRedemption, setProgressIsRedemption] = useState(false);
+  const [duplicateDeposit, setDuplicateDeposit] = useState<{ hash: string; symbol: string }>();
+  // Bumped when the progress modal closes, detaching a running deposit from the UI
+  const depositFlowRef = useRef(0);
   const [metalProgressOpen, setMetalProgressOpen] = useState(false);
   const [metalSteps, setMetalSteps] = useState<MetalBuyStep[]>([]);
   const [metalProgressError, setMetalProgressError] = useState<string>();
@@ -966,8 +970,20 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
       return;
     }
 
+    // A deposit sent moments ago may not show on STRATO yet: make a second one deliberate
+    const recent = findRecentPendingDeposit(stratoRecipient, selectedToken.stratoToken, currentNetwork.chainId);
+    if (recent && duplicateDeposit?.hash !== recent.externalTxHash) {
+      setDuplicateDeposit({ hash: recent.externalTxHash, symbol: recent.externalSymbol });
+      return;
+    }
+    setDuplicateDeposit(undefined);
+
     setIsLoading(true);
     setProgressError(undefined);
+
+    const flow = ++depositFlowRef.current;
+    const live = () => depositFlowRef.current === flow;
+    const showStep = (step: DepositStep) => { if (live()) setCurrentStep(step); };
 
     // Deposits are signed directly through wagmi rather than the STRATO
     // backend, so they never pass the axios interceptor and need explicit
@@ -984,6 +1000,40 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
     setProgressIsRedemption(selectedToken.routeType === "native");
     
     setProgressModalOpen(true);
+
+    // The wallet has broadcast the tx: record it before the receipt wait, so a
+    // failed receipt read or a reload cannot hide a deposit that is on chain.
+    const recordSubmitted = (txHash: `0x${string}`, entry: Pick<PendingDeposit, "type" | "finalTokenSymbol" | "finalAmount" | "DepositInfo">) => {
+      addPendingDeposit({
+        externalChainId: parseInt(currentNetwork.chainId),
+        externalTxHash: txHash,
+        ...entry,
+        block_timestamp: new Date().toISOString(),
+        stratoTokenSymbol: selectedToken.stratoTokenSymbol,
+        externalName: selectedToken.externalName,
+        externalSymbol: selectedToken.externalSymbol,
+      });
+      triggerDepositRefresh();
+      if (live()) {
+        setProgressTxHash(txHash);
+        setCurrentStep("waiting_tx");
+      } else {
+        toast({ title: "Transaction submitted", description: "Your wallet sent it. Track it in Recent Transactions." });
+      }
+    };
+
+    // The receipt could not be read: the tx may still land, so it stays pending
+    const markUnknown = (txHash: `0x${string}`) => {
+      showStep("unknown");
+      if (live()) setAmount("");
+      captureApi("bridge_in", "failed", {
+        transport: "wagmi",
+        source_network: selectedNetwork,
+        token_symbol: selectedToken.externalSymbol,
+        tx_hash: txHash,
+        error_message: "Receipt unavailable",
+      });
+    };
 
     try {
       const activeChainId = currentNetwork.chainId;
@@ -1021,7 +1071,7 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
         }
 
         setProgressIsNative(false);
-        setCurrentStep("approve");
+        showStep("approve");
         const representationToken = ensureHexPrefix(selectedToken.externalToken);
         const representationBridge = ensureHexPrefix(selectedToken.externalBridge);
 
@@ -1039,7 +1089,7 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
           throw new Error(`Approval reverted on ${selectedNetwork} network. Please try again.`);
         }
 
-        setCurrentStep("confirm_tx");
+        showStep("confirm_tx");
         const txHash = await writeContractAsync({
           address: representationBridge as `0x${string}`,
           abi: STRATO_NATIVE_REPRESENTATION_BRIDGE_ABI,
@@ -1053,17 +1103,7 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
           account: externalSenderHex,
         });
 
-        setProgressTxHash(txHash);
-        setCurrentStep("waiting_tx");
-        const success = await waitForTransaction(txHash, activeChainId);
-        if (!success) {
-          throw new Error(`Transaction reverted on ${selectedNetwork} network. No funds were redeemed to STRATO. Please try again.`);
-        }
-
-        const existing = JSON.parse(localStorage.getItem('pendingDeposits') || '[]');
-        existing.push({
-          externalChainId: parseInt(activeChainId),
-          externalTxHash: txHash,
+        recordSubmitted(txHash, {
           type: 'bridge',
           DepositInfo: {
             externalSender,
@@ -1072,16 +1112,16 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
             stratoTokenAmount: depositAmount.toString(),
             bridgeStatus: "1",
           },
-          block_timestamp: new Date().toISOString(),
-          stratoTokenSymbol: selectedToken.stratoTokenSymbol,
-          externalName: selectedToken.externalName,
-          externalSymbol: selectedToken.externalSymbol,
         });
-        localStorage.setItem('pendingDeposits', JSON.stringify(existing));
-        triggerDepositRefresh();
+        const success = await waitForTransaction(txHash, activeChainId).catch(() => null);
+        if (success === null) return markUnknown(txHash);
+        if (!success) {
+          removePendingDeposit(txHash);
+          throw new Error(`Transaction reverted on ${selectedNetwork} network. No funds were redeemed to STRATO. Please try again.`);
+        }
 
-        setCurrentStep("complete");
-        setAmount("");
+        showStep("complete");
+        if (live()) setAmount("");
 
         await Promise.all([
           refetchToken(),
@@ -1093,10 +1133,10 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
       // Set initial step based on token type
       if (!isNative) {
         // ERC20 tokens need approval
-        setCurrentStep("approve");
+        showStep("approve");
       } else {
         // Native tokens (ETH) go straight to confirm
-        setCurrentStep("confirm_tx");
+        showStep("confirm_tx");
       }
       const validation = await validateRouterContract({
         depositRouterAddress: depositRouter,
@@ -1116,7 +1156,7 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
         | undefined;
       if (!isNative) {
         // Step: Approve Token
-        setCurrentStep("approve");
+        showStep("approve");
         
         const approval = await checkPermit2Approval({
           token: selectedToken.externalToken,
@@ -1140,7 +1180,10 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
             account: externalSenderHex,
           });
 
-          await waitForTransaction(approveTx, activeChainId);
+          const approveSuccess = await waitForTransaction(approveTx, activeChainId);
+          if (!approveSuccess) {
+            throw new Error(`Approval reverted on ${selectedNetwork} network. Please try again.`);
+          }
           
           toast({
             title: "Approval Successful",
@@ -1149,7 +1192,7 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
         }
         
         // Move to sign_permit step after approval completes (or if already approved)
-        setCurrentStep("sign_permit");
+        showStep("sign_permit");
         
         // Build permit (this involves message signing, not a transaction)
         permitData = await buildPermit({
@@ -1161,7 +1204,7 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
         });
         
         // Move to confirm_tx step after permit is signed
-        setCurrentStep("confirm_tx");
+        showStep("confirm_tx");
       }
 
       await simulateDeposit({
@@ -1179,7 +1222,7 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
 
       // Step: Confirm Transaction (for native tokens, this is already set above)
       if (isNative && currentStep !== "confirm_tx") {
-        setCurrentStep("confirm_tx");
+        showStep("confirm_tx");
       }
       const chain = await resolveViemChain(activeChainId);
       let txHash: `0x${string}`;
@@ -1237,25 +1280,14 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
         }
       }
 
-      setProgressTxHash(txHash);
-      
-      // Step: Waiting for Transaction
-      setCurrentStep("waiting_tx");
-      const success = await waitForTransaction(txHash, activeChainId);
-      if (!success) {
-        throw new Error(`Transaction reverted on ${selectedNetwork} network. No funds were deposited on STRATO. Please try again.`);
-      }
-
       const externalDecimals = BigInt(selectedToken.externalDecimals || "18");
       const factor = BigInt(selectedToken.rebaseFactor || WAD);
       const decimalDiff = 18n - externalDecimals;
       const amount18Decimals = depositAmount * 10n ** decimalDiff;
       const adjustedAmount = (amount18Decimals * WAD / factor).toString();
 
-      const existing = JSON.parse(localStorage.getItem('pendingDeposits') || '[]');
-      existing.push({
-        externalChainId: parseInt(activeChainId),
-        externalTxHash: txHash,
+      // Step: Waiting for Transaction
+      recordSubmitted(txHash, {
         type: action === 3 ? 'saving' : action === 2 ? 'forge' : 'bridge',
         finalTokenSymbol: selectedAction?.stratoTokenSymbol,
         finalAmount: action ? actionAmount.toString() : undefined,
@@ -1266,17 +1298,17 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
           stratoTokenAmount: adjustedAmount,
           bridgeStatus: "1",
         },
-        block_timestamp: new Date().toISOString(),
-        stratoTokenSymbol: selectedToken.stratoTokenSymbol,
-        externalName: selectedToken.externalName,
-        externalSymbol: selectedToken.externalSymbol,
       });
-      localStorage.setItem('pendingDeposits', JSON.stringify(existing));
-      triggerDepositRefresh();
+      const success = await waitForTransaction(txHash, activeChainId).catch(() => null);
+      if (success === null) return markUnknown(txHash);
+      if (!success) {
+        removePendingDeposit(txHash);
+        throw new Error(`Transaction reverted on ${selectedNetwork} network. No funds were deposited on STRATO. Please try again.`);
+      }
 
       // Step: Complete
-      setCurrentStep("complete");
-      setAmount("");
+      showStep("complete");
+      if (live()) setAmount("");
       captureApi("bridge_in", "succeeded", {
         transport: "wagmi",
         source_network: selectedNetwork,
@@ -1289,9 +1321,12 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
         fetchUsdstBalance(),
       ]);
     } catch (error: unknown) {
-      const bridgeError = normalizeError(error);
-      setCurrentStep("error");
-      setProgressError(bridgeError.userMessage);
+      const gasChain = await resolveViemChain(currentNetwork.chainId).catch(() => null);
+      const bridgeError = normalizeError(error, gasChain?.nativeCurrency.symbol);
+      if (live()) {
+        setCurrentStep("error");
+        setProgressError(bridgeError.userMessage);
+      }
       captureApi("bridge_in", "failed", {
         transport: "wagmi",
         source_network: selectedNetwork,
@@ -1305,7 +1340,7 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
         duration: 3000,
       });
     } finally {
-      setIsLoading(false);
+      if (live()) setIsLoading(false);
     }
   };
 
@@ -1646,6 +1681,11 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
         )}
 
         <div className="space-y-2">
+          {duplicateDeposit && fundingMode === "bridge" && (
+            <p className="text-xs text-amber-600 dark:text-amber-400">
+              You sent a {duplicateDeposit.symbol} deposit in the last 10 minutes and it may not show on STRATO yet. Press again to send another.
+            </p>
+          )}
           <Button
             onClick={fundingMode === "metals" ? handleBuyMetals : handleBridge}
             disabled={fundingMode === "metals" ? (isLoading || !selectedPayToken || !selectedMetal || !amount || guestMode) : isButtonDisabled}
@@ -1701,10 +1741,13 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
           currentStep={currentStep}
           txHash={progressTxHash}
           chainId={currentNetwork?.chainId ? parseInt(currentNetwork.chainId) : undefined}
+          networkName={selectedNetwork || undefined}
           isNative={progressIsNative}
           isRedemption={progressIsRedemption}
           error={progressError}
           onClose={() => {
+            depositFlowRef.current++;
+            setIsLoading(false);
             setProgressModalOpen(false);
             setCurrentStep("confirm_tx");
             setProgressTxHash(undefined);

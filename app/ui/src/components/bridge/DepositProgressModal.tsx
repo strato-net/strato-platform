@@ -9,6 +9,7 @@ export type DepositStep =
   | "confirm_tx"
   | "waiting_tx"
   | "complete"
+  | "unknown"
   | "error";
 
 interface DepositProgressModalProps {
@@ -16,6 +17,7 @@ interface DepositProgressModalProps {
   currentStep: DepositStep;
   txHash?: string;
   chainId?: number;
+  networkName?: string;
   isNative?: boolean;
   isRedemption?: boolean;
   error?: string;
@@ -27,6 +29,7 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
   currentStep,
   txHash,
   chainId,
+  networkName,
   isNative = true,
   isRedemption = false,
   error,
@@ -36,13 +39,14 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
   const lastActiveStepRef = useRef<number>(-1);
 
   const getSteps = () => {
-    // For Bridge In, include approve and sign_permit steps only if it's not native (ERC20 token)
+    // For Bridge In, include approve and sign_permit steps only if it's not native (ERC20 token);
+    // redemptions approve the bridge directly and sign no permit
     const steps = [];
     if (!isNative) {
-      steps.push(
-        { key: "approve", label: "Approve Token", description: "Approve token spending" },
-        { key: "sign_permit", label: "Sign Permit", description: "Sign permit message in your wallet" }
-      );
+      steps.push({ key: "approve", label: "Approve Token", description: "Approve token spending" });
+      if (!isRedemption) {
+        steps.push({ key: "sign_permit", label: "Sign Permit", description: "Sign permit message in your wallet" });
+      }
     }
     steps.push(
       { key: "confirm_tx", label: "Confirm Transaction", description: "Confirm transaction in your wallet" },
@@ -61,13 +65,14 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
   const steps = getSteps();
   const rawStepIndex = steps.findIndex((s) => s.key === currentStep);
   const isError = currentStep === "error";
+  const isUnknown = currentStep === "unknown";
 
   // Track the last known active step so we can show it as failed on error
   if (rawStepIndex >= 0) {
     lastActiveStepRef.current = rawStepIndex;
   }
 
-  const effectiveStepIndex = isError ? lastActiveStepRef.current : rawStepIndex;
+  const effectiveStepIndex = isError || isUnknown ? lastActiveStepRef.current : rawStepIndex;
   
   // Auto-collapse all steps except the current one on step change
   useEffect(() => {
@@ -96,7 +101,7 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
       if (isError) {
         return <AlertCircle className="w-5 h-5 text-red-500" />;
       }
-      if (isCompleteStep) {
+      if (isCompleteStep || isUnknown) {
         return <Clock className="w-5 h-5 text-yellow-500" />;
       }
       return <Loader2 className="w-5 h-5 text-blue-500 animate-spin" />;
@@ -123,7 +128,8 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
     return "pending";
   };
 
-  const canClose = currentStep === "complete" || currentStep === "error";
+  const isDone = currentStep === "complete" || isUnknown || isError;
+  const awaitingWallet = currentStep === "approve" || currentStep === "sign_permit" || currentStep === "confirm_tx";
 
   return (
     <Modal
@@ -134,6 +140,8 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
               <AlertCircle className="w-5 h-5 text-red-500" />
             ) : currentStep === "complete" ? (
               <CheckCircle2 className="w-5 h-5 text-green-500" />
+            ) : isUnknown ? (
+              <Clock className="w-5 h-5 text-yellow-500" />
             ) : (
               <Loader2 className="w-5 h-5 text-blue-500 animate-spin" />
             )}
@@ -142,14 +150,16 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
             {currentStep === "error" 
               ? (isRedemption ? "Redemption Failed" : "Deposit Failed")
               : currentStep === "complete" 
-              ? (isRedemption ? "Redemption Complete" : "Deposit Complete")
+              ? (networkName ? `Confirmed on ${networkName}` : (isRedemption ? "Redemption Sent" : "Deposit Sent"))
+              : isUnknown
+              ? (isRedemption ? "Redemption Submitted" : "Deposit Submitted")
               : (isRedemption ? "Processing Redemption" : "Processing Deposit")}
           </span>
         </div>
       }
       open={open}
-      onCancel={canClose ? onClose : undefined}
-      footer={canClose ? (
+      onCancel={onClose}
+      footer={isDone ? (
         <button
           onClick={onClose}
           className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors"
@@ -157,8 +167,8 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
           Close
         </button>
       ) : null}
-      closable={canClose}
-      maskClosable={canClose}
+      closable
+      maskClosable={isDone}
       width={550}
       className="[&_.ant-modal-content]:rounded-xl [&_.ant-modal-content]:bg-card [&_.ant-modal-content]:text-foreground [&_.ant-modal-header]:border-b [&_.ant-modal-header]:border-border [&_.ant-modal-header]:bg-card [&_.ant-modal-body]:p-6 [&_.ant-modal-body]:text-foreground [&_.ant-modal-title]:text-foreground [&_.ant-modal-footer]:bg-card [&_.ant-modal-footer]:border-border [&_.ant-modal-close]:text-muted-foreground"
     >
@@ -167,6 +177,20 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
           <div className="p-4 bg-red-500/10 border border-red-500/30 rounded-lg">
             <p className="text-sm text-red-500">{error}</p>
           </div>
+        )}
+
+        {isUnknown && (
+          <div className="p-4 bg-yellow-500/10 border border-yellow-500/30 rounded-lg">
+            <p className="text-sm text-yellow-600 dark:text-yellow-400">
+              Your transaction was sent, but we could not confirm it yet. Check it on the explorer below; it will appear in Recent Transactions once STRATO picks it up. Please don&apos;t send it again.
+            </p>
+          </div>
+        )}
+
+        {awaitingWallet && (
+          <p className="text-xs text-muted-foreground">
+            Don&apos;t see the request? Open your wallet app. You can close this window; a transaction you approve later still appears in Recent Transactions.
+          </p>
         )}
 
         <div className="space-y-2">

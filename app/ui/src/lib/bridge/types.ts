@@ -177,6 +177,26 @@ export interface BridgeError {
   userMessage: string;
 }
 
+/** A submitted deposit kept in localStorage until the bridge API reports it */
+export interface PendingDeposit {
+  externalChainId: number;
+  externalTxHash: string;
+  type: "bridge" | "saving" | "forge";
+  finalTokenSymbol?: string;
+  finalAmount?: string;
+  DepositInfo: {
+    externalSender: string;
+    stratoRecipient: string;
+    stratoToken: string;
+    stratoTokenAmount: string;
+    bridgeStatus: string;
+  };
+  block_timestamp: string;
+  stratoTokenSymbol: string;
+  externalName: string;
+  externalSymbol: string;
+}
+
 export interface BridgeContext {
   selectedToken: BridgeToken;
   selectedNetwork: string;
