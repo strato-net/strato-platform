@@ -13,6 +13,7 @@ import BlockApps.Crossmon (recordMaxBlockNumber)
 import BlockApps.Logging
 import Blockchain.Context
 import Blockchain.Data.Block
+import Blockchain.Data.RLP
 import Blockchain.Data.BlockHeader (BlockHeader)
 import qualified Blockchain.Data.BlockHeader as BlockHeader
 import Blockchain.Data.Transaction
@@ -22,6 +23,7 @@ import Blockchain.Strato.Model.Class
 import Blockchain.Strato.Model.Keccak256
 import Blockchain.Verification
 import Control.Monad
+import qualified Data.ByteString as B
 import Blockchain.Model.SyncState (BestSequencedBlock, bestSequencedBlockNumber)
 import qualified Control.Monad.Change.Modify as Mod
 import Data.List hiding (insert, lookup)
@@ -39,6 +41,21 @@ import Prelude hiding (lookup)
 -- ones sync needs next.
 remainingHeadersCap :: Int
 remainingHeadersCap = 2 * Conf.maxReturnedHeaders (p2pConfig ethConf)
+
+-- | The most bytes of headers one connection keeps waiting, besides the count.
+-- Real headers are around a kilobyte, so a full cache of them stays far below
+-- this.
+remainingHeadersBytesCap :: Int
+remainingHeadersBytesCap = 8 * 1024 * 1024
+
+-- | The longest prefix whose encoded headers fit in the given number of bytes.
+takeWithinBytes :: Int -> [BlockHeader] -> [BlockHeader]
+takeWithinBytes _ [] = []
+takeWithinBytes left (h : hs)
+  | n > left = []
+  | otherwise = h : takeWithinBytes (left - n) hs
+  where
+    n = B.length . rlpSerialize $ rlpEncode h
 
 class HasHeaderCache m where
   isBodyRequestActive :: m Bool
@@ -62,7 +79,8 @@ instance MonadP2P m => HasHeaderCache m where
     -- wipe. Stale sub-tip entries similarly accumulated forever.
     let inFlightHashes = Set.fromList $ blockHeaderHash <$> inFlight
         !combined =
-          take remainingHeadersCap
+          takeWithinBytes remainingHeadersBytesCap
+            . take remainingHeadersCap
             . filter ((`Set.notMember` inFlightHashes) . blockHeaderHash)
             . pruneAndDedupHeaders myBest
             $ alreadyRequestedRemainingHeaders ++ take remainingHeadersCap headers

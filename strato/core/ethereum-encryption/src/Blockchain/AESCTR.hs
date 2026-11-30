@@ -22,7 +22,7 @@ getNextAESCTRBytes (AESCTRState aes iv p) c =
 
 encrypt :: AESCTRState -> B.ByteString -> (AESCTRState, B.ByteString)
 encrypt state plainText =
-  fmap (B.pack . B.zipWith xor plainText) $ getNextAESCTRBytes state (B.length plainText)
+  fmap (B.packZipWith xor plainText) $ getNextAESCTRBytes state (B.length plainText)
 
 decrypt :: AESCTRState -> B.ByteString -> (AESCTRState, B.ByteString)
 decrypt = encrypt
