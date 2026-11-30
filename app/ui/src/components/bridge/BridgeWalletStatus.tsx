@@ -25,13 +25,17 @@ const CONNECT_BUTTON_CLASS =
 const isStratoConnector = (connector: { id: string; name: string }) =>
   connector.id === 'stratoWallet' || connector.name === 'STRATO Wallet';
 
-const BridgeWalletStatus: React.FC<BridgeWalletStatusProps> = ({
+export interface BridgeWalletStatusHandle {
+  connectExternal: () => void;
+}
+
+const BridgeWalletStatus = React.forwardRef<BridgeWalletStatusHandle, BridgeWalletStatusProps>(function BridgeWalletStatus({
   guestMode = false,
   externalOnly = false,
   connectedLabel = 'Wallet Connected',
   connectLabel = 'Connect Wallet',
   copiedDescription = 'Wallet address copied to clipboard',
-}) => {
+}, ref) {
   const { address, connector, isConnected } = useAccount();
   const { disconnect } = useDisconnect();
   const { connectModalOpen, openConnectModal } = useConnectModal();
@@ -149,6 +153,8 @@ const BridgeWalletStatus: React.FC<BridgeWalletStatusProps> = ({
     }
   };
 
+  React.useImperativeHandle(ref, () => ({ connectExternal: handleExternalConnect }));
+
   const connectControl = externalOnly ? (
     <button
       type="button"
@@ -208,6 +214,6 @@ const BridgeWalletStatus: React.FC<BridgeWalletStatusProps> = ({
       )}
     </div>
   );
-};
+});
 
 export default BridgeWalletStatus;

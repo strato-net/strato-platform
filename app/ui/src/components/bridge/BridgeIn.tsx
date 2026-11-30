@@ -12,9 +12,11 @@ import {
   useWriteContract,
   useSwitchChain,
   useSignTypedData,
+  useEstimateFeesPerGas,
 } from "wagmi";
 import {
   NATIVE_TOKEN_ADDRESS,
+  DEPOSIT_ETH_GAS_RESERVE,
   resolveViemChain,
   DEPOSIT_ROUTER_ABI,
   ERC20_ABI,
@@ -45,7 +47,7 @@ import { useNetwork } from "@/context/NetworkContext";
 import { useTokenContext } from "@/context/TokenContext";
 import { useUserTokens } from "@/context/UserTokensContext";
 import { useOracleContext } from "@/context/OracleContext";
-import BridgeWalletStatus from "./BridgeWalletStatus";
+import BridgeWalletStatus, { type BridgeWalletStatusHandle } from "./BridgeWalletStatus";
 import ContactInquiryModal from "@/components/contact/ContactInquiryModal";
 import PercentageButtons from "@/components/ui/PercentageButtons";
 import {
@@ -347,7 +349,7 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
   const { isConnected, connector } = useAccount();
   const chainId = useChainId();
   const { writeContractAsync } = useWriteContract();
-  const { switchChain } = useSwitchChain();
+  const { switchChainAsync } = useSwitchChain();
   const { signTypedDataAsync } = useSignTypedData();
   const { openConnectModal } = useConnectModal();
   const { toast } = useToast();
@@ -408,6 +410,7 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
   const [duplicateDeposit, setDuplicateDeposit] = useState<{ hash: string; symbol: string }>();
   // Bumped when the progress modal closes, detaching a running deposit from the UI
   const depositFlowRef = useRef(0);
+  const walletStatusRef = useRef<BridgeWalletStatusHandle>(null);
   const [metalProgressOpen, setMetalProgressOpen] = useState(false);
   const [metalSteps, setMetalSteps] = useState<MetalBuyStep[]>([]);
   const [metalProgressError, setMetalProgressError] = useState<string>();
@@ -651,6 +654,17 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
     }
   }, [isNativeToken, nativeBalance?.value, tokenRawBalance]);
 
+  // A native-token deposit pays its own gas, so Max keeps the network fee back
+  const { data: feesPerGas } = useEstimateFeesPerGas({
+    chainId: expectedChainId || undefined,
+    query: { enabled: hasExternalWallet && !!expectedChainId && isNativeToken },
+  });
+  const gasReserveWei = isNativeToken ? DEPOSIT_ETH_GAS_RESERVE * (feesPerGas?.maxFeePerGas ?? 0n) : 0n;
+  const spendableAmount = useMemo(() => {
+    const balance = BigInt(maxAmount);
+    return (balance > gasReserveWei ? balance - gasReserveWei : 0n).toString();
+  }, [maxAmount, gasReserveWei]);
+
   const formatBalanceDisplay = useCallback(
     (valueWei: string) => {
       const decimals = parseInt(selectedToken?.externalDecimals || "18");
@@ -719,6 +733,16 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
     }
   }, [selectedToken, currentNetwork]);
 
+  const requestNetworkSwitch = useCallback(async () => {
+    if (!expectedChainId) return;
+    try {
+      await switchChainAsync({ chainId: expectedChainId });
+      setNetworkError("");
+    } catch {
+      setNetworkError(`Please switch to ${selectedNetwork}`);
+    }
+  }, [expectedChainId, selectedNetwork, switchChainAsync]);
+
   useEffect(() => {
     const handleNetworkSwitch = async () => {
       if (fundingMode !== "bridge") {
@@ -734,18 +758,21 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
           setNetworkError(`Please switch to ${selectedNetwork}`);
           return;
         }
-        try {
-          await switchChain({ chainId: expectedChainId });
-          setNetworkError("");
-        } catch {
-          setNetworkError(`Please switch to ${selectedNetwork}`);
-        }
+        await requestNetworkSwitch();
       } else {
         setNetworkError("");
       }
     };
     handleNetworkSwitch();
-  }, [chainId, connector, fundingMode, hasExternalWallet, selectedNetwork, expectedChainId, switchChain]);
+  }, [chainId, connector, fundingMode, hasExternalWallet, selectedNetwork, expectedChainId, requestNetworkSwitch]);
+
+  // What the deposit button says instead of "Deposit": the first thing to fix, with a one-tap fix where there is one
+  const depositBlocker: { label: string; onClick?: () => void } | null = guestMode ? null
+    : !hasExternalWallet ? { label: "Connect wallet to deposit", onClick: () => walletStatusRef.current?.connectExternal() }
+    : !isCorrectNetwork && selectedNetwork ? { label: `Switch to ${selectedNetwork}`, onClick: requestNetworkSwitch }
+    : !isTokenPermitted ? { label: "Not available for deposit" }
+    : !amount ? { label: "Enter an amount" }
+    : null;
 
   // Handlers
   const fetchMinDepositAmount = async (tokenAddress: string, decimals: number) => {
@@ -784,8 +811,11 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
     (value: string) => {
       const isBridge = fundingMode === "bridge";
       const decimals = isBridge ? parseInt(selectedToken?.externalDecimals || "18") : 18;
-      const max = isBridge ? maxAmount : metalsMaxAmount;
-      handleAmountInputChange(value, setAmount, setAmountError, max, decimals);
+      const max = isBridge ? spendableAmount : metalsMaxAmount;
+      const exceeded = isBridge && gasReserveWei > 0n
+        ? `Exceeds your balance after the network fee (about ${formatBalanceDisplay(gasReserveWei.toString())} ${selectedToken?.externalSymbol})`
+        : undefined;
+      handleAmountInputChange(value, setAmount, setAmountError, max, decimals, exceeded);
       
       if (isBridge && value && minDepositInfo.amountWei > 0n) {
         const inputAmountWei = safeParseUnits(value, decimals);
@@ -794,7 +824,7 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
         }
       }
     },
-    [fundingMode, maxAmount, metalsMaxAmount, selectedToken?.externalDecimals, selectedToken?.externalSymbol, minDepositInfo.amountWei, minDepositInfo.amount]
+    [fundingMode, spendableAmount, gasReserveWei, formatBalanceDisplay, metalsMaxAmount, selectedToken?.externalDecimals, selectedToken?.externalSymbol, minDepositInfo.amountWei, minDepositInfo.amount]
   );
 
   const buildPermit = async ({
@@ -1440,6 +1470,7 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
                 <div className="fund-wallet-compact [&_>div]:!mb-0 [&_.group>div]:!h-7 [&_.group>div]:!text-[11px] [&_.group>div]:!px-2.5 [&_.group>div]:!rounded-md [&_.group>div.absolute]:!rounded-md [&_.group>div.absolute>span]:!text-[11px] [&_button]:!h-7 [&_button]:!text-[11px] [&_button]:!px-2.5 [&_button]:!py-0 [&_button]:!rounded-md [&_button]:!font-medium">
                   <style>{`.fund-wallet-compact > div > div.flex { gap: 0 !important; } .fund-wallet-compact > div > div.flex > :not(.group) { display: none !important; } .fund-wallet-compact > div { width: auto !important; }`}</style>
                   <BridgeWalletStatus
+                    ref={walletStatusRef}
                     guestMode={guestMode}
                     externalOnly
                     connectedLabel="External Wallet"
@@ -1542,7 +1573,7 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
                     Balance: <span className="text-foreground font-medium">{formatBalanceDisplay(maxAmount)} {selectedToken?.externalSymbol || ""}</span>
                   </span>
                   <div className="flex items-center gap-1">
-                    <PercentageButtons value={amount} maxValue={maxAmount} onChange={handleAmountChange}
+                    <PercentageButtons value={amount} maxValue={spendableAmount} onChange={handleAmountChange}
                       decimals={parseInt(selectedToken?.externalDecimals || "18")}
                       disabled={guestMode || !hasExternalWallet || isLoading}
                       className="[&_button]:!h-6 [&_button]:!px-2 [&_button]:!text-[10px] [&_button]:!min-w-0 [&_button:not(.border-blue-500)]:!text-muted-foreground" />
@@ -1687,17 +1718,19 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
             </p>
           )}
           <Button
-            onClick={fundingMode === "metals" ? handleBuyMetals : handleBridge}
-            disabled={fundingMode === "metals" ? (isLoading || !selectedPayToken || !selectedMetal || !amount || guestMode) : isButtonDisabled}
+            onClick={fundingMode === "metals" ? handleBuyMetals : depositBlocker?.onClick ?? handleBridge}
+            disabled={fundingMode === "metals" ? (isLoading || !selectedPayToken || !selectedMetal || !amount || guestMode) : depositBlocker?.onClick ? isLoading : isButtonDisabled}
             className="w-full h-11 bg-gradient-to-r from-[#1f1f5f] via-[#293b7d] to-[#16737d] text-white hover:opacity-90 text-base font-semibold"
           >
             {isLoading
               ? "Processing..."
               : fundingMode === "metals"
                 ? `Buy ${selectedMetal?.symbol || "Metal"}`
-                : selectedToken?.routeType === "native"
-                  ? "Redeem to STRATO"
-                  : "Deposit"}
+                : depositBlocker
+                  ? depositBlocker.label
+                  : selectedToken?.routeType === "native"
+                    ? "Redeem to STRATO"
+                    : "Deposit"}
           </Button>
           <div className={`overflow-hidden transition-all duration-300 ease-in-out text-right ${
             fundingMode === "bridge" ? "max-h-[30px] opacity-100" : "max-h-0 opacity-0"
