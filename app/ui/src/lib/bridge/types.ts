@@ -22,6 +22,9 @@ export type NetworkSummary = {
   depositRouter: string;
 };
 
+/** A bridge transactions read; `failed` tells a failed read from an empty list */
+export type BridgeTransactionsResult = BridgeTransactionResponse & { failed?: boolean };
+
 export type BridgeContextType = {
   loading: boolean;
   error: string | null;
@@ -47,11 +50,13 @@ export type BridgeContextType = {
   setSelectedNetwork: (networkName: string) => void;
   setSelectedToken: (token: BridgeToken | null) => void;
   loadNetworksAndTokens: () => Promise<void>;
+  /** Earn/forge deposit actions; needs a signed-in session */
+  loadDepositActions: () => void;
   /** Select Bridge In network + route whose stratoToken matches (Explore Buy deep-link). */
   selectTokenByStratoAddress: (stratoAddress: string) => Promise<boolean>;
   // Bridge transaction functions
-  fetchDepositTransactions: (rawParams?: Record<string, string | undefined>, context?: string) => Promise<BridgeTransactionResponse>;
-  fetchWithdrawTransactions: (rawParams?: Record<string, string | undefined>, context?: string) => Promise<BridgeTransactionResponse>;
+  fetchDepositTransactions: (rawParams?: Record<string, string | undefined>, context?: string) => Promise<BridgeTransactionsResult>;
+  fetchWithdrawTransactions: (rawParams?: Record<string, string | undefined>, context?: string) => Promise<BridgeTransactionsResult>;
   // Withdrawal summary
   withdrawalSummary: WithdrawalSummaryResponse | null;
   loadingWithdrawalSummary: boolean;
