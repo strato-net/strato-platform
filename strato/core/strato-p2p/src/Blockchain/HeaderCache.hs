@@ -48,14 +48,17 @@ remainingHeadersCap = 2 * Conf.maxReturnedHeaders (p2pConfig ethConf)
 remainingHeadersBytesCap :: Int
 remainingHeadersBytesCap = 8 * 1024 * 1024
 
--- | The longest prefix whose encoded headers fit in the given number of bytes.
+-- | The longest prefix whose encoded headers fit in the given number of bytes,
+-- and always the first header: one too big for the cap on its own would
+-- otherwise never be fetched, and sync would stop at it. A single header is
+-- already bounded by the message size.
 takeWithinBytes :: Int -> [BlockHeader] -> [BlockHeader]
 takeWithinBytes _ [] = []
-takeWithinBytes left (h : hs)
-  | n > left = []
-  | otherwise = h : takeWithinBytes (left - n) hs
+takeWithinBytes budget (first : rest) = first : go (budget - size first) rest
   where
-    n = B.length . rlpSerialize $ rlpEncode h
+    size = B.length . rlpSerialize . rlpEncode
+    go left (h : hs) | size h <= left = h : go (left - size h) hs
+    go _ _ = []
 
 class HasHeaderCache m where
   isBodyRequestActive :: m Bool

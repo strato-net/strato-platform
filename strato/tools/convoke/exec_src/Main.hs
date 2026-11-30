@@ -19,9 +19,9 @@ import Control.Concurrent.Async
 import Control.Exception
 import Control.Monad
 import Text.Read (readMaybe)
-import Data.List (partition)
+import Data.List (partition, sortOn)
 import Data.Maybe (catMaybes, fromMaybe)
-import Data.Time.Clock (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
+import Data.Time.Clock (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime, getCurrentTime)
 import qualified ShellWords as Sh
 import System.FilePath ((</>))
 import Log
@@ -250,65 +250,81 @@ restartBudgetReset = 300
 
 -- | Pause before the Nth restart, doubling each time up to a cap:
 -- 2+4+8+16+30+30+30+30 seconds over the 8 restarts.
-restartDelay :: Int -> Int
-restartDelay attempt = min (30 * 1000 * 1000) (2 * 1000 * 1000 * (2 ^ max 0 (attempt - 1)))
+restartDelay :: Int -> NominalDiffTime
+restartDelay attempt = min 30 (2 * 2 ^ max 0 (attempt - 1))
+
+-- | A restart waiting out its delay.
+data Pending = Pending
+  { pendingCommand :: Command
+  , pendingDue :: UTCTime
+  }
 
 -- | Wait on the children, restarting those marked @restart when they exit.
 --
--- Returns 'True' for a clean interrupt, and 'False' when a process without the
--- mark exited or a marked one used up its restart budget; either way the caller
--- stops the node.
+-- Returns when the node must stop: a process without the mark exited, a marked
+-- one used up its restart budget, or one could not be started again. An
+-- interrupt arrives as 'UserInterrupt' instead.
 --
 -- Only processes without state a restart can lose carry the mark (strato-p2p,
 -- the API servers, ethereum-discover, ...; see Generator.hs in strato-init).
 -- The sequencer, vm-runner and the indexers stop the node when they exit, so a
--- failure there surfaces instead of being replayed.
-supervise :: [Child] -> IO Bool
-supervise = go []
+-- failure there surfaces instead of being replayed. A restart waits out its
+-- delay as a timer, so convoke goes on watching the other processes meanwhile
+-- and stops the node as soon as one of them exits.
+supervise :: [Child] -> IO ()
+supervise = go [] []
   where
-    go budgets children = do
-      result <- awaitAnyOrInterrupt (map childAsync children)
-      case result of
-        Nothing -> do
-          say "Interrupted by Ctrl-C"
-          return True
-        Just (finished, (exitCode, pid, cmd)) -> do
-          say $ "ERROR: Process " ++ cmd ++ " (PID " ++ show pid ++ ") exited with: " ++ show exitCode
-          tailFile 20 (logsDir </> cmd)
-          case partition ((== finished) . childAsync) children of
-            (c : _, survivors) | cmdRestart (childCommand c) -> do
-              now <- getCurrentTime
-              let ranFor = diffUTCTime now (childStarted c)
-                  attempt
-                    | ranFor >= restartBudgetReset = 1
-                    | otherwise = 1 + fromMaybe 0 (lookup cmd budgets)
-              if attempt > maxRestarts
-                then do
-                  say $ "Giving up on " ++ cmd ++ ": " ++ show maxRestarts
-                          ++ " restarts without staying up for " ++ show restartBudgetReset
-                          ++ ". Stopping the node."
-                  return False
-                else do
-                  say $ "Restarting " ++ cmd ++ " (attempt " ++ show attempt ++ " of "
-                          ++ show maxRestarts ++ "; it ran for " ++ show ranFor ++ ")"
-                  -- What its group left behind (workers holding its ports) goes
-                  -- first. The leader is gone, so usually nothing is left.
-                  _ <- try (signalProcess sigKILL (negate pid)) :: IO (Either SomeException ())
-                  threadDelay (restartDelay attempt)
-                  -- Masked, so an interrupt cannot land between the launch and
-                  -- the pid file that lets shutdown find the new process.
-                  attempted <- mask_ $ do
-                    r <- try (launchCommand (childCommand c))
-                    either (const $ pure ()) (writePidFile . (: survivors)) r
-                    pure r
-                  case attempted of
-                    Left e -> do
-                      say $ "Could not restart " ++ cmd ++ ": "
-                              ++ displayException (e :: SomeException) ++ ". Stopping the node."
-                      return False
-                    Right restarted ->
-                      go ((cmd, attempt) : filter ((/= cmd) . fst) budgets) (restarted : survivors)
-            _ -> return False
+    go budgets pending children = do
+      now <- getCurrentTime
+      case sortOn pendingDue pending of
+        p : later | pendingDue p <= now -> do
+          let cmd = cmdName (pendingCommand p)
+          -- Uninterruptible, so an interrupt cannot land between the launch and
+          -- the pid file that lets shutdown find the new process.
+          attempted <- uninterruptibleMask_ $ do
+            r <- try (launchCommand (pendingCommand p))
+            either (const $ pure ()) (writePidFile . (: children)) r
+            pure r
+          case attempted of
+            Left e ->
+              say $ "Could not restart " ++ cmd ++ ": "
+                      ++ displayException (e :: SomeException) ++ ". Stopping the node."
+            Right restarted -> go budgets later (restarted : children)
+        queued -> do
+          let asyncs = map childAsync children
+          event <- case queued of
+            [] -> Right <$> waitAny asyncs
+            p : _ -> do
+              let pause = threadDelay (ceiling (1e6 * realToFrac (diffUTCTime (pendingDue p) now) :: Double))
+              if null asyncs then Left <$> pause else race pause (waitAny asyncs)
+          case event of
+            Left () -> go budgets pending children
+            Right (finished, (exitCode, pid, cmd)) -> do
+              say $ "ERROR: Process " ++ cmd ++ " (PID " ++ show pid ++ ") exited with: " ++ show exitCode
+              tailFile 20 (logsDir </> cmd)
+              case partition ((== finished) . childAsync) children of
+                (c : _, survivors) | cmdRestart (childCommand c) -> do
+                  exitedAt <- getCurrentTime
+                  let ranFor = diffUTCTime exitedAt (childStarted c)
+                      attempt
+                        | ranFor >= restartBudgetReset = 1
+                        | otherwise = 1 + fromMaybe 0 (lookup cmd budgets)
+                  if attempt > maxRestarts
+                    then
+                      say $ "Giving up on " ++ cmd ++ ": " ++ show maxRestarts
+                              ++ " restarts without staying up for " ++ show restartBudgetReset
+                              ++ ". Stopping the node."
+                    else do
+                      say $ "Restarting " ++ cmd ++ " in " ++ show (restartDelay attempt) ++ " (attempt "
+                              ++ show attempt ++ " of " ++ show maxRestarts ++ "; it ran for " ++ show ranFor ++ ")"
+                      -- What its group left behind (workers holding its ports)
+                      -- goes now. The leader is gone, so usually nothing is left.
+                      _ <- try (signalProcess sigKILL (negate pid)) :: IO (Either SomeException ())
+                      writePidFile survivors
+                      go ((cmd, attempt) : filter ((/= cmd) . fst) budgets)
+                         (Pending (childCommand c) (addUTCTime (restartDelay attempt) exitedAt) : pending)
+                         survivors
+                _ -> pure ()
 
 main :: IO ()
 main = do
@@ -337,8 +353,8 @@ main = do
   installInterruptHandler
   children <- mapM launchCommand commandList
 
-  -- An interrupt can also land outside the wait, during a restart's pause.
-  interrupted <- supervise children `catch` \e -> case e of
+  -- SIGTERM and SIGINT arrive as UserInterrupt, wherever supervise is waiting.
+  interrupted <- (False <$ supervise children) `catch` \e -> case e of
     UserInterrupt -> True <$ say "Interrupted by Ctrl-C"
     _ -> throwIO e
   -- Finish cleanup even if strato-down signals after a child has failed.
