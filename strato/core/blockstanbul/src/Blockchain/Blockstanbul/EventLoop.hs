@@ -591,7 +591,9 @@ eventLoop ctx = execStateC ctx $
          when (v == v') $ do
           committors <- use committed
           unless (M.member (Validator $ sender auth) committors) . yieldL $ OMsg auth ccc
-          cs <- committed <%= M.insert (Validator $ sender auth) (di, seal)
+          -- A validator's first COMMIT in a view stands; a later copy does not
+          -- replace its seal.
+          cs <- committed <%= M.insertWith (\_ old -> old) (Validator $ sender auth) (di, seal)
           weights <- gets currentVoteWeights
           let votes = M.filter ((== di) . fst) cs
               quorum = hasSupermajority weights $ M.keysSet votes

@@ -123,15 +123,19 @@ handleVmTasks InBatch {..} = do
             ++ show droppedCount ++ " of " ++ show (length allTxs)
             ++ " tx(s) have unrecoverable signatures"
         mSumm <- A.lookup (A.Proxy @BlockSummary) (parentHash bHeader)
-        case mSumm of
+        case (mSumm, recoverProposer bHeader) of
           -- The sequencer turns a committed block into one it can emit only if
           -- every signer is recoverable, and drops the whole block otherwise
           -- (ingestBlockToSequencedBlock). Accepting such a proposal after
           -- running the rest of it would let one proposer halt the chain at
           -- the commit, so the proposal is refused before it can get there.
           _ | droppedCount > 0 -> pure $ Just RejectPreprepare
-          Nothing -> pure Nothing
-          Just summ -> do
+          (Nothing, _) -> pure Nothing
+          (_, Left err) -> do
+            $logWarnS "preprepare" . T.pack $
+              "Rejecting preprepare block #" ++ show (number bHeader) ++ " (" ++ format bHash ++ "): " ++ err
+            pure $ Just RejectPreprepare
+          (Just summ, Right proposer) -> do
             let bHeader' = case bHeader of
                             -- imitate parent block as closely as possible (most important is the stateroot)
                             -- NOTE: Do NOT override `number` - transactions must see the actual block number
@@ -155,7 +159,6 @@ handleVmTasks InBatch {..} = do
                             BlockHeaderV3 {} -> bHeader {
                               stateRoot = bSumStateRoot summ
                             }
-            proposer <- either error pure $ recoverProposer bHeader
             -- Verification always replays the whole block in one run, so it
             -- always has the block's first transaction to attach the rewards
             -- to; any leftover means the block has no transactions at all, and
