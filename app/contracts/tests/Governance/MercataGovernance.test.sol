@@ -240,6 +240,18 @@ contract Describe_MercataGovernance {
         require(gov.validatorCount() == 1 && gov.isValidator(v3), "v2 voted out once v3 joined");
     }
 
+    // address(0) reads back from storage as no validator, so it never joins the list.
+    function it_refuses_the_zero_address_as_a_validator() public {
+        gov.seedAdmin(address(this));
+        staking.doExpectingFailure(address(gov), "addValidatorFromStaking(address,uint256)", "The zero address cannot be a validator", address(0), uint256(1));
+        bool rejected = false;
+        try gov.voteToAddValidator(address(0)) {
+        } catch {
+            rejected = true;
+        }
+        require(rejected && gov.validatorCount() == 0, "no vote can pin it in");
+    }
+
     // A pin in holds a validator against staking; clearing it hands the validator back.
     function it_pins_validators_in_against_staking() public {
         gov.seedAdmin(address(this));
@@ -288,6 +300,24 @@ contract Describe_MercataGovernance {
         fastForward(1, 1);
         _add(staking, v1, 5);
         require(gov.isValidator(v1), "staking can add it once the pin is cleared");
+    }
+
+    // Clearing a pin in hands the seat to staking, even one staking never managed, so staking
+    // may take it over and remove it. A validator outside the set is handed nothing.
+    function it_hands_a_cleared_seat_to_staking() public {
+        gov.seedAdmin(address(this));
+        _add(staking, v1, 5);
+        gov.voteToAddValidator(v2);
+        require(gov.isValidator(v2) && !gov.stakingManaged(v2), "seated by the pin alone");
+
+        gov.voteToClearValidatorPin(v2);
+        require(gov.isValidator(v2) && gov.stakingManaged(v2), "still seated, now staking's");
+        bool removed = staking.doSuccessfully(address(gov), "removeValidatorFromStaking(address)", v2);
+        require(removed, "staking can remove it");
+
+        gov.voteToRemoveValidator(v3);
+        gov.voteToClearValidatorPin(v3);
+        require(!gov.stakingManaged(v3), "clearing a pin out hands over nothing");
     }
 
     // A kick removes a validator whatever its pin or staking say, and drops a pin in.

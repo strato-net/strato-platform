@@ -23,13 +23,13 @@ import rewardsRoutes from "./routes/rewards.routes";
 import protocolFeeRoutes from "./routes/protocolFee.routes";
 import rpcRoutes from "./routes/rpc.routes";
 import referRoutes from "./routes/refer.routes";
-import onrampRoutes from "./routes/onramp.routes";
 import metalForgeRoutes from "./routes/metalForge.routes";
 import earnRoutes from "./routes/earn.routes";
 import contactRoutes from "./routes/contact.routes";
 import metricsRoutes from "./routes/metrics.routes";
 import stakingRoutes from "./routes/staking.routes";
 import psmRoutes from "./routes/psm.routes";
+import vestingRoutes from "./routes/vesting.routes";
 
 const router = Router();
 
@@ -93,9 +93,6 @@ router.use("/refer", referRoutes);
 
 // ----- Vault Routes -----
 
-// ----- Onramp Routes -----
-router.use("/onramp", onrampRoutes);
-
 // ----- Metal Forge Routes -----
 router.use("/metal-forge", metalForgeRoutes);
 
@@ -104,6 +101,9 @@ router.use("/earn", earnRoutes);
 
 // ----- Staking Routes -----
 router.use("/staking", stakingRoutes);
+
+// ----- Vesting Routes -----
+router.use("/vesting", vestingRoutes);
 
 // ----- PSM Routes -----
 router.use("/psm", psmRoutes);

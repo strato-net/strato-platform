@@ -1,12 +1,13 @@
 import { decodeErrorResult } from "viem";
 import { message } from "antd";
 import { DEPOSIT_ROUTER_ABI, SUPPORTED_CHAINS } from "./constants";
-import { BridgeError } from "./types";
+import { BridgeError, PendingDeposit } from "./types";
+import { ensureHexPrefix } from "@/utils/numberUtils";
 
 /**
  * Normalizes errors from various sources into a consistent BridgeError format
  */
-export function normalizeError(error: any): BridgeError {
+export function normalizeError(error: any, gasSymbol = "ETH"): BridgeError {
   // Handle user rejections first (before other error processing)
   const errorMessage = error?.message || error?.shortMessage || "";
   const errorName = error?.name || "";
@@ -24,6 +25,16 @@ export function normalizeError(error: any): BridgeError {
     };
   }
 
+  // Checked before the viem branch: viem's shortMessage for this case is a
+  // sentence getFriendlyMessage does not recognise.
+  if (/insufficient funds|exceeds the balance of the account/i.test(errorMessage)) {
+    return {
+      code: "GAS_ERROR",
+      message: errorMessage,
+      userMessage: `Not enough ${gasSymbol} for this transaction and its network fee. Add ${gasSymbol} to your wallet and try again.`,
+    };
+  }
+
   // Handle viem errors
   if (error?.shortMessage) {
     return {
@@ -35,25 +46,12 @@ export function normalizeError(error: any): BridgeError {
     };
   }
 
-  // Handle network-specific errors
-  if (error?.message?.includes("network")) {
+  // Handle network-specific errors (not our own "reverted on X network" messages)
+  if (/network ?error|failed to fetch|network request failed/i.test(errorMessage)) {
     return {
       code: "NETWORK_ERROR",
       message: error.message,
       userMessage: "Network error. Please check your connection and try again.",
-    };
-  }
-
-  // Handle gas estimation errors
-  if (
-    error?.message?.includes("gas") ||
-    error?.message?.includes("insufficient funds")
-  ) {
-    return {
-      code: "GAS_ERROR",
-      message: error.message,
-      userMessage:
-        "Insufficient funds for gas fees. Please add more ETH to your wallet.",
     };
   }
 
@@ -110,8 +108,6 @@ function getFriendlyMessage(errorName: string, data?: `0x${string}`): string {
       return "Transaction cancelled by user";
     case "execution reverted":
       return "Transaction reverted. Please check your inputs and try again.";
-    case "insufficient funds":
-      return "Insufficient funds for gas fees. Please add more ETH to your wallet.";
     case "network error":
       return "Network error. Please check your connection and try again.";
     case "timeout":
@@ -219,12 +215,36 @@ export const handleCopyToClipboard = async (text: string): Promise<void> => {
   }
 };
 
-export function mergePendingDeposits(apiDeposits: any[]): {
+const readPendingDeposits = (): PendingDeposit[] => JSON.parse(localStorage.getItem('pendingDeposits') || '[]');
+
+export function addPendingDeposit(entry: PendingDeposit): void {
+  localStorage.setItem('pendingDeposits', JSON.stringify([...readPendingDeposits(), entry]));
+}
+
+export function removePendingDeposit(txHash: string): void {
+  localStorage.setItem('pendingDeposits', JSON.stringify(readPendingDeposits().filter((p) => p?.externalTxHash !== txHash)));
+}
+
+/** A deposit of the same token to the same recipient sent in the last 10 minutes and not yet seen by the API. */
+export function findRecentPendingDeposit(stratoRecipient: string, stratoToken: string, externalChainId: string): PendingDeposit | undefined {
+  const recipient = ensureHexPrefix(stratoRecipient)?.toLowerCase();
+  const token = ensureHexPrefix(stratoToken)?.toLowerCase();
+  return readPendingDeposits().find((p) =>
+    String(p?.externalChainId) === externalChainId &&
+    ensureHexPrefix(p?.DepositInfo?.stratoRecipient)?.toLowerCase() === recipient &&
+    ensureHexPrefix(p?.DepositInfo?.stratoToken)?.toLowerCase() === token &&
+    Date.now() - Date.parse(p?.block_timestamp) < 10 * 60 * 1000
+  );
+}
+
+export function mergePendingDeposits(apiDeposits: any[], userAddress: string | null): {
   remaining: any[];
 } {
   const pendingRaw = JSON.parse(localStorage.getItem('pendingDeposits') || '[]');
   const apiTxHashes = new Set(apiDeposits.map((tx: any) => tx?.externalTxHash));
-  const remaining = pendingRaw.filter((p: any) => !apiTxHashes.has(p?.externalTxHash));
-  localStorage.setItem('pendingDeposits', JSON.stringify(remaining));
-  return { remaining };
+  const user = ensureHexPrefix(userAddress)?.toLowerCase();
+  const isOwn = (p: any) => !!user && ensureHexPrefix(p?.DepositInfo?.stratoRecipient)?.toLowerCase() === user;
+  const kept = pendingRaw.filter((p: any) => !(isOwn(p) && apiTxHashes.has(p?.externalTxHash)));
+  localStorage.setItem('pendingDeposits', JSON.stringify(kept));
+  return { remaining: kept.filter(isOwn) };
 }

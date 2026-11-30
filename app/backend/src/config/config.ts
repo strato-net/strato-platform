@@ -31,8 +31,7 @@ export async function initOpenIdConfig() {
 
 // Optional OAuth client credentials. When present, anonymous requests to the
 // node carry a client-credentials ("service") token, as they did when the
-// node's APIs required one; when absent they are sent unauthenticated. The
-// bridge deposit flow (onramp.service) also needs them for its password grant.
+// node's APIs required one; when absent they are sent unauthenticated.
 export const clientId = process.env.OAUTH_CLIENT_ID;
 export const clientSecret = process.env.OAUTH_CLIENT_SECRET;
 export const hasClientCredentials = Boolean(clientId && clientSecret);
@@ -227,6 +226,10 @@ export const defaultSilvstYieldVaultFor: Record<string, string> = {
   "33056204878082667": "f8884c44d7cfbfb7c6326c515f375f8572f03e2b", // Upquark mainnet
 };
 
+export const defaultVestingPoolFor: Record<string, string> = {
+  "114784819836269": "f412ebeba45bdd7426d2f417a9a97c3e92f4c444", // Helium testnet
+};
+
 /*
    How far back the admin "Executed Issues" list looks. IssueExecuted grows with every
    whitelisted call, not just governance votes, so an unbounded sort/count is proportional
@@ -269,6 +272,7 @@ export let validatorRegistry: string = '';
 export let usdcYieldVault: string = '';
 export let goldstYieldVault: string = '';
 export let silvstYieldVault: string = '';
+export let vestingPoolAddress: string = '';
 export let executedIssuesLookbackDays: number = UNKNOWN_NETWORK_EXECUTED_ISSUES_LOOKBACK_DAYS;
 export let multisigFactory: string = '';
 
@@ -414,13 +418,19 @@ export function setMetalYieldVaultConfig(networkId: string) {
   silvstYieldVault = process.env.SILVST_YIELD_VAULT || defaultSilvstYieldVaultFor[networkId] || "";
 }
 
+// Stored as 40-hex without 0x, like req.address and Cirrus rows.
+export function setVestingPoolConfig(networkId: string) {
+  vestingPoolAddress = (process.env.VESTING_POOL_ADDRESS || defaultVestingPoolFor[networkId] || "").replace(/^0x/i, "").toLowerCase();
+}
+
 export function setExecutedIssuesLookbackConfig(networkId: string) {
   executedIssuesLookbackDays =
     defaultExecutedIssuesLookbackDaysFor[networkId] || UNKNOWN_NETWORK_EXECUTED_ISSUES_LOOKBACK_DAYS;
 }
 
 export function setMultisigConfig(networkId: string) {
-  multisigFactory = process.env.MULTISIG_FACTORY_ADDRESS || defaultMultisigFactoryFor[networkId] || "";
+  const address = defaultMultisigFactoryFor[networkId] || process.env.MULTISIG_FACTORY_ADDRESS || "";
+  multisigFactory = /^(0x)?[0-9a-f]{40}$/i.test(address) ? address.replace(/^0x/i, "").toLowerCase() : "";
 }
 
 export async function initNetworkConfig() {
@@ -450,6 +460,7 @@ export async function initNetworkConfig() {
   setDirectMintPsmConfig(networkId);
   setUsdcYieldVaultConfig(networkId);
   setMetalYieldVaultConfig(networkId);
+  setVestingPoolConfig(networkId);
   setExecutedIssuesLookbackConfig(networkId);
   setMultisigConfig(networkId);
 }

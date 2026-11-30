@@ -155,6 +155,26 @@ checkProposalTimestamp maxDrift now pp
 hasSameHash :: (StateMachineM m) => Keccak256 -> m Bool
 hasSameHash di = uses proposal $ maybe False ((== di) . blockHash)
 
+-- | Lock on the proposal on the table and COMMIT it, once more than two thirds
+-- of the weight has prepared it and this node's VM has accepted it, whichever
+-- comes last. A PREPARE quorum alone is not enough: without the VM's answer the
+-- node would seal a block it never checked, and might yet reject.
+commitIfPrepared :: StateMachineM m => View -> Keccak256 -> ConduitM InEvent EOutEvent m ()
+commitIfPrepared v di = do
+  ps <- use prepared
+  weights <- gets currentVoteWeights
+  let quorum = hasSupermajority weights . M.keysSet . M.filter (== di) $ ps
+  sameHash <- hasSameHash di
+  accepted <- use vmAccepted
+  hasSent <- use hasPrepared
+  when (quorum && sameHash && accepted && not hasSent) $ do
+    hasPrepared .= True
+    setLock
+    seal <- commitmentSeal di
+    whenM mayVote $ do
+      msg <- signMessage (Commit v di seal)
+      yieldR msg
+
 createRoundChangeMessage :: MonadIO m => View -> m TrustedMessage
 createRoundChangeMessage vw = do
   nonce' <- bytesToWord256 <$> liftIO (getEntropy 32)
@@ -284,11 +304,24 @@ nextRound nt = do
 
   prepared .= M.empty
   committed .= M.empty
-  roundChanged %= M.dropWhileAntitone (<= thisR)
+  -- Round-change votes are scoped to a single height. Within a height, drop only the
+  -- rounds now behind us and keep votes for a still-higher pending round. On a height
+  -- change, clear them all: 'roundChanged' holds only the voters, not the height they
+  -- voted at, so a vote cast for the height just left would otherwise count toward a
+  -- round change at the next one, where one stale vote plus one fresh vote could cross
+  -- the threshold the set never actually met.
+  case nt of
+    Round _ -> do
+      roundChanged %= M.dropWhileAntitone (<= thisR)
+      catchUpVotes %= M.dropWhileAntitone (<= thisR)
+    Sequence _ -> do
+      roundChanged .= M.empty
+      catchUpVotes .= M.empty
 
   hasPreprepared .= False
   hasCommitted .= False
   hasPrepared .= False
+  vmAccepted .= False
   pendingRound .= Nothing
   sentRoundChange .= Nothing
 
@@ -303,6 +336,37 @@ applyValidatorChanges hdr = do
   validators %= (flip S.difference $ S.fromList removed)
   stakes %= applyStakeDelta removed (M.fromList $ getBlockStakeUpdates hdr)
 
+-- | A round ahead of this node's, but near enough to move it. Rounds grow by one
+-- per round change, so no honest validator is ever remotely this far ahead. A
+-- round further out can only be a bid to wrap the round counter, a Word256, back
+-- to zero, after which round changes would no longer advance it.
+aheadWithinReach :: View -> RoundNumber -> Bool
+aheadWithinReach v rn = _round v < rn && rn - _round v <= 2 ^ (32 :: Int)
+
+-- | A PREPARE or COMMIT for a higher round of the current sequence is a round-change
+-- certificate: evidence the network moved on. Buffer the sender, keep the message
+-- moving through the mesh, and once more than a third of the weight has shown at that
+-- round, catch up to it (see '_catchUpVotes'). A node only prepares or commits at the
+-- round it is on, so more than a third there means at least one honest validator
+-- reached it; catching up only lets this node take part, since a commit still needs a
+-- supermajority. This is what unsticks a node whose round fell behind the live one (a
+-- restart or replay lands it at the committed header's round) without waiting for its
+-- own view timer.
+noteCatchUp :: StateMachineM m => MsgAuth -> View -> TrustedMessage -> ConduitM InEvent EOutEvent m ()
+noteCatchUp auth v' msg = do
+  let rn = _round v'
+  -- Every such message is passed on, a validator's COMMIT after its PREPARE
+  -- included: peers may need it for their quorum, and p2p never resends a
+  -- message it has seen. The sender set only counts weight toward catching up.
+  yieldL $ OMsg auth msg
+  votes <- catchUpVotes <%= M.alter (Just . S.insert (Validator $ sender auth) . fromMaybe S.empty) rn
+  weights <- gets currentVoteWeights
+  let voters = fromMaybe S.empty $ M.lookup rn votes
+  chainId' <- use chainId
+  when (toInteger (_sequence v') + 1 >= wholeMessageSigningBlock chainId' && hasMinority weights voters) $ do
+    $logInfoS "blockstanbul/roundchange" . T.pack $ printf "Catching up to round %s on a certificate" (show rn)
+    nextRound (Round rn)
+
 commitBlock :: StateMachineM m =>
                Block -> ConduitM InEvent EOutEvent m ()
 commitBlock blk = do
@@ -313,7 +377,17 @@ commitBlock blk = do
   $logInfoS "blockstanbul" . T.pack $
     printf "Committed block #%d (%s)" blockNo (shortDescription hsh)
   lastParent .= Just hsh
-  lastRound .= getBlockRound (blockBlockData blk)
+  let blockRound = getBlockRound (blockBlockData blk)
+  lastRound .= blockRound
+  -- Catch the view round up to the committed block's round. Rounds persist across
+  -- heights, and the others committed this block at its header round or a later one.
+  -- A block that reaches this node by replay or sync advances its height only, so
+  -- without this the node sits on its old round: it rejects every proposal of the
+  -- next height as a view mismatch, misses its own slot, and the round change that
+  -- costs is what finally moves it. One validator a block behind during a round
+  -- change was enough to start that. A block committed here by its own quorum has a
+  -- header round at or below the view round, so this changes nothing for it.
+  view . round %= max (fromIntegral blockRound)
   clearLock
   myBlock .= Nothing
   whenM (use hasPreprepared) $
@@ -442,10 +516,17 @@ eventLoop ctx = execStateC ctx $
                 ++ "; staking is active but the block was not built as version 3 (check stakingActivationBlock)"
             else handleUnannouncedBlock blk'
         PreprepareResponse decision -> case decision of
-            AcceptPreprepare bh -> do
+            -- The VM answers some time after the proposal reached it, and a
+            -- round change in between clears the proposal. Only the proposal
+            -- still on the table is prepared, so a late answer is never
+            -- signed into another view.
+            AcceptPreprepare bh -> whenM (hasSameHash bh) $ do
+              vmAccepted .= True
               whenM mayVote $ do
                 msg <- signMessage (Prepare v bh)
                 yieldR msg
+              -- The PREPARE quorum may have arrived before the VM's answer.
+              commitIfPrepared v bh
             RejectPreprepare -> roundChange
         IMsg auth ppp@(Preprepare v' pp) -> do
           pr <- use proposer
@@ -471,7 +552,12 @@ eventLoop ctx = execStateC ctx $
                 -- holding an old proposal skip the proposer, so ignore it and
                 -- wait for the real proposal or the view timer.
                 when (v < v') roundChange
-              | isJust mBlockLock && Just pp /= mBlockLock -> do
+              -- Compared by hash: the proposer signs the hash, which leaves
+              -- out the commitment seals, so anyone relaying the proposal can
+              -- change them, and a copy that differs only there is the same
+              -- proposal. Compared whole, such a copy broke the lock and forced
+              -- a round change.
+              | isJust mBlockLock && (blockHash <$> mBlockLock) /= Just (blockHash pp) -> do
                 $logWarnS "blockstanbul/ppl" "Rejecting proposal: block does not match lock"
                 $logInfoS "blockstanbul/roundchange" "lock mismatch"
                 roundChange
@@ -493,22 +579,16 @@ eventLoop ctx = execStateC ctx $
                       proposal .= Just pp
                       -- run in vm before sending prepare
                       whenM mayVote . yieldR $ RunPreprepare pp
-        IMsg auth ppp@(Prepare v' di) -> when (v == v') $ do
+        IMsg auth ppp@(Prepare v' di) -> do
+         when (_sequence v == _sequence v' && aheadWithinReach v (_round v')) $ noteCatchUp auth v' ppp
+         when (v == v') $ do
           preparers <- use prepared
           unless (M.member (Validator $ sender auth) preparers) . yieldL $ OMsg auth ppp
-          ps <- prepared <%= M.insert (Validator $ sender auth) di
-          weights <- gets currentVoteWeights
-          let quorum = hasSupermajority weights . M.keysSet . M.filter (== di) $ ps
-          sameHash <- hasSameHash di
-          hasSent <- use hasPrepared
-          when (quorum && sameHash && not hasSent) $ do
-            hasPrepared .= True
-            setLock
-            seal <- commitmentSeal di
-            whenM mayVote $ do
-              msg <- signMessage (Commit v di seal)
-              yieldR msg
-        IMsg auth ccc@(Commit v' di seal) -> when (v == v') $ do
+          prepared %= M.insert (Validator $ sender auth) di
+          commitIfPrepared v di
+        IMsg auth ccc@(Commit v' di seal) -> do
+         when (_sequence v == _sequence v' && aheadWithinReach v (_round v')) $ noteCatchUp auth v' ccc
+         when (v == v') $ do
           committors <- use committed
           unless (M.member (Validator $ sender auth) committors) . yieldL $ OMsg auth ccc
           cs <- committed <%= M.insert (Validator $ sender auth) (di, seal)
@@ -532,7 +612,7 @@ eventLoop ctx = execStateC ctx $
           let intSeq = fromIntegral . _sequence
           when (_sequence v < _sequence vn) $
             yieldR $ GapFound (intSeq v) (intSeq vn) (sender auth)
-          when (_sequence v == _sequence vn && _round v < _round vn) $ do
+          when (_sequence v == _sequence vn && aheadWithinReach v (_round vn)) $ do
             let rn = _round vn
             mSigners <- use $ roundChanged . at rn
             case S.member (Validator $ sender auth) <$> mSigners of

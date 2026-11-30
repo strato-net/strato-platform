@@ -38,6 +38,7 @@ import           Blockchain.Strato.Model.Host
 import           Blockchain.Threads
 import           Blockchain.TimerSource
 import           Conduit
+import qualified Control.Concurrent                    as Conc
 import           Control.Lens                          ((^.))
 import           Control.Monad
 import           Control.Monad.Composable.Vault
@@ -70,8 +71,25 @@ ethServerHandler ::
   Host ->
   TCPPort ->
   m ()
-ethServerHandler pSource pSink seqSrc host (TCPPort port) = do
-  let peerStr = "<" ++ hostToString host
+ethServerHandler pSource pSink seqSrc host tcpPort =
+  bracket (reserveInboundSlot host) (`when` releaseInboundSlot host) $ \reserved ->
+    if reserved
+      then serveConnection pSource pSink seqSrc host tcpPort
+      else $logInfoS "runEthServer" . T.pack $
+        "Refusing a connection from " ++ hostToString host ++ ": it already has " ++ show maxInboundPerHost
+
+serveConnection ::
+  MonadP2P m =>
+  ConduitM () B.ByteString m () ->
+  ConduitM B.ByteString Void m () ->
+  ConduitM () P2pEvent m () ->
+  Host ->
+  TCPPort ->
+  m ()
+serveConnection pSource pSink seqSrc host (TCPPort port) = do
+  -- One label per connection: several from one host would otherwise share a
+  -- label and count once against maxConnections.
+  let peerStr = "<" ++ hostToString host ++ ":" ++ show port
   ender <- toIO . $logInfoS "runEthServer/exit" . T.pack . C.green $ " * Connection ended to " ++ C.yellow peerStr
   void $ register ender
   p <- getPeerByIP host >>= \case
@@ -108,9 +126,11 @@ ethServerHandler pSource pSink seqSrc host (TCPPort port) = do
           whenLeft disErr $ \err2 -> $logErrorS "stratoP2PClient/runEthServer" . T.pack $ "Unable to store disable exception: " ++ show err2
           logAndLengthenPeerDisableBy (fromIntegral $ 2 * Conf.connectionTimeout (p2pConfig ethConf)) p
         e' | Just CurrentlyTooManyPeers <- fromException e' -> do
+          -- Turned away because this node was full: not the peer's doing, so it
+          -- is not backed off.
           disErr <- storeDisableException p (T.pack "CurrentlyTooManyPeers")
           whenLeft disErr $ \err2 -> $logErrorS "stratoP2PClient/runEthServer" . T.pack $ "Unable to store disable exception: " ++ show err2
-          logAndLengthenPeerDisableBy (fromIntegral $ 2 * Conf.connectionTimeout (p2pConfig ethConf)) p
+          return $ Right ()
         e' | Just NoPeerCertificate <- fromException e' -> do
           disErr <- storeDisableException p (T.pack "NoPeerCertificate")
           whenLeft disErr $ \err2 -> $logErrorS "stratoP2PClient/handleRunPeerResult" . T.pack $ "Unable to store disable exception: " ++ show err2
@@ -159,7 +179,11 @@ runEthServerConduit p pSource pSink seqSrc peerStr = labelPeerThread peerStr "Pe
   case mConnectionResult of
     Nothing -> pure (p, Just $ toException $ HandshakeException "handshake timed out")
     Just (_, (otherPubKey, outCtx, inCtx)) -> do
-      changeLabelStatusM "CONNECTED"
+      -- The key is only claimed until the peer's Hello proves it, and until
+      -- then the connection does not count as an established peer (see
+      -- handleMsgServerConduit, which marks it).
+      changeLabelStatusM "AUTHENTICATING"
+      manager <- liftIO Conc.myThreadId
       let p' = p{pPeerPubkey = Just otherPubKey}
       ret <-
         fmap (either Just (const Nothing)) . try $
@@ -176,7 +200,7 @@ runEthServerConduit p pSource pSink seqSrc peerStr = labelPeerThread peerStr "Pe
         , labelPeerThread peerStr "Timer Source" Nothing timerSource
         ] `mergeConnect` (
         CL.iterM recordEvent
-          .| labelPeerThread peerStr "P2P Handler" Nothing (handleMsgServerConduit myPubkey p')
+          .| labelPeerThread peerStr "P2P Handler" Nothing (handleMsgServerConduit myPubkey p' (changeThreadStatus manager "CONNECTED"))
           .| debounceTxSendsAndUnseq
           .| CL.iterM recordMessage
           .| CL.iterM (displayMessage Outbound peerStr)

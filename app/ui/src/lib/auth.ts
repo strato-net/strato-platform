@@ -41,9 +41,11 @@ export const logout = (): void => {
 
 // Redirect to login, preserving the current page path so that nginx can
 // redirect back after successful OIDC authentication.
-export const redirectToLogin = (returnTo?: string): void => {
+export const redirectToLogin = (returnTo?: string, signup = false): void => {
   const theme = localStorage.getItem('theme') || 'light';
   const params = new URLSearchParams({ theme });
+  // nginx turns this into Keycloak's prompt=create: the registration page
+  if (signup) params.set('signup', '1');
 
   const path = returnTo ?? (window.location.pathname + window.location.search);
   if (path && path !== '/' && path !== '/dashboard') {

@@ -90,7 +90,6 @@ export type ApiAction =
   | 'nft_transfer'
   | 'nft_burn'
   // money in / rewards / referral
-  | 'onramp_session'
   | 'contact_submit'
   | 'rewards_claim'
   | 'rewards_claim_all'
@@ -106,7 +105,7 @@ export type AnalyticsEvent =
   | 'landing_page_viewed'
   | 'landing_cta_clicked'
   | 'landing_step_clicked'
-  // retention (returning-user member-benefit popups)
+  // dashboard first-time user popup
   | 'benefit_popup_viewed'
   | 'benefit_popup_cta_clicked'
   | 'benefit_popup_dismissed'
@@ -224,7 +223,6 @@ const API_EVENT_MAP: Record<string, ApiAction> = {
   'POST /nfts/*/burn': 'nft_burn',
 
   // money in / rewards / referral
-  'POST /onramp/session': 'onramp_session',
   'POST /contact': 'contact_submit',
   'POST /rewards/claim-all': 'rewards_claim_all',
   'POST /rewards/claim/*': 'rewards_claim',

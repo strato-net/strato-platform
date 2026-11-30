@@ -14,9 +14,10 @@ import {
   BridgeResponse,
   NetworkSummary,
   BridgeContextType,
+  BridgeTransactionsResult,
   WithdrawalRequestOptions,
 } from "@/lib/bridge/types";
-import { NetworkConfig, BridgeToken, BridgeTransactionResponse, BridgeTransactionTab, WithdrawalRequestParams, TransactionResponse, WithdrawalSummaryResponse, DepositAction } from "@strato/shared-types";
+import { NetworkConfig, BridgeToken, BridgeTransactionTab, WithdrawalRequestParams, TransactionResponse, WithdrawalSummaryResponse, DepositAction } from "@strato/shared-types";
 import { normBridgeAddr } from "@/lib/bridgeLinks";
 
 const BridgeContext = createContext<BridgeContextType | undefined>(undefined);
@@ -30,6 +31,8 @@ export const BridgeProvider = ({ children }: { children: ReactNode }) => {
   );
   const [bridgeableTokens, setBridgeableTokens] = useState<BridgeToken[]>([]);
   const tokenCacheRef = useRef<Map<string, BridgeToken[]>>(new Map());
+  // Latest chain asked for, so a slow response for an earlier pick is not shown
+  const requestedChainRef = useRef<string | null>(null);
   const [depositActions, setDepositActions] = useState<DepositAction[]>([]);
   const [selectedNetwork, setSelectedNetwork] = useState<string | null>(null);
   const [selectedToken, setSelectedToken] = useState<BridgeToken | null>(null);
@@ -54,6 +57,7 @@ export const BridgeProvider = ({ children }: { children: ReactNode }) => {
   // ========== NETWORK & TOKEN FUNCTIONS ==========
   const fetchTokensForChain = useCallback(
     async (chainId: string, forceRefresh = false) => {
+      requestedChainRef.current = chainId;
       try {
         const cached = tokenCacheRef.current.get(chainId);
         if (cached && !forceRefresh) {
@@ -66,6 +70,7 @@ export const BridgeProvider = ({ children }: { children: ReactNode }) => {
         );
         const tokens = Array.isArray(data) ? data : [];
         tokenCacheRef.current.set(chainId, tokens);
+        if (requestedChainRef.current !== chainId) return;
         setBridgeableTokens(tokens);
 
         if (forceRefresh) {
@@ -76,7 +81,7 @@ export const BridgeProvider = ({ children }: { children: ReactNode }) => {
           setSelectedToken(tokens[0]);
         }
       } catch (e) {
-        setBridgeableTokens([]);
+        if (requestedChainRef.current === chainId) setBridgeableTokens([]);
       }
     },
     [selectedToken],
@@ -104,11 +109,6 @@ export const BridgeProvider = ({ children }: { children: ReactNode }) => {
       setAvailableNetworks(networks);
       setNetworksLoaded(true);
 
-      // Fetch deposit actions (earn/forge) in parallel with first chain tokens
-      api.get<DepositAction[]>("/bridge/depositActions")
-        .then(({ data }) => setDepositActions(data || []))
-        .catch(() => setDepositActions([]));
-
       if (!selectedNetwork && networks.length > 0) {
         const defaultName = networks[0].chainName;
         setSelectedNetwork(defaultName);
@@ -124,6 +124,13 @@ export const BridgeProvider = ({ children }: { children: ReactNode }) => {
       setLoading(false);
     }
   }, [fetchTokensForChain, loading, networksLoaded, selectedNetwork]);
+
+  // Needs a session: a guest's 401 would trip the "Session Expired" redirect
+  const loadDepositActions = useCallback(() => {
+    api.get<DepositAction[]>("/bridge/depositActions")
+      .then(({ data }) => setDepositActions(data || []))
+      .catch(() => setDepositActions([]));
+  }, []);
 
   const handleSetSelectedNetwork = useCallback(
     async (networkName: string) => {
@@ -166,10 +173,6 @@ export const BridgeProvider = ({ children }: { children: ReactNode }) => {
           networks.sort((a, b) => a.chainId.localeCompare(b.chainId));
           setAvailableNetworks(networks);
           setNetworksLoaded(true);
-          api
-            .get<DepositAction[]>("/bridge/depositActions")
-            .then(({ data }) => setDepositActions(data || []))
-            .catch(() => setDepositActions([]));
         } catch (error) {
           console.error("Failed to load networks for token select:", error);
           return false;
@@ -358,7 +361,7 @@ export const BridgeProvider = ({ children }: { children: ReactNode }) => {
 
   // ========== TRANSACTION FUNCTIONS ==========
   const fetchDepositTransactions = useCallback(
-    async (rawParams: Record<string, string | undefined> = {}, context?: string): Promise<BridgeTransactionResponse> => {
+    async (rawParams: Record<string, string | undefined> = {}, context?: string): Promise<BridgeTransactionsResult> => {
       setLoading(true);
       
       try {
@@ -382,7 +385,8 @@ export const BridgeProvider = ({ children }: { children: ReactNode }) => {
       } catch (err) {
         return {
           data: [],
-          totalCount: 0
+          totalCount: 0,
+          failed: true
         };
       } finally {
         setLoading(false);
@@ -392,7 +396,7 @@ export const BridgeProvider = ({ children }: { children: ReactNode }) => {
   );
 
   const fetchWithdrawTransactions = useCallback(
-    async (rawParams: Record<string, string | undefined> = {}, context?: string): Promise<BridgeTransactionResponse> => {
+    async (rawParams: Record<string, string | undefined> = {}, context?: string): Promise<BridgeTransactionsResult> => {
       setLoading(true);
       
       try {
@@ -416,7 +420,8 @@ export const BridgeProvider = ({ children }: { children: ReactNode }) => {
       } catch (err) {
         return {
           data: [],
-          totalCount: 0
+          totalCount: 0,
+          failed: true
         };
       } finally {
         setLoading(false);
@@ -445,6 +450,7 @@ export const BridgeProvider = ({ children }: { children: ReactNode }) => {
         setSelectedNetwork: handleSetSelectedNetwork,
         setSelectedToken,
         loadNetworksAndTokens,
+        loadDepositActions,
         selectTokenByStratoAddress,
         fetchDepositTransactions,
         fetchWithdrawTransactions,

@@ -170,6 +170,7 @@ createReturnEnv blockData sender' origin' proposer' availableGas newAddress code
 
     opts <- parseOptionsForCurrentBlock
     (hsh, cc) <- codeCollectionFromSourceWith opts isRunningTests False $ DT.encodeUtf8 initCode
+    rejectCodelessImports opts $ DT.encodeUtf8 initCode
     addNewCodeCollection hsh cc
     let eArgExps = traverse (Fast.parseArg initialParserState "") argsStrings
         !argExps = either ((throw . ParseError "create arguments") . show) id eArgExps
@@ -729,6 +730,7 @@ compileForCreation source = do
   isRunningTests <- Env.runningTests <$> getEnv
   opts <- parseOptionsForCurrentBlock
   pair@(hsh, cc) <- codeCollectionFromSourceWith opts isRunningTests False (DT.encodeUtf8 $ T.pack source)
+  rejectCodelessImports opts (DT.encodeUtf8 $ T.pack source)
   addNewCodeCollection hsh cc
   pure pair
 

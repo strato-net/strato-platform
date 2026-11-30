@@ -148,6 +148,7 @@ test-suite transaction-intake-test
     , blockDB
     , blockapps-data
     , blockapps-datadefs
+    , blockstanbul
     , bytestring
     , common-log
     , conduit
@@ -168,6 +169,32 @@ test-suite transaction-intake-test
     , strato-sequencer
     , text
     , time
+  default-language: Haskell2010
+
+test-suite view-timer-test
+  type: exitcode-stdio-1.0
+  main-is: Main.hs
+  other-modules:
+      Paths_strato_sequencer
+  hs-source-dirs:
+      test-view-timer
+  ghc-options: -Wall -O2 -threaded -rtsopts -fprof-auto -dynamic
+  build-depends:
+      alarmclock
+    , base
+    , blockDB
+    , blockapps-data
+    , blockstanbul
+    , hspec
+    , lens
+    , monad-alter
+    , mtl
+    , stm
+    , stm-chans
+    , strato-model
+    , strato-sequencer
+    , time
+    , vault-monad
   default-language: Haskell2010
 
 benchmark send-to-blockstanbul
