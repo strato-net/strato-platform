@@ -253,8 +253,10 @@ spec = describe "consensus message signatures" $ do
     wireId (reuse proposed (Preprepare here (addCommitmentSeals [seal k3] block))) `shouldBe` wireId proposed
     length (nub (map wireId (commit : proposed : others))) `shouldBe` 6
 
-  it "keeps the first COMMIT seal a validator sent in a view" $ do
+  it "keeps the first COMMIT seal a validator sent for a digest in a view" $ do
     let commit = signed testChain k2 (Commit here di (seal k2))
         reSealed = reuse commit (Commit here di (twin (seal k2)))
-    kept <- run ctx $ sendMessages [commit, reSealed] >> gets (M.lookup (Validator (fromPrivateKey k2)) . _committed)
-    kept `shouldBe` Just (di, seal k2)
+        other = signed testChain k2 (Commit here zeroHash (signMsg k2 (commitmentMessage zeroHash)))
+        held evs = run ctx $ sendMessages evs >> gets (M.lookup (Validator (fromPrivateKey k2)) . _committed)
+    held [commit, reSealed] `shouldReturn` Just (di, seal k2)
+    fmap fst <$> held [commit, other] `shouldReturn` Just zeroHash

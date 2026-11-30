@@ -107,8 +107,15 @@ launchCommand c = do
 -- command would otherwise leave its dead PID behind, and 'killAllProcesses'
 -- signals every PID it reads: once the kernel recycles that number, shutdown
 -- would signal an unrelated process group.
+--
+-- Written beside it and renamed into place, so an interrupt mid-write leaves
+-- the previous list whole for shutdown.
 writePidFile :: [Child] -> IO ()
-writePidFile children = writeFile pidFile $ unlines (map (show . childPid) children)
+writePidFile children = do
+  writeFile tmp $ unlines (map (show . childPid) children)
+  renameFile tmp pidFile
+  where
+    tmp = pidFile ++ ".tmp"
 
 
 
