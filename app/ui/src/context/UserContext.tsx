@@ -14,6 +14,7 @@ import { capture, identifyUser, resetUser } from "@/lib/analytics";
 import { ensureStratoChainInWallet } from "@/lib/stratoChain";
 import { clearExternalWalletActive } from "@/lib/stratoWallet";
 import { ensureHexPrefix } from "@/utils/numberUtils";
+import SignInChooser from "@/components/common/SignInChooser";
 
 interface UserContextType {
   userAddress: string | null;
@@ -65,6 +66,7 @@ const isStratoConnector = (connector?: { id?: string; name?: string } | null) =>
 export const UserProvider = ({ children }: { children: React.ReactNode }) => {
   const account = useAccount();
   const { openConnectModal } = useConnectModal();
+  const [signInOpen, setSignInOpen] = useState(false);
   const { disconnect } = useDisconnect();
   const connections = useConnections();
   const { data: walletClient } = useWalletClient();
@@ -423,13 +425,13 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
     const openWalletConnect = () => {
       if (!account.isConnected) {
         capture('wallet_connect_requested');
-        openConnectModal?.();
+        setSignInOpen(true);
       }
     };
 
     window.addEventListener(WALLET_CONNECT_REQUEST_EVENT, openWalletConnect);
     return () => window.removeEventListener(WALLET_CONNECT_REQUEST_EVENT, openWalletConnect);
-  }, [account.isConnected, openConnectModal]);
+  }, [account.isConnected]);
 
   useEffect(() => {
     const connected = account.isConnected && account.address;
@@ -568,6 +570,11 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
   return (
     <UserContext.Provider value={contextValue}>
       {children}
+      <SignInChooser
+        open={signInOpen}
+        onOpenChange={setSignInOpen}
+        onConnectWallet={() => { setSignInOpen(false); openConnectModal?.(); }}
+      />
     </UserContext.Provider>
   );
 };

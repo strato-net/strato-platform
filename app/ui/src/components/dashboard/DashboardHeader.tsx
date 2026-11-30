@@ -9,6 +9,7 @@ import { ConnectButton } from '@rainbow-me/rainbowkit';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { useToast } from '@/hooks/use-toast';
 import { ModeToggle } from '../mode-toggle';
+import { requestWalletConnection } from '@/lib/auth';
 
 import { useNavigate, useLocation, useSearchParams } from 'react-router-dom';
 import STRATOICON from '@/assets/icon.png';
@@ -178,11 +179,11 @@ const DashboardHeader = ({ title, subtitle }: DashboardHeaderProps) => {
           </Popover>
         ) : (
           <ConnectButton.Custom>
-            {({ openConnectModal, mounted, authenticationStatus }) => {
+            {({ mounted, authenticationStatus }) => {
               if (!mounted || authenticationStatus === 'loading') return null;
               return (
                 <Button
-                  onClick={openConnectModal}
+                  onClick={requestWalletConnection}
                   size="sm"
                   className="h-8 md:h-9 px-3 md:px-4 bg-gradient-to-r from-[#1f1f5f] via-[#293b7d] to-[#16737d] text-white hover:opacity-90 gap-1.5"
                 >

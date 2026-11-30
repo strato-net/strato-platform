@@ -59,13 +59,13 @@ import {
 } from "@/components/ui/select";
 import DepositProgressModal, { DepositStep } from "./DepositProgressModal";
 import MetalBuyProgressModal, { type MetalBuyStep } from "./MetalBuyProgressModal";
-import { useConnectModal } from "@rainbow-me/rainbowkit";
 import { Link, useNavigate } from "react-router-dom";
 import { ArrowDownToLine, Gem, CheckCircle2, ChevronLeft, ChevronRight, AlertTriangle, Mail } from "lucide-react";
 import { WAD, METAL_BUY_CALLS, metalPurchasesEnabled } from "@/lib/constants";
 import type { WalletTxProgressEvent } from "@/lib/axios";
 import { isTxPending, isTxSubmitted } from "@/utils/transactionStatus";
 import { captureApi } from "@/lib/analytics";
+import { requestWalletConnection } from "@/lib/auth";
 
 /** Step 3 card APY row: fixed slot so cards match height with/without APY and vs skeleton */
 const STEP3_APY_ROW_CLASS = "mt-0.5 flex min-h-[18px] items-center";
@@ -351,7 +351,6 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
   const { writeContractAsync } = useWriteContract();
   const { switchChainAsync } = useSwitchChain();
   const { signTypedDataAsync } = useSignTypedData();
-  const { openConnectModal } = useConnectModal();
   const { toast } = useToast();
   const { userAddress, stratoAddress, externalEvmWalletAddress, isExternalEvmWalletConnected, isAppAuthenticated } = useUser();
   const { fetchUsdstBalance, feeQuote } = useTokenContext();
@@ -1393,7 +1392,7 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
           {metalPurchasesEnabled && <div className="grid grid-cols-2 gap-3">
             <button
               type="button"
-              onClick={() => { if (guestMode) openConnectModal?.(); else setFundingMode("bridge"); }}
+              onClick={() => { if (guestMode) requestWalletConnection(); else setFundingMode("bridge"); }}
               className={`relative rounded-md border-2 p-3 text-left transition-colors ${
                 fundingMode === "bridge"
                   ? "border-blue-500 bg-blue-500/5 dark:bg-blue-500/10"
@@ -1407,7 +1406,7 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
             </button>
             <button
               type="button"
-              onClick={() => { if (guestMode) openConnectModal?.(); else { setFundingMode("metals"); fetchTokens(); } }}
+              onClick={() => { if (guestMode) requestWalletConnection(); else { setFundingMode("metals"); fetchTokens(); } }}
               className={`relative rounded-md border-2 p-3 text-left transition-colors ${
                 fundingMode === "metals"
                   ? "border-blue-500 bg-blue-500/5 dark:bg-blue-500/10"
@@ -1604,6 +1603,13 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
               </button>
             )}
           </div>
+          {stratoRecipientHex && !guestMode && (
+            <p className="text-[11px] text-muted-foreground">
+              {isAppAuthenticated
+                ? "Credited to your STRATO account."
+                : "Credited to this wallet's own STRATO address, separate from any email account."}
+            </p>
+          )}
 
           <div className="relative">
             {metalPurchasesEnabled && <CrossfadePanel active={fundingMode === "metals"}>
