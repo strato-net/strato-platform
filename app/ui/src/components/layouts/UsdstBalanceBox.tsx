@@ -1,6 +1,7 @@
 import React, { useEffect, useState, useMemo } from "react";
 import { useUser } from "@/context/UserContext";
 import { useTokenContext } from "@/context/TokenContext";
+import { useUserTokens } from "@/context/UserTokensContext";
 import { Card, CardContent } from "@/components/ui/card";
 import { Coins, AlertTriangle, HelpCircle, Minus } from "lucide-react";
 import { Link, useLocation } from "react-router-dom";
@@ -10,7 +11,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Token } from "@/interface";
 
-// Warn at this many transactions or fewer, or when only gas sponsored ones are left; none left is critical
+// Warn at this many transactions or fewer; none left is critical
 const LOW_CALLS = 10n;
 // USDST buying STRATO pays the pool's 0.30% fee on top of the $0.01 a transaction is worth
 const POOL_FEE_BPS = 30n;
@@ -31,6 +32,7 @@ const formatCalls = (scaled: bigint) =>
 const UsdstBalanceBox: React.FC = () => {
   const { userAddress, isLoggedIn } = useUser();
   const { feeQuote, loadingUsdstBalance, fetchUsdstBalance, getToken } = useTokenContext();
+  const { activeTokens, inactiveTokens } = useUserTokens();
   const currency = feeQuote?.currency ?? "STRATO";
   const location = useLocation();
   const [isMinimized, setIsMinimized] = useState(false);
@@ -79,17 +81,18 @@ const UsdstBalanceBox: React.FC = () => {
       },
     ];
     const sponsored = BigInt(feeQuote.vouchers);
-    const paid = paidRows.reduce((sum, row) => sum + row.calls, 0n) / ONE;
     const rows = [
       ...paidRows,
       { label: "Gas sponsored transactions", detail: "One transaction each, used first", calls: sponsored * ONE },
     ];
-    return { rows, stratoQuoted, priced, paid, total: rows.reduce((sum, row) => sum + row.calls, 0n) / ONE };
+    return { rows, stratoQuoted, priced, total: rows.reduce((sum, row) => sum + row.calls, 0n) / ONE };
   }, [feeQuote]);
 
   const total = loadingUsdstBalance ? null : fees?.total ?? null;
-  const isCriticalBalance = total === 0n;
-  const isLowBalance = total !== null && total > 0n && (total <= LOW_CALLS || fees?.paid === 0n);
+  // An account that holds nothing yet is new: point it at bridging in instead of warning
+  const isNewAccount = total === 0n && activeTokens.length === 0 && inactiveTokens.length === 0;
+  const isCriticalBalance = total === 0n && !isNewAccount;
+  const isLowBalance = total !== null && total > 0n && total <= LOW_CALLS;
 
   // Don't render if user is not logged in or if on homepage
   if (!userAddress || location.pathname === "/") {
@@ -230,6 +233,15 @@ const UsdstBalanceBox: React.FC = () => {
                 </Link>
               </div>
             </div>
+          </div>
+        )}
+
+        {isNewAccount && (
+          <div className="mt-2 pt-2 border-t border-border text-xs text-blue-600 dark:text-blue-400">
+            <p className="font-medium">New to STRATO? Start by bridging in funds to pay for transactions.</p>
+            <Link to="/dashboard/deposits" className="underline hover:no-underline font-medium">
+              Bridge in →
+            </Link>
           </div>
         )}
       </CardContent>
