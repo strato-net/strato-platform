@@ -1044,7 +1044,8 @@ setArrayElement array elementT cells slot value = memoryReferenceForkActive >>= 
     Just _ -> rebuild =<< for cells (\cell -> maybe (pure cell) createVar (plainValue cell))
   where
     rebuild from = do
-      cell <- liftIO $ Variable elementT <$> newIORef value
+      checked <- enforceUnsignedType elementT value
+      cell <- liftIO $ Variable elementT <$> newIORef checked
       setVar array . SArray elementT $ from V.// [(slot, cell)]
     plainValue (Constant plain) = Just plain
     plainValue (TypedVariable _ var) = plainValue var
@@ -1550,8 +1551,7 @@ expToVar' (CC.ArrayExpression _ exps) = do
         Constant _ -> pure var
   vars <- for exps $ snapshot <=< expToVar
   --  return $ Constant $ SArray (error "array type from array literal not known") $ V.fromList vars
-  elementT <- maybe (pure undeterminedType) (fmap typeOfValue . weakGetVar) (listToMaybe vars)
-  return $ Constant $ SArray elementT $ V.fromList vars
+  return $ Constant $ SArray undeterminedType $ V.fromList vars
 expToVar' expression@(CC.Ternary _ condition expr1 expr2) = do
   inferred <- expressionTypeFor expression
   unsigned <- case inferred of

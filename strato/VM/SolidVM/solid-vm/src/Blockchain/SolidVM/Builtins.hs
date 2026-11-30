@@ -58,7 +58,7 @@ pushValue (SArray t vec) (Just variable) vals | mutable variable = do
   let av = case vals of
              [] -> SNULL
              (a:_) -> a
-  newVar <- createVar av
+  newVar <- createVar =<< enforceUnsignedType t av
   let newArr = V.snoc vec newVar
   setVar variable (SArray t newArr)
   pure $ Constant (SInteger $ fromIntegral $ V.length newArr)
