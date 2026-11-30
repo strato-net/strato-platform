@@ -35,6 +35,12 @@ local verify_opts = {
 local theme = ngx.var.arg_theme
 local auth_params = (theme == "dark" or theme == "light") and { theme = theme } or nil
 
+-- /login?signup=1 opens Keycloak's registration page instead of sign-in
+if ngx.var.arg_signup == "1" then
+  auth_params = auth_params or {}
+  auth_params.prompt = "create"
+end
+
 -- Honor a same-origin returnTo for the post-logout landing page. Lets the SMD
 -- return to /smd/ (logged-out/guest mode) instead of the app root. Validated to
 -- prevent open redirects / header injection. Falls back to the node root.
