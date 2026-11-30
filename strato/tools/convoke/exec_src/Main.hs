@@ -19,7 +19,9 @@ import Control.Concurrent.Async
 import Control.Exception
 import Control.Monad
 import Text.Read (readMaybe)
-import Data.Maybe (catMaybes)
+import Data.List (partition)
+import Data.Maybe (catMaybes, fromMaybe)
+import Data.Time.Clock (NominalDiffTime, UTCTime, diffUTCTime, getCurrentTime)
 import qualified ShellWords as Sh
 import System.FilePath ((</>))
 import Log
@@ -35,20 +37,39 @@ pidFile = "pids.txt"
 logsDir :: FilePath
 logsDir = "logs"
 
--- Parse a shell-style command line into (cmd, args)
-parseLine :: String -> Maybe (FilePath, [String])
+-- | A line of commands.txt. A leading @restart marks a process convoke
+-- restarts when it exits (see 'supervise'); any other process that exits stops
+-- the whole node.
+data Command = Command
+  { cmdRestart :: Bool
+  , cmdName :: FilePath
+  , cmdArgs :: [String]
+  }
+
+-- Parse a shell-style command line
+parseLine :: String -> Maybe Command
 parseLine line =
   case Sh.parse line of
     Left _ -> Nothing
     Right [] -> Nothing
-    Right ("@restart":cmd:args) -> Just (cmd, args)
     Right ["@restart"] -> Nothing
-    Right (cmd:args) -> Just (cmd, args)
+    Right ("@restart":cmd:args) -> Just (Command True cmd args)
+    Right (cmd:args) -> Just (Command False cmd args)
+
+-- | A running child process, with what it takes to relaunch it.
+data Child = Child
+  { childCommand :: Command
+  , childPid :: ProcessID
+  , childStarted :: UTCTime
+  , childAsync :: Async (ExitCode, ProcessID, FilePath)
+  }
 
 -- Launch a command and track its PID
-launchCommand :: (FilePath, [String]) -> IO (Async (ExitCode, ProcessID, FilePath))
-launchCommand (cmd, args) = do
-  let logFile = logsDir </> cmd
+launchCommand :: Command -> IO Child
+launchCommand c = do
+  let cmd = cmdName c
+      args = cmdArgs c
+      logFile = logsDir </> cmd
   createDirectoryIfMissing True logsDir
   -- Append so logs survive restarts (like the docker service logs, which use
   -- ">>"); strato-logrotate bounds their growth. Append mode is also required
@@ -75,10 +96,19 @@ launchCommand (cmd, args) = do
       -- at setup time (see Blockchain.Init.RtsFlags), and support needs to see
       -- what a node is actually running with from convoke.log alone.
       say $ "Started: " ++ unwords (cmd : args) ++ " (PID " ++ show pid ++ ")"
-      async $ do
+      started <- getCurrentTime
+      a <- async $ do
         ec <- waitForProcess ph
         hClose h
         return (ec, pid, cmd)
+      return $ Child c pid started a
+
+-- | Rewrite pids.txt from the children that are actually running. A restarted
+-- command would otherwise leave its dead PID behind, and 'killAllProcesses'
+-- signals every PID it reads: once the kernel recycles that number, shutdown
+-- would signal an unrelated process group.
+writePidFile :: [Child] -> IO ()
+writePidFile children = writeFile pidFile $ unlines (map (show . childPid) children)
 
 
 
@@ -208,6 +238,78 @@ raiseOpenFileLimit = do
       say $ "Raised open-file soft limit from " ++ show s ++ " to " ++ show wanted
     _ -> return ()
 
+-- | How many times in a row a single command may be restarted before convoke
+-- treats its failure as permanent and stops the node.
+maxRestarts :: Int
+maxRestarts = 8
+
+-- | A child that stays up this long has recovered, so its restart budget is
+-- returned. Anything shorter is a crash loop and keeps spending it.
+restartBudgetReset :: NominalDiffTime
+restartBudgetReset = 300
+
+-- | Pause before the Nth restart, doubling each time up to a cap:
+-- 2+4+8+16+30+30+30+30 seconds over the 8 restarts.
+restartDelay :: Int -> Int
+restartDelay attempt = min (30 * 1000 * 1000) (2 * 1000 * 1000 * (2 ^ max 0 (attempt - 1)))
+
+-- | Wait on the children, restarting those marked @restart when they exit.
+--
+-- Returns 'True' for a clean interrupt, and 'False' when a process without the
+-- mark exited or a marked one used up its restart budget; either way the caller
+-- stops the node.
+--
+-- Only processes without state a restart can lose carry the mark (strato-p2p,
+-- the API servers, ethereum-discover, ...; see Generator.hs in strato-init).
+-- The sequencer, vm-runner and the indexers stop the node when they exit, so a
+-- failure there surfaces instead of being replayed.
+supervise :: [Child] -> IO Bool
+supervise = go []
+  where
+    go budgets children = do
+      result <- awaitAnyOrInterrupt (map childAsync children)
+      case result of
+        Nothing -> do
+          say "Interrupted by Ctrl-C"
+          return True
+        Just (finished, (exitCode, pid, cmd)) -> do
+          say $ "ERROR: Process " ++ cmd ++ " (PID " ++ show pid ++ ") exited with: " ++ show exitCode
+          tailFile 20 (logsDir </> cmd)
+          case partition ((== finished) . childAsync) children of
+            (c : _, survivors) | cmdRestart (childCommand c) -> do
+              now <- getCurrentTime
+              let ranFor = diffUTCTime now (childStarted c)
+                  attempt
+                    | ranFor >= restartBudgetReset = 1
+                    | otherwise = 1 + fromMaybe 0 (lookup cmd budgets)
+              if attempt > maxRestarts
+                then do
+                  say $ "Giving up on " ++ cmd ++ ": " ++ show maxRestarts
+                          ++ " restarts without staying up for " ++ show restartBudgetReset
+                          ++ ". Stopping the node."
+                  return False
+                else do
+                  say $ "Restarting " ++ cmd ++ " (attempt " ++ show attempt ++ " of "
+                          ++ show maxRestarts ++ "; it ran for " ++ show ranFor ++ ")"
+                  -- What its group left behind (workers holding its ports) goes
+                  -- first. The leader is gone, so usually nothing is left.
+                  _ <- try (signalProcess sigKILL (negate pid)) :: IO (Either SomeException ())
+                  threadDelay (restartDelay attempt)
+                  -- Masked, so an interrupt cannot land between the launch and
+                  -- the pid file that lets shutdown find the new process.
+                  attempted <- mask_ $ do
+                    r <- try (launchCommand (childCommand c))
+                    either (const $ pure ()) (writePidFile . (: survivors)) r
+                    pure r
+                  case attempted of
+                    Left e -> do
+                      say $ "Could not restart " ++ cmd ++ ": "
+                              ++ displayException (e :: SomeException) ++ ". Stopping the node."
+                      return False
+                    Right restarted ->
+                      go ((cmd, attempt) : filter ((/= cmd) . fst) budgets) (restarted : survivors)
+            _ -> return False
+
 main :: IO ()
 main = do
   setupLogging
@@ -233,22 +335,16 @@ main = do
   say $ "Launching " ++ show (length commandList) ++ " processes..."
   -- Before the first wait, so no signal arrives while the handler is unset.
   installInterruptHandler
-  asyncs <- sequence $ map launchCommand commandList
+  children <- mapM launchCommand commandList
 
-  result <- awaitAnyOrInterrupt asyncs `catch` \e -> case e of
-    UserInterrupt -> return Nothing
+  -- An interrupt can also land outside the wait, during a restart's pause.
+  interrupted <- supervise children `catch` \e -> case e of
+    UserInterrupt -> True <$ say "Interrupted by Ctrl-C"
     _ -> throwIO e
   -- Finish cleanup even if strato-down signals after a child has failed.
   _ <- installHandler sigTERM Ignore Nothing
   _ <- installHandler sigINT Ignore Nothing
-  case result of
-    Just (_, (exitCode, pid, cmd)) -> do
-      say $ "ERROR: Process " ++ cmd ++ " (PID " ++ show pid ++ ") exited with: " ++ show exitCode
-      killAllProcesses
-      tailFile 20 (logsDir </> cmd)
-    Nothing -> do
-      say "Interrupted by Ctrl-C"
-      killAllProcesses
+  killAllProcesses
 
   -- Stop docker compose on shutdown (unless --no-docker)
   unless noDocker dockerComposeDown
@@ -256,3 +352,5 @@ main = do
   removeFile pidFile `catch` \e ->
     say $ "Warning: could not delete pid file: " ++ show (e :: IOError)
   say "Shutdown complete."
+  -- A failure stops the node; say so to whatever started convoke.
+  unless interrupted $ exitWith (ExitFailure 1)
