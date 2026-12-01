@@ -33,7 +33,7 @@ encodeDynamicValue (SBytes bs) = pure $ ABI.encodeDynamicBytes bs
 encodeDynamicValue (SString s) = pure $
   let bs = BC.pack s
   in ABI.encodeDynamicBytes bs
-encodeDynamicValue (SArray vec) = do
+encodeDynamicValue (SArray _ vec) = do
   elems <- traverse weakGetVar (V.toList vec)
   encoded <- abiEncode elems
   pure $ ABI.encodeDynamicArray (length elems) encoded
@@ -61,6 +61,6 @@ abiEncodePacked = fmap ABI.abiEncodePacked . traverse encodeValuePacked
     encodeValuePacked (SString s)        = pure $ BC.pack s
     encodeValuePacked (SBytes bs)        = pure bs
     encodeValuePacked (SEnumVal _ _ w)   = pure $ encodeUint256 (fromIntegral w)
-    encodeValuePacked (SArray vec)       = ABI.abiEncodePacked <$> traverse (encodeValuePacked <=< weakGetVar) (V.toList vec)
+    encodeValuePacked (SArray _ vec)       = ABI.abiEncodePacked <$> traverse (encodeValuePacked <=< weakGetVar) (V.toList vec)
     encodeValuePacked SNULL              = pure B.empty
     encodeValuePacked _                  = pure B.empty

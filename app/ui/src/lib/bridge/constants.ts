@@ -5,6 +5,8 @@ import { ChainHints } from './types';
 // Core Constants
 export const NATIVE_TOKEN_ADDRESS = '0x0000000000000000000000000000000000000000' as const;
 export const PERMIT2_ADDRESS = '0x000000000022D473030F116dDEE9F6B43aC78BA3' as const;
+// Gas kept back from a native-token Max: DepositRouter.depositETH plus headroom
+export const DEPOSIT_ETH_GAS_RESERVE = 150_000n;
 
 // UI Constants
 export const ITEMS_PER_PAGE = 10;

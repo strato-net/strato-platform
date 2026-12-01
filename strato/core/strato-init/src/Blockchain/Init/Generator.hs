@@ -77,13 +77,13 @@ createGenesisInfo network =
     "beryllium" -> HELIUM.berylliumGenesisBlock
     _ -> HELIUM.genesisBlock
 
--- | Processes convoke keeps restarting for as long as they keep exiting.
--- Everything else (the sequencer and vm-runner, which share consensus state)
--- is restarted only a bounded number of times before convoke gives up and
--- takes the whole directory down.
--- strato-p2p is restartable: its state is the peer store and the
--- connections it rebuilds from it, and it exits on purpose when the SQLite
--- peer store is wedged (see 'Blockchain.DB.SQLDB.guardPeerStore').
+-- | Processes convoke restarts when they exit, with backoff and a bounded number
+-- of times in a row (see convoke's supervise). Each holds no state a restart can
+-- lose: strato-p2p's is the peer store and the connections it rebuilds from it,
+-- and it exits on purpose when the SQLite peer store is wedged (see
+-- 'Blockchain.DB.SQLDB.guardPeerStore'). Any other process stops the whole node
+-- when it exits: the sequencer and vm-runner share consensus state, and an
+-- indexer that failed must not carry on with data missing.
 restartable :: String -> String
 restartable = ("@restart " ++)
 
@@ -144,10 +144,10 @@ createCommandsFile role = do
           -- (sqlDiff, off through roleRunsCirrus in ethconf) and not the
           -- balance and nonce updates the VM publishes in its place.
           ++ (if roleRunsCirrus role then "" else " --publishAddressState=false")
-      , restartable ("strato-indexer" ++ indexerFlags)
+      , "strato-indexer" ++ indexerFlags
       ]
       -- Cirrus serves the API; a validator has none to serve.
-      ++ [restartable "slipstream +RTS -T -RTS" | roleRunsCirrus role]
+      ++ ["slipstream +RTS -T -RTS" | roleRunsCirrus role]
       ++ [restartable "strato-network-monitor"]
       -- A core cell takes the API tier's transactions through its ingress;
       -- a monolith's strato-api writes its own stream directly.

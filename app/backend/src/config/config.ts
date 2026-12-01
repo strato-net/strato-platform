@@ -46,6 +46,10 @@ export const partnerReferralsKey = process.env.PARTNER_INTERNAL_KEY;
 // Direct Postgres access to cirrus DB (used instead of Cirrus/PostgREST for heavy queries)
 export const cirrusDbName = "cirrus";
 
+// Rows per page when a Cirrus read pages through every match (cirrusGetAll).
+// Below the 10,000-row PostgREST cap, so a short page is the last one.
+export const cirrusPageRows = 5000;
+
 // Smart contract addresses
 export const burnAddress = process.env.BURN_ADDRESS || "0000000000000000000000000000000000000000";
 export const priceOracle = process.env.PRICE_ORACLE || "0000000000000000000000000000000000001002";
@@ -227,7 +231,7 @@ export const defaultSilvstYieldVaultFor: Record<string, string> = {
 };
 
 export const defaultVestingPoolFor: Record<string, string> = {
-  "114784819836269": "cbdce547b625a90dd211c3eeede43d1f77ac9b84", // Helium testnet
+  "114784819836269": "f412ebeba45bdd7426d2f417a9a97c3e92f4c444", // Helium testnet
 };
 
 /*

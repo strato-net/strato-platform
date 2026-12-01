@@ -168,9 +168,10 @@ Restarting the cells on the version they run is a pipeline run with
 `scripts/ha.sh testnet-app cells restart [<id>]`: each cell is drained,
 restarted and back on the chain before the next, standbys first.
 
-Each cell also restarts itself. The node stops whole when any one of its
-processes exits (convoke), while systemd goes on reporting `strato-cell`
-active, so nothing else brings it back. `strato-cell-watchdog` restarts the
+Each cell also restarts itself. convoke restarts only the node's stateless
+processes. When any other one exits, or a restarted one keeps exiting, the node
+stops whole while systemd goes on reporting `strato-cell` active, so nothing
+else brings it back. `strato-cell-watchdog` restarts the
 node in place once it has been unhealthy for 2 minutes, at most once every 30
 minutes, and only after the node has followed the chain since the watchdog
 started (a bootstrap or an upgrade's catch-up is left alone). Each restart is
