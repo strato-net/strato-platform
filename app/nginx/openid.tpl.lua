@@ -94,6 +94,7 @@ local wallet_auth_routes = {
 }
 
 local wallet_auth_route_prefixes = {
+  "/api/airdrop/",
   "/api/cdp/",
   "/api/earn/",
   "/api/lend/",
