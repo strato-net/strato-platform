@@ -1109,7 +1109,7 @@ aggEventToCollectionRow ae ev arrayName (index, value) =
 
 getArraysFromEvents :: [(Text, SVMValue.Value)] -> (Text, [(Value, Value)])
 getArraysFromEvents evArgs = do
-  let li = [(name, SVMValue.renderValue v) | (name, v@(SVMValue.SArray _)) <- evArgs]
+  let li = [(name, SVMValue.renderValue v) | (name, v@(SVMValue.SArray _ _)) <- evArgs]
   case li of
     [] -> ("", [])
     (arrayName, arrayStr):_ ->

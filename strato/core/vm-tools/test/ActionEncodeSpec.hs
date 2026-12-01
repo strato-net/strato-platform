@@ -111,9 +111,9 @@ genValue depth =
         else
           [ SStruct <$> genText <*> (M.fromList <$> listOf ((,) <$> genText <*> (Constant <$> genValue (depth - 1))))
           , STuple . V.fromList <$> listOf (Constant <$> genValue (depth - 1))
-          , SArray . V.fromList <$> listOf (Constant <$> genValue (depth - 1))
+          , SArray undeterminedType . V.fromList <$> listOf (Constant <$> genValue (depth - 1))
           , -- 'Ord Value' is only defined within one constructor, so keys are all integers
-            SMap . M.fromList <$> listOf ((,) <$> (SInteger <$> genInteger) <*> (Constant <$> genValue (depth - 1)))
+            SMap undeterminedType undeterminedType . M.fromList <$> listOf ((,) <$> (SInteger <$> genInteger) <*> (Constant <$> genValue (depth - 1)))
           ]
 
 genDecimal :: Gen Decimal
