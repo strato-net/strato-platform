@@ -1,5 +1,5 @@
 import axios, { AxiosInstance, AxiosRequestConfig, AxiosResponse, InternalAxiosRequestConfig } from "axios";
-import { nodeUrl, bridgeUrl } from "../config/config";
+import { nodeUrl, bridgeUrl, cirrusPageRows } from "../config/config";
 import { requestContext } from "./requestContext";
 import { markFailedNodeCall, nodeCallWatch } from "./sharedPromise";
 import { traceparentHeader } from "./tracing";
@@ -93,6 +93,26 @@ export const strato = makeTokenClient(_strato);
 export const cirrus = makeTokenClient(_cirrus);
 export const bloc = makeTokenClient(_bloc);
 export const eth = makeTokenClient(_eth);
+
+// Every row a Cirrus read matches. Cirrus returns at most POSTGREST_MAX_ROWS
+// rows and drops the rest without an error, so this reads a page at a time.
+// `order` must be a total order (end it with a unique column), or rows move
+// between pages.
+export const cirrusGetAll = async <T = any>(
+  token: string,
+  url: string,
+  params: Record<string, string> & { order: string }
+): Promise<T[]> => {
+  const rows: T[] = [];
+  for (let offset = 0; ; offset += cirrusPageRows) {
+    const { data } = await cirrus.get<T[]>(token, url, {
+      params: { ...params, limit: cirrusPageRows, offset },
+    });
+    const page = Array.isArray(data) ? data : [];
+    rows.push(...page);
+    if (page.length < cirrusPageRows) return rows;
+  }
+};
 
 // Bridge client needs to be initialized after bridgeUrl is set
 let bridgeClient: ReturnType<typeof makeTokenClient> | null = null;

@@ -360,12 +360,11 @@ WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
 systemctl enable --now strato-cell.service
-# The node stops whole when any one of its processes exits, and nothing starts
-# it again before it has followed the chain once (the watchdog arms only
-# then). A first start can end that way within seconds: strato-p2p and
-# ethereum-discover both open the new peer store, and the one that finds it
-# locked exits. So see that the node stays up, and start it again when it did
-# not; that also starts the node of a bootstrap that is run again.
+# The node stops whole when one of its stateful processes exits, or a restarted
+# one keeps exiting, and nothing starts it again before it has followed the
+# chain once (the watchdog arms only then). So see that the node stays up, and
+# start it again when it did not; that also starts the node of a bootstrap that
+# is run again.
 for attempt in 1 2 3 4 5 6; do
   sleep 45
   pgrep -x convoke >/dev/null && break

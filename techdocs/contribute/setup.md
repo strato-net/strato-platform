@@ -189,7 +189,7 @@ strato-up mynode --network=helium --snapshot
     - `commands.txt` (the list of native processes)
     - `logs/`
 2. With `--snapshot`, restores the snapshot into the new node directory. If `mynode/` already exists, it ignores `--snapshot`.
-3. Starts `convoke` in the background. `convoke` runs `docker compose -p strato up -d --wait`, then starts each line of `commands.txt` as a host process. If any process exits, convoke tears the whole node down.
+3. Starts `convoke` in the background. `convoke` runs `docker compose -p strato up -d --wait`, then starts each line of `commands.txt` as a host process. It restarts a process marked `@restart` when it exits. If any other process exits, or a marked one keeps exiting, convoke tears the whole node down.
 
 Other notes:
 

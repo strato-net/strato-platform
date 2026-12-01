@@ -1383,10 +1383,11 @@ expToVar' x@(CC.MemberAccess _ expr name) = do
     (SBuiltinVariable "block", "prevProposer") -> Constant . flip SAddress False . pfProposer <$> getPrevBlockFacts
     (SBuiltinVariable "block", "prevIntendedProposer") -> Constant . flip SAddress False . pfIntendedProposer <$> getPrevBlockFacts
     (SBuiltinVariable "block", "prevRound") -> Constant . SInteger . pfRound <$> getPrevBlockFacts
+    -- Only V1 headers have these fields; the getters cover every header version.
     (SBuiltinVariable "block", "difficulty") ->
-      (Constant . SInteger . BlockHeader.difficulty . Env.blockHeader) <$> getEnv
+      (Constant . SInteger . BlockHeader.getBlockDifficulty . Env.blockHeader) <$> getEnv
     (SBuiltinVariable "block", "gaslimit") ->
-      (Constant . SInteger . BlockHeader.gasLimit . Env.blockHeader) <$> getEnv
+      (Constant . SInteger . BlockHeader.getBlockGasLimit . Env.blockHeader) <$> getEnv
     (SBuiltinVariable "block", "chainid") ->
       return $ Constant $ SInteger (Conf.networkID (networkConfig ethConf))
     (SBuiltinVariable "abi", "encode") -> return $ Constant $ SFunction "abiEncode" Nothing

@@ -591,7 +591,9 @@ eventLoop ctx = execStateC ctx $
          when (v == v') $ do
           committors <- use committed
           unless (M.member (Validator $ sender auth) committors) . yieldL $ OMsg auth ccc
-          cs <- committed <%= M.insert (Validator $ sender auth) (di, seal)
+          -- A validator's later COMMIT for the same digest keeps the seal it
+          -- sent first; one for another digest replaces it.
+          cs <- committed <%= M.insertWith (\new old -> if fst new == fst old then old else new) (Validator $ sender auth) (di, seal)
           weights <- gets currentVoteWeights
           let votes = M.filter ((== di) . fst) cs
               quorum = hasSupermajority weights $ M.keysSet votes

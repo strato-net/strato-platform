@@ -3,7 +3,7 @@
  * Cirrus tables, quotes swaps by simulating the contract's tick-walking loop over
  * indexed tick data, and builds/submits PoolV3 transactions. No V2 pool code paths.
  */
-import { cirrus } from "../../utils/appApiHelper";
+import { cirrus, cirrusGetAll } from "../../utils/appApiHelper";
 import { isMissingTableError } from "../../utils/cirrusErrors";
 import { buildFunctionTx } from "../../utils/txBuilder";
 import { governedInput } from "./user.service";
@@ -189,12 +189,11 @@ const fetchSwaps24h = async (
   const byPool = new Map<string, Swap24h[]>();
   if (poolAddresses.length === 0) return byPool;
   try {
-    const { data } = await cirrus.get(accessToken, `/${PoolV3SwapEvent}`, {
-      params: {
-        address: `in.(${poolAddresses.join(",")})`,
-        select: POOL_V3_SWAP_24H_SELECT_FIELDS.join(","),
-        block_timestamp: `gte.${toUTCTime(new Date(sinceMs))}`,
-      },
+    const data = await cirrusGetAll(accessToken, `/${PoolV3SwapEvent}`, {
+      address: `in.(${poolAddresses.join(",")})`,
+      select: POOL_V3_SWAP_24H_SELECT_FIELDS.join(","),
+      block_timestamp: `gte.${toUTCTime(new Date(sinceMs))}`,
+      order: "id.asc",
     });
     type Row = { address: string; amount0: string; amount1: string; liquidity: string };
     for (const ev of (data as Row[]) ?? []) {
@@ -325,13 +324,12 @@ const fetchTvlHistory = async (
   const byPool = new Map<string, TvlSample[]>();
   if (poolAddresses.length === 0) return byPool;
   try {
-    const { data } = await cirrus.get(accessToken, "/history@storage", {
-      params: {
-        address: `in.(${poolAddresses.join(",")})`,
-        select: POOL_V3_TVL_HISTORY_SELECT_FIELDS.join(","),
-        valid_to: `gte.${new Date(sinceMs).toISOString().slice(0, 19)}`,
-        order: "valid_from.asc",
-      },
+    // A storage snapshot is one per contract per block.
+    const data = await cirrusGetAll(accessToken, "/history@storage", {
+      address: `in.(${poolAddresses.join(",")})`,
+      select: POOL_V3_TVL_HISTORY_SELECT_FIELDS.join(","),
+      valid_to: `gte.${new Date(sinceMs).toISOString().slice(0, 19)}`,
+      order: "valid_from.asc,address.asc,block_hash.asc",
     });
     type Row = {
       address: string;
@@ -841,13 +839,14 @@ export const getLiquidityDistribution = async (
 
 const fetchInitializedTicks = async (accessToken: string, poolAddress: string): Promise<v3.TickData[]> => {
   try {
-    const { data } = await cirrus.get(accessToken, `/${PoolV3Ticks}`, {
-      params: {
-        address: `eq.${normalizeAddress(poolAddress)}`,
-        // `initialized` is a struct field inside the value JSONB, not a top-level column,
-        // so it cannot be a server-side filter here — filter the fetched rows below.
-        select: POOL_V3_TICK_SELECT_FIELDS.join(","),
-      },
+    const data = await cirrusGetAll(accessToken, `/${PoolV3Ticks}`, {
+      address: `eq.${normalizeAddress(poolAddress)}`,
+      // `initialized` is a struct field inside the value JSONB, not a top-level column,
+      // so it cannot be a server-side filter here — filter the fetched rows below.
+      select: POOL_V3_TICK_SELECT_FIELDS.join(","),
+      // Ghost rows share a tick's key and can share its block; the value tells
+      // them apart, and rows equal in all three are interchangeable.
+      order: "key.asc,block_number.asc,value.asc",
     });
     // The table can hold ghost rows per tick: zero-valued rows materialized by reads,
     // sometimes in the SAME block as the real write (observed on node5). Keep one row

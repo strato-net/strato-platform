@@ -1,4 +1,4 @@
-import { cirrus, bloc } from "../../../utils/appApiHelper";
+import { cirrus, cirrusGetAll, bloc } from "../../../utils/appApiHelper";
 import { constants } from "../../../config/constants";
 
 
@@ -279,12 +279,11 @@ export const fetchClaimedRewards = async (
   rewardsAddress: string
 ): Promise<Map<string, bigint>> => {
   try {
-    const { data: events = [] } = await cirrus.get(accessToken, "/event", {
-      params: {
-        address: `eq.${rewardsAddress}`,
-        event_name: `eq.RewardsClaimed`,
-        select: "attributes",
-      },
+    const events = await cirrusGetAll(accessToken, "/event", {
+      address: `eq.${rewardsAddress}`,
+      event_name: `eq.RewardsClaimed`,
+      select: "attributes",
+      order: "id.asc",
     });
 
  return events.reduce((map: Map<string, bigint>, event: any) => {
