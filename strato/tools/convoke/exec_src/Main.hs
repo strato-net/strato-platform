@@ -23,7 +23,7 @@ import Data.List (partition, sortOn)
 import Data.Maybe (catMaybes)
 import Data.Time.Clock (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime, getCurrentTime)
 import qualified ShellWords as Sh
-import System.FilePath ((</>))
+import System.FilePath ((</>), takeFileName)
 import Log
 import WaitAnyOrInterrupt
 
@@ -55,6 +55,12 @@ parseLine line =
     Right ["@restart"] -> Nothing
     Right ("@restart":cmd:args) -> Just (Command True cmd args)
     Right (cmd:args) -> Just (Command False cmd args)
+
+-- | Processes holding chain or index state that a restart can lose. They stop
+-- the node when they exit even if commands.txt marks them @restart, as older
+-- files do for strato-indexer and slipstream.
+stateful :: [FilePath]
+stateful = ["strato-sequencer", "vm-runner", "strato-indexer", "slipstream"]
 
 -- | A running child process, with what it takes to relaunch it.
 data Child = Child
@@ -277,7 +283,7 @@ data Pending = Pending
 -- Only processes without state a restart can lose carry the mark (strato-p2p,
 -- the API servers, ethereum-discover, ...; see Generator.hs in strato-init).
 -- The sequencer, vm-runner and the indexers stop the node when they exit, so a
--- failure there surfaces instead of being replayed. A restart waits out its
+-- failure there surfaces instead of being replayed; see 'stateful'. A restart waits out its
 -- delay as a timer, so convoke goes on watching the other processes meanwhile
 -- and stops the node as soon as one of them exits.
 supervise :: [Child] -> IO ()
@@ -347,7 +353,10 @@ main = do
   unless exists $ error "commands.txt not found"
 
   rawLines <- lines <$> readFile commandsFile
-  let commandList = catMaybes $ map parseLine rawLines
+  commandList <- forM (catMaybes $ map parseLine rawLines) $ \c ->
+    if cmdRestart c && takeFileName (cmdName c) `elem` stateful
+      then c { cmdRestart = False } <$ say ("Ignoring @restart on " ++ cmdName c ++ ": it stops the node when it exits.")
+      else pure c
 
   unless (not (null commandList)) $
     error "No valid commands found in commands.txt"
