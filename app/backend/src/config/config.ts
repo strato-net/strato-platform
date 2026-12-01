@@ -231,7 +231,9 @@ export const defaultVestingPoolFor: Record<string, string> = {
 };
 
 // The STRATO airdrop's claim contract (SnapshotClaim). A network without an entry has no Airdrop tab.
-export const defaultAirdropClaimFor: Record<string, string> = {};
+export const defaultAirdropClaimFor: Record<string, string> = {
+  "114784819836269": "31106a8ea4f46ab5eba64aad8b1d9573d4cabf45", // Helium testnet
+};
 
 /*
    How far back the admin "Executed Issues" list looks. IssueExecuted grows with every
