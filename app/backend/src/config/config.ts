@@ -46,6 +46,10 @@ export const partnerReferralsKey = process.env.PARTNER_INTERNAL_KEY;
 // Direct Postgres access to cirrus DB (used instead of Cirrus/PostgREST for heavy queries)
 export const cirrusDbName = "cirrus";
 
+// Rows per page when a Cirrus read pages through every match (cirrusGetAll).
+// Below the 10,000-row PostgREST cap, so a short page is the last one.
+export const cirrusPageRows = 5000;
+
 // Smart contract addresses
 export const burnAddress = process.env.BURN_ADDRESS || "0000000000000000000000000000000000000000";
 export const priceOracle = process.env.PRICE_ORACLE || "0000000000000000000000000000000000001002";
