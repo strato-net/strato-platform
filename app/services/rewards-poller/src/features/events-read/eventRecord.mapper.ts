@@ -16,6 +16,42 @@ export const parseJson = (input: any): any => {
   return input;
 };
 
+// Every row of a query up to the row with id `lastId`, read in pages ordered by
+// id: a page starts after the last id of the one before. `getPage` adds the
+// paging parameters it is given to the query, whose `select` must include `id`.
+//
+// The event reads of a cycle share one cursor, so each has to be complete up to
+// the same point. A read that Cirrus cut short at its row limit, or one that
+// saw later blocks than the others, would let the cursor pass rows that were
+// never processed. A reply that is not a list of rows with ids fails the read.
+export const readAllPages = async <T>(
+  getPage: (paging: Record<string, string | number>) => Promise<unknown>,
+  pageSize: number,
+  lastId: number
+): Promise<T[]> => {
+  const rows: T[] = [];
+  let after: number | undefined;
+  for (;;) {
+    const page = await getPage({
+      order: "id.asc",
+      limit: pageSize,
+      ...(after !== undefined && { id: `gt.${after}` }),
+    });
+    if (!Array.isArray(page)) {
+      throw new Error("Cirrus did not return a list of rows");
+    }
+    for (const row of page) {
+      if (typeof row?.id !== "number") {
+        throw new Error("Cirrus rows have no id to page by");
+      }
+      if (row.id > lastId) return rows;
+      rows.push(row);
+    }
+    if (page.length < pageSize) return rows;
+    after = page[page.length - 1].id;
+  }
+};
+
 export const sortEventsByBlock = (events: ProtocolEvent[]): ProtocolEvent[] => {
   return events.sort((a, b) => {
     if (a.block_number !== b.block_number) {

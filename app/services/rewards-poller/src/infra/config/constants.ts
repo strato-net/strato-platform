@@ -2,6 +2,10 @@ export const ERROR_FILE_NAME = "rewards-poller-error.flag";
 export const BLOCK_TRACKING_FILE = "lastProcessedBlock.json";
 export const BONUS_TRACKING_FILE = "lastBonusRun.json";
 
+// Rows per Cirrus request when a read is paged. Cirrus cuts a response at its
+// own row limit (POSTGREST_MAX_ROWS) without an error
+export const CIRRUS_PAGE_SIZE = 1000;
+
 export const REQUIRED_ENV_VARS = [
   "BA_USERNAME",
   "BA_PASSWORD",
