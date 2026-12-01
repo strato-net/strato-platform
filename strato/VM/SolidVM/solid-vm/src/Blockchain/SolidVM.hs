@@ -1064,7 +1064,7 @@ setArrayElement :: MonadSM m => Variable -> SVMType.Type -> V.Vector Variable ->
 setArrayElement array elementT cells slot value = memoryReferenceForkActive >>= \case
   False -> rebuild cells
   True -> case plainValue (cells V.! slot) of
-    Nothing -> flip setVar value =<< typedElement array (cells V.! slot)
+    Nothing -> flip setVar value =<< arrayElement array elementT (cells V.! slot)
     Just _ -> rebuild =<< for cells (\cell -> maybe (pure cell) createVar (plainValue cell))
   where
     rebuild from = do
@@ -1074,6 +1074,11 @@ setArrayElement array elementT cells slot value = memoryReferenceForkActive >>= 
     plainValue (Constant plain) = Just plain
     plainValue (TypedVariable _ var) = plainValue var
     plainValue (Variable _ _) = Nothing
+
+arrayElement :: MonadSM m => Variable -> SVMType.Type -> Variable -> m Variable
+arrayElement array elementT cell
+  | elementT == undeterminedType = typedElement array cell
+  | otherwise = typedElement array cell >>= typedVariable elementT
 
 while :: MonadSM m => m Bool -> m (Maybe Value) -> m (Maybe Value)
 while condition code = do
@@ -1431,10 +1436,10 @@ expToVar' x@(CC.IndexAccess _ parent (Just mIndex)) = do
         _ -> pure ()
       val <- getVar var
       case (val, theIndex) of
-        (SArray _ theVector, SIntegral i) -> do
+        (SArray elementT theVector, SIntegral i) -> do
           if i < 0 || i >= fromIntegral (length theVector)
             then throw (IndexOutOfBounds ("index value was " ++ (format i) ++ ", but the array length was " ++ (format $ length theVector)) $ unparseExpression x)
-            else typedElement var $ theVector V.! fromIntegral i
+            else arrayElement var elementT $ theVector V.! fromIntegral i
         (SBytes bs, SIntegral i) -> case bs B.!? fromIntegral i of
           Just w -> pure . Constant . SIntegral $ fromIntegral w
           Nothing -> throw (IndexOutOfBounds ("index value was " ++ (format i) ++ ", but the bytes length was " ++ (format $ B.length bs)) $ unparseExpression x)

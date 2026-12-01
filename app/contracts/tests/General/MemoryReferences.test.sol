@@ -8,6 +8,8 @@ pragma solidity ^0.8.30;
 ///         assignment to storage copy it.
 
 contract Callee {
+    function acceptsUnsignedArray(uint[] memory a) public returns (bool) { return a.length == 1; }
+
     function change(uint[] memory a) public returns (uint) { a[0] = 55; return a[0]; }
 
     function make() public returns (uint[] memory) {
@@ -115,6 +117,23 @@ contract Describe_MemoryReferences {
         require(outer[0][1] == 5, "outer");
         outer[0][0] = 6;
         require(inner[0] == 6, "inner");
+    }
+
+    function it_validates_elements_of_marshaled_unsigned_arrays() public {
+        bool rejected = false;
+        try { address(callee).call("acceptsUnsignedArray", [-1]); } catch { rejected = true; }
+        require(rejected, "negative element passed argument validation");
+        require(address(callee).call("acceptsUnsignedArray", [1]) == true, "valid argument");
+    }
+
+    function it_updates_typed_elements_through_a_nested_alias() public {
+        uint[][] memory outer = new uint[][](1);
+        uint[] memory inner;
+        inner.push(2);
+        outer[0] = inner;
+        outer[0][0] += 3;
+        ++inner[0];
+        require(outer[0][0] == 6, "nested alias");
     }
 
     function it_shares_an_array_held_in_a_struct() public {

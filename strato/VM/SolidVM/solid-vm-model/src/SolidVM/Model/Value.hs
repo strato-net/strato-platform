@@ -379,8 +379,6 @@ coerceUnsignedValue ct cc t value = case (t, value) of
   (SVMType.Int (Just False) _, SReference _) -> pure value
   (SVMType.Int (Just False) _, _) -> throw (TypeError "expected unsigned integer" (show value))
   (SVMType.Int _ _, SUnsigned n) -> pure (SInteger $ toInteger n)
-  -- an array of this element type already; its elements were checked going in
-  (SVMType.Array element _, SArray held _) | held == element -> pure value
   (SVMType.Array element _, SArray _ items) -> SArray element <$> traverse (typed element) items
   (SVMType.Mapping _ keyT element _ _, SMap _ _ items) -> SMap keyT element <$> traverse (typed element) items
   (SVMType.UserDefined _ actual, _) -> coerceUnsignedValue ct cc actual value
