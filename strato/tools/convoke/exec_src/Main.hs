@@ -20,7 +20,7 @@ import Control.Exception
 import Control.Monad
 import Text.Read (readMaybe)
 import Data.List (partition, sortOn)
-import Data.Maybe (catMaybes, fromMaybe)
+import Data.Maybe (catMaybes)
 import Data.Time.Clock (NominalDiffTime, UTCTime, addUTCTime, diffUTCTime, getCurrentTime)
 import qualified ShellWords as Sh
 import System.FilePath ((</>))
@@ -61,6 +61,7 @@ data Child = Child
   { childCommand :: Command
   , childPid :: ProcessID
   , childStarted :: UTCTime
+  , childRestarts :: Int  -- ^ restarts in a row that led to this run; 0 at the first launch
   , childAsync :: Async (ExitCode, ProcessID, FilePath)
   }
 
@@ -101,7 +102,7 @@ launchCommand c = do
         ec <- waitForProcess ph
         hClose h
         return (ec, pid, cmd)
-      return $ Child c pid started a
+      return $ Child c pid started 0 a
 
 -- | Rewrite pids.txt from the children that are actually running. A restarted
 -- command would otherwise leave its dead PID behind, and 'killAllProcesses'
@@ -263,6 +264,7 @@ restartDelay attempt = min 30 (2 * 2 ^ max 0 (attempt - 1))
 -- | A restart waiting out its delay.
 data Pending = Pending
   { pendingCommand :: Command
+  , pendingAttempt :: Int
   , pendingDue :: UTCTime
   }
 
@@ -279,9 +281,9 @@ data Pending = Pending
 -- delay as a timer, so convoke goes on watching the other processes meanwhile
 -- and stops the node as soon as one of them exits.
 supervise :: [Child] -> IO ()
-supervise = go [] []
+supervise = go []
   where
-    go budgets pending children = do
+    go pending children = do
       now <- getCurrentTime
       case sortOn pendingDue pending of
         p : later | pendingDue p <= now -> do
@@ -296,7 +298,7 @@ supervise = go [] []
             Left e ->
               say $ "Could not restart " ++ cmd ++ ": "
                       ++ displayException (e :: SomeException) ++ ". Stopping the node."
-            Right restarted -> go budgets later (restarted : children)
+            Right restarted -> go later (restarted { childRestarts = pendingAttempt p } : children)
         queued -> do
           let asyncs = map childAsync children
           event <- case queued of
@@ -305,7 +307,7 @@ supervise = go [] []
               let pause = threadDelay (ceiling (1e6 * realToFrac (diffUTCTime (pendingDue p) now) :: Double))
               if null asyncs then Left <$> pause else race pause (waitAny asyncs)
           case event of
-            Left () -> go budgets pending children
+            Left () -> go pending children
             Right (finished, (exitCode, pid, cmd)) -> do
               say $ "ERROR: Process " ++ cmd ++ " (PID " ++ show pid ++ ") exited with: " ++ show exitCode
               tailFile 20 (logsDir </> cmd)
@@ -315,7 +317,7 @@ supervise = go [] []
                   let ranFor = diffUTCTime exitedAt (childStarted c)
                       attempt
                         | ranFor >= restartBudgetReset = 1
-                        | otherwise = 1 + fromMaybe 0 (lookup cmd budgets)
+                        | otherwise = childRestarts c + 1
                   if attempt > maxRestarts
                     then
                       say $ "Giving up on " ++ cmd ++ ": " ++ show maxRestarts
@@ -328,8 +330,7 @@ supervise = go [] []
                       -- goes now. The leader is gone, so usually nothing is left.
                       _ <- try (signalProcess sigKILL (negate pid)) :: IO (Either SomeException ())
                       writePidFile survivors
-                      go ((cmd, attempt) : filter ((/= cmd) . fst) budgets)
-                         (Pending (childCommand c) (addUTCTime (restartDelay attempt) exitedAt) : pending)
+                      go (Pending (childCommand c) attempt (addUTCTime (restartDelay attempt) exitedAt) : pending)
                          survivors
                 _ -> pure ()
 

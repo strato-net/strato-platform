@@ -288,7 +288,8 @@ instance HasPeerStore m => HasSyncDB m where
     let oneMinuteAgo = addUTCTime (-60) now
         -- An integer: Integer persists as text, and SQLite orders every
         -- integer below every text value, so the bound never held there.
-        chiliadLimit = SQL.PersistInt64 . fromInteger . min (toInteger (maxBound :: Int64)) $ 1 + highestBlockNum `div` 1000
+        -- Clamped to 0..maxBound first, so the conversion cannot wrap.
+        chiliadLimit = SQL.PersistInt64 . fromInteger . max 0 . min (toInteger (maxBound :: Int64)) $ 1 + highestBlockNum `div` 1000
     rdbms <- getRDBMS <$> ask
 
     -- The SQLite peer store has no row locks (a writer holds the whole file
