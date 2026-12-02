@@ -101,14 +101,14 @@
     "typescript": "^5.5.3",
     "typescript-eslint": "^8.0.1",
     "vite": "^6.4.4",
-    "vitest": "^3.2.7"
+    "vitest": "^4.1.12"
   },
   "optionalDependencies": {
     "bufferutil": "^4.0.8"
   },
   "overrides": {
     "@typescript-eslint/typescript-estree": {
-      "minimatch": "11.0.1"
+      "minimatch": "11.0.9"
     },
     "postcss-selector-parser": "6.1.5",
     "@walletconnect/ethereum-provider": "2.23.10",
