@@ -5,10 +5,6 @@ import { useUser } from "@/context/UserContext";
 
 export const airdropQueryKey = (userAddress: string | null) => ["airdrop", userAddress];
 
-/**
- * The airdrop for the resolved identity (vault address, or the connected wallet for which
- * axios sends X-Wallet-Address); a guest gets the deadline alone.
- */
 export function useAirdrop() {
   const { userAddress } = useUser();
   return useQuery({

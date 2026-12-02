@@ -17,7 +17,6 @@ const withContract = (t: any, address: string) => {
   });
 };
 
-// The node's storage API as helium answers it: one row for a written key, none otherwise.
 const mockStorage = (t: any, values: Record<string, string>): string[] => {
   const keys: string[] = [];
   t.mock.method(eth, "get", async (_token: string, path: string, request?: any) => {

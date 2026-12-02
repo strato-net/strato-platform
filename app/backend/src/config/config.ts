@@ -234,7 +234,6 @@ export const defaultVestingPoolFor: Record<string, string> = {
   "114784819836269": "f412ebeba45bdd7426d2f417a9a97c3e92f4c444", // Helium testnet
 };
 
-// The STRATO airdrop's claim contract (SnapshotClaim). A network without an entry has no Airdrop tab.
 export const defaultAirdropClaimFor: Record<string, string> = {
   "114784819836269": "31106a8ea4f46ab5eba64aad8b1d9573d4cabf45", // Helium testnet
 };
@@ -433,7 +432,6 @@ export function setVestingPoolConfig(networkId: string) {
   vestingPoolAddress = (process.env.VESTING_POOL_ADDRESS || defaultVestingPoolFor[networkId] || "").replace(/^0x/i, "").toLowerCase();
 }
 
-// Stored as 40-hex without 0x: the node's storage API matches the address and its keys exactly.
 export function setAirdropClaimConfig(networkId: string) {
   airdropClaimAddress = (process.env.AIRDROP_CLAIM_ADDRESS || defaultAirdropClaimFor[networkId] || "").replace(/^0x/i, "").toLowerCase();
 }

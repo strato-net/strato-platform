@@ -20,9 +20,7 @@ import { airdropQueryKey, useAirdrop } from "@/hooks/useAirdrop";
 import { feeShortfall } from "@/utils/feeUtils";
 import { formatBalance } from "@/utils/numberUtils";
 
-// Cirrus indexes the claim's transfer a few seconds after the block; balances are pulled once it has.
 const BALANCE_REFRESH_DELAY_MS = 3000;
-// A claim the confirmation poll gave up on usually lands soon after; the allocation is read again then.
 const PENDING_REFRESH_DELAY_MS = 15000;
 
 type ClaimTxConfig = AxiosRequestConfig & { walletAuth: true; walletTxProgress: WalletTxProgressHandler };
@@ -71,10 +69,8 @@ const AirdropSection = () => {
   const queryClient = useQueryClient();
   const [, setSearchParams] = useSearchParams();
   const { data, isPlaceholderData } = useAirdrop();
-  /** Progress text on the Claim button while a claim is in flight; null when idle. */
   const [progress, setProgress] = useState<string | null>(null);
 
-  // A vault session signs server-side; a wallet-only guest signs the unsigned tx in the wallet.
   const walletSigning = isExternalWalletConnected && !isAppAuthenticated;
   const needsGas = !!feeQuote && !!feeShortfall(feeQuote, AIRDROP_CLAIM_CALLS);
 
@@ -93,7 +89,6 @@ const AirdropSection = () => {
 
     try {
       const { data: tx } = await api.post<{ status?: string }>("/airdrop/claim", {}, txConfig);
-      // Both signing paths answer "Pending" when their confirmation poll times out before the block lands.
       if (tx?.status === "Pending") {
         toast({ title: "Claim submitted", description: "Waiting for the block to confirm. Your STRATO arrives once it lands." });
         setTimeout(() => queryClient.invalidateQueries({ queryKey }), PENDING_REFRESH_DELAY_MS);

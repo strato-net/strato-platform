@@ -52,11 +52,9 @@ const TAB_TITLES: Record<TopTab, string> = {
 
 const Advanced = () => {
   const [searchParams] = useSearchParams();
-  // Starting on the linked Airdrop tab keeps the default tab from mounting first.
   const [activeTab, setActiveTab] = useState<TopTab>(searchParams.get('tab') === 'airdrop' ? "airdrop" : "swap");
   const { isLoggedIn } = useUser();
   const airdrop = useAirdrop();
-  // The Airdrop tab exists only once claims have opened; until then its link lands on the default tab.
   const airdropOpen = !!airdrop.data?.deadline;
   const shownTab: TopTab = activeTab === "airdrop" && !airdropOpen ? "swap" : activeTab;
   // No tab is mounted while the linked Airdrop tab waits to learn whether it exists.
