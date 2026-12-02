@@ -13,7 +13,7 @@ import { RECENT_TRANSACTIONS_REFRESH_MS } from '@/lib/bridge/constants';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { activityFeedApi } from '@/lib/activityFeed';
 import { METAL_ACTIVITY_PAIR, resolveTokenMetadata, collectMetalTokenAddrs, mapEventsToMetalTxs } from '@/lib/metalActivity';
-import type { BridgeToken, BridgeTransaction } from '@strato/shared-types';
+import type { BridgeToken, BridgeTransaction, BridgeTransactionResponse } from '@strato/shared-types';
 import type { NetworkSummary } from '@/lib/bridge/types';
 
 type RecentTx = {
@@ -168,8 +168,9 @@ const RecentTransactions = ({
     fetchDepositTransactions, fetchWithdrawTransactions,
     availableNetworks: bridgeNetworks, depositRefreshKey, withdrawalRefreshKey,
     bridgeableTokens: sharedBridgeTokens,
-    pendingDepositsKey, triggerWithdrawalRefresh,
+    pendingDepositsKey, triggerWithdrawalRefresh, scope,
   } = useBridgeContext();
+  const fundView = scope === "fund";
   const availableNetworks = networkOptions ?? bridgeNetworks;
   const bridgeableTokens = routeTokens ?? sharedBridgeTokens;
 
@@ -204,6 +205,10 @@ const RecentTransactions = ({
     const load = () => {
       if (disposed || fetching) return;
       fetching = true;
+      // Fund keeps the rows of the read that succeeded when the other one fails
+      let failed = false;
+      const orEmpty = (read: Promise<BridgeTransactionResponse>) =>
+        fundView ? read.catch(() => { failed = true; return { data: [], totalCount: 0 }; }) : read;
       const params = { limit: String(recentLimit), offset: "0", order: "block_timestamp.desc" };
       const withdrawalRequest = includeRoutes
         ? Promise.resolve({ data: [] })
@@ -218,9 +223,9 @@ const RecentTransactions = ({
                 "value->>bridgeStatus": INCOMPLETE_WITHDRAWAL_STATUS_FILTER,
               }, "deposits"),
             ]).then(results => ({ data: results.flatMap(result => result.data || []) }))
-          : fetchWithdrawTransactions(params, "deposits");
+          : orEmpty(fetchWithdrawTransactions(params, "deposits"));
       Promise.all([
-        withdrawalsOnly ? Promise.resolve({ data: [] }) : fetchDepositTransactions(params, "deposits"),
+        withdrawalsOnly ? Promise.resolve({ data: [] }) : orEmpty(fetchDepositTransactions(params, "deposits")),
         withdrawalRequest,
         includeRoutes
           ? activityFeedApi.getActivities(
@@ -269,7 +274,7 @@ const RecentTransactions = ({
           tx.stratoTokenSymbol = input?._symbol || tx.stratoTokenSymbol;
           tx.finalTokenSymbol = output?._symbol || tx.finalTokenSymbol;
         }
-        setBridgeError(false);
+        setBridgeError(failed);
         setBridgeTxs(all);
         setBridgeLoading(false);
         bridgeLoadedRef.current = true;
@@ -294,16 +299,16 @@ const RecentTransactions = ({
         document.removeEventListener("visibilitychange", refresh);
       }
     };
-  }, [retryKey, isLoggedIn, userAddress, fundingMode, fetchDepositTransactions, fetchWithdrawTransactions, depositRefreshKey, withdrawalRefreshKey, recentLimit, includeRoutes, withdrawalsOnly, routeRefreshKey, pendingDepositsKey]);
+  }, [retryKey, isLoggedIn, userAddress, fundingMode, fetchDepositTransactions, fetchWithdrawTransactions, depositRefreshKey, withdrawalRefreshKey, recentLimit, includeRoutes, withdrawalsOnly, routeRefreshKey, pendingDepositsKey, fundView]);
 
   // Poll while a deposit from the last 30 minutes is still Initiated, so it turns Complete without a reload
   const hasRecentInitiated = bridgeTxs.some((tx) => tx._type === 'deposit' && String(tx.status) === '1'
     && Date.now() - new Date(tx.block_timestamp || 0).getTime() < 30 * 60 * 1000);
   useEffect(() => {
-    if (!hasRecentInitiated || fundingMode !== "bridge") return;
+    if (!hasRecentInitiated || !fundView || fundingMode !== "bridge") return;
     const id = setInterval(() => setRetryKey((k) => k + 1), 10_000);
     return () => clearInterval(id);
-  }, [hasRecentInitiated, fundingMode]);
+  }, [hasRecentInitiated, fundView, fundingMode]);
 
   if (fundingMode === "metals" && isLoggedIn && lastMetalRefreshKey !== metalRefreshKey) {
     setLastMetalRefreshKey(metalRefreshKey);
@@ -390,6 +395,15 @@ const RecentTransactions = ({
     </div>
   ) : <p className="text-sm text-muted-foreground px-4 py-4">No recent transactions.</p>;
 
+  const loadError = (
+    <div className="flex items-center justify-between px-4 py-3 text-sm">
+      <span className="text-muted-foreground">Couldn&apos;t load recent transactions.</span>
+      <button type="button" onClick={() => setRetryKey((k) => k + 1)} className="font-semibold text-blue-500 hover:text-blue-700">
+        Retry
+      </button>
+    </div>
+  );
+
   const skeleton = (
     <div className="divide-y divide-border/40">
       {Array.from({ length: isMobile ? 4 : 6 }).map((_, i) => (
@@ -416,18 +430,20 @@ const RecentTransactions = ({
 
         {!isLoggedIn
           ? <p className="text-sm text-muted-foreground px-4 py-4">Sign in to view your recent activity.</p>
-          : isBridge && bridgeError
+          : isBridge && bridgeError && !fundView
             ? <div role="alert" className="p-4 text-sm text-destructive">
                 <p>Unable to load recent activity. Please try again.</p>
                 <Button variant="outline" className="mt-2" onClick={() => { setBridgeError(false); setBridgeLoading(true); setRetryKey(value => value + 1); }}>Retry</Button>
               </div>
           : activeLoading
             ? skeleton
-            : !activeTxs.length
-              ? emptyState
-              : renderTxRows(activeTxs)
+            : isBridge && bridgeError
+              ? <>{loadError}{activeTxs.length > 0 && renderTxRows(activeTxs)}</>
+              : !activeTxs.length
+                ? emptyState
+                : renderTxRows(activeTxs)
         }
-        {!metalPurchasesEnabled && isBridge && isLoggedIn && (
+        {!metalPurchasesEnabled && fundView && isBridge && isLoggedIn && (
           <div className="border-t border-border/70 px-4 py-3">
             <Link to="/metal-transactions?from=deposits" className={linkClass}>
               Metal purchase history {"\u2192"}

@@ -24,6 +24,7 @@ interface DepositProgressModalProps {
   isRedemption?: boolean;
   approvalRequired?: boolean;
   permitRequired?: boolean;
+  autoRoute?: boolean;
   error?: string;
   onClose?: () => void;
 }
@@ -38,6 +39,7 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
   isRedemption = false,
   approvalRequired = !isNative,
   permitRequired = !isNative && !isRedemption,
+  autoRoute = false,
   error,
   onClose,
 }) => {
@@ -47,7 +49,7 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
   const getSteps = () => {
     // For Bridge In, include approve and sign_permit steps only if it's not native (ERC20 token);
     // redemptions approve the bridge directly and sign no permit
-    const steps = [{ key: "preparing", label: "Check Deposit", description: "Check your account, network, and deposit details" }];
+    const steps = autoRoute ? [{ key: "preparing", label: "Check Deposit", description: "Check your account, network, and deposit details" }] : [];
     if (approvalRequired) {
       steps.push({ key: "approve", label: "Approve Token", description: "Approve token spending" });
     }
@@ -57,18 +59,24 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
     steps.push(
       { key: "confirm_tx", label: "Confirm Transaction", description: "Confirm transaction in your wallet" },
       { key: "waiting_tx", label: "Waiting for Transaction", description: "Transaction is being processed on-chain" },
-      {
+      autoRoute ? {
         key: "submitted",
         label: "Processing on STRATO",
         description: "Your transaction on the source network is confirmed. Your deposit is still being processed on STRATO, including any requested trade or fallback. You can close this window and track your deposit in recent activity."
+      } : {
+        key: "complete",
+        label: isRedemption ? "Processing Redemption" : "Processing Deposit",
+        description: isRedemption
+          ? "All set! STRATO is processing your redemption (1-2 min). You can close this modal anytime."
+          : "All set! STRATO is processing your deposit (1-2 min). You can close this modal anytime."
       }
     );
     return steps;
   };
 
   const steps = getSteps();
-  const awaitingSettlement = currentStep === "complete" || currentStep === "submitted";
-  const rawStepIndex = steps.findIndex((s) => s.key === (awaitingSettlement ? "submitted" : currentStep));
+  const awaitingSettlement = currentStep === "submitted";
+  const rawStepIndex = steps.findIndex((s) => s.key === currentStep);
   const isError = currentStep === "error";
   const isUnknown = currentStep === "unknown";
 
@@ -94,7 +102,7 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
 
   const getStepIcon = (stepIndex: number) => {
     const step = steps[stepIndex];
-    const isSettlementStep = step?.key === "submitted";
+    const isFinalStep = step?.key === "submitted" || step?.key === "complete";
     
     if (effectiveStepIndex === -1) {
       return <Clock className="w-5 h-5 text-muted-foreground" />;
@@ -106,7 +114,7 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
       if (isError) {
         return <AlertCircle className="w-5 h-5 text-red-500" />;
       }
-      if (isSettlementStep || isUnknown) {
+      if (isFinalStep || isUnknown) {
         return <Clock className="w-5 h-5 text-yellow-500" />;
       }
       return <Loader2 className="w-5 h-5 text-blue-500 animate-spin" />;
@@ -125,7 +133,7 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
       if (isError) {
         return "error";
       }
-      if (awaitingSettlement) {
+      if (awaitingSettlement || currentStep === "complete") {
         return "settling";
       }
       return "active";
@@ -133,7 +141,7 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
     return "pending";
   };
 
-  const isDone = awaitingSettlement || isUnknown || isError;
+  const isDone = currentStep === "complete" || awaitingSettlement || isUnknown || isError;
   const awaitingWallet = currentStep === "approve" || currentStep === "sign_permit" || currentStep === "confirm_tx";
 
   return (
@@ -143,6 +151,8 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
           <div className="w-8 h-8 rounded-full bg-blue-500/20 flex items-center justify-center">
             {currentStep === "error" ? (
               <AlertCircle className="w-5 h-5 text-red-500" />
+            ) : currentStep === "complete" ? (
+              <CheckCircle2 className="w-5 h-5 text-green-500" />
             ) : awaitingSettlement || isUnknown ? (
               <Clock className="w-5 h-5 text-yellow-500" />
             ) : (
@@ -152,8 +162,8 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
           <span className="text-lg font-semibold text-foreground">
             {currentStep === "error" 
               ? (isRedemption ? "Redemption Failed" : "Deposit Failed")
-              : awaitingSettlement && networkName
-              ? `Confirmed on ${networkName}`
+              : currentStep === "complete"
+              ? (networkName ? `Confirmed on ${networkName}` : (isRedemption ? "Redemption Sent" : "Deposit Sent"))
               : awaitingSettlement || isUnknown
               ? (isRedemption ? "Redemption Submitted" : "Deposit Submitted")
               : (isRedemption ? "Processing Redemption" : "Processing Deposit")}

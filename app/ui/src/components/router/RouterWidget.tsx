@@ -443,6 +443,7 @@ const RouterWidget = ({
         chainId={autoRouteDeposit.progress?.chainId}
         approvalRequired={autoRouteDeposit.progress?.approvalRequired ?? false}
         permitRequired={autoRouteDeposit.progress?.permitRequired ?? false}
+        autoRoute
         isRedemption={autoRouteDeposit.progress?.isRedemption}
         error={autoRouteDeposit.progress?.error}
         onClose={autoRouteDeposit.closeProgress}
