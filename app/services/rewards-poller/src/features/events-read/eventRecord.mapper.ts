@@ -43,6 +43,10 @@ export const parseLastEventId = (data: unknown): number | undefined => {
 // the same point. A read that Cirrus cut short at its row limit, or one that
 // saw later blocks than the others, would let the cursor pass rows that were
 // never processed. A reply that is not a list of rows with ids fails the read.
+//
+// Stopping at an id is safe only while ids follow block order, since the cursor
+// moves by block and event index. They do: slipstream is the only writer and
+// inserts each batch's events in block order, in one transaction per batch.
 export const readAllPages = async <T>(
   getPage: (paging: Record<string, string | number>) => Promise<unknown>,
   pageSize: number,
