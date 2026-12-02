@@ -508,6 +508,14 @@ call' from to' fnCalltype functionName valList = do
         | shouldResolve = resolveArgRefs from contract cc (CC._funcArgs theFunction) args
         | otherwise     = pure args
 
+      -- The functions of a name that this caller may run: from another
+      -- contract, the public and external ones. The first stands for the
+      -- name and carries the rest as its overloads.
+      callable candidate = not isExternal || candidate ^. CC.funcVisibility `notElem` [Just CC.Private, Just CC.Internal]
+      reachable declared = case filter callable (declared : CC._funcOverload declared) of
+        [] -> throw (UnknownFunction "logFunctionCall" (labelToString functionName))
+        first : others -> pure first {CC._funcOverload = others}
+
       -- A delegatecall shares the caller's storage, so array, struct and
       -- mapping references stay live. A value-typed reference is read now.
       isReferenceType = \case
@@ -533,18 +541,21 @@ call' from to' fnCalltype functionName valList = do
   f <- (nullifyRefs =<<) <$> case (lookupFunction functionName', fnCalltype) of
       -- Standard contract call
       -- (Just theFunction, _)
-      (Just theFunction, CC.DefaultCall) -> do
-        let isForbidden = theFunction ^. CC.funcVisibility == Just CC.Private || theFunction ^. CC.funcVisibility == Just CC.Internal
-        when (isExternal && isForbidden) $
-          throw (UnknownFunction "logFunctionCall" (labelToString functionName)) -- contract) -- ^. CC.contractName)
+      (Just declared, CC.DefaultCall) -> do
+        theFunction <- reachable declared
         resolvedValList <- resolveArgs shouldPushSender theFunction valList
+        -- An overloaded name runs the function that matches the arguments.
+        (matched, vals, validation) <-
+          if null (CC._funcOverload theFunction)
+            then pure (theFunction, resolvedValList, NeedsValidation)
+            else validateFunctionArguments cc contract theFunction resolvedValList >>= \case
+              Just (overload, vals') -> pure (overload, vals', validatedCallMode overload vals')
+              Nothing -> pure (theFunction, resolvedValList, NeedsValidation)
         pure . bool id (pushSender from) shouldPushSender $
-          runTheCall storageAddress codeAddress contract functionName' hsh cc theFunction resolvedValList currentReadOnly False
+          runTheCallValidated validation storageAddress codeAddress contract functionName' hsh cc matched vals currentReadOnly False
       -- Handles .call() and .delegatecall() logic
-      (Just theFunction, _) -> do
-        let isForbidden = theFunction ^. CC.funcVisibility == Just CC.Private || theFunction ^. CC.funcVisibility == Just CC.Internal
-        when (isExternal && isForbidden) $
-          throw (UnknownFunction "logFunctionCall" (labelToString functionName)) -- contract ^. CC.contractName)
+      (Just declared, _) -> do
+        theFunction <- reachable declared
         validateFunctionArguments cc contract theFunction valList >>= \case
           Just (theFunction', valList') -> do
             resolvedValList <-
