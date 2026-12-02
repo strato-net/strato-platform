@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { RewardsAction } from "../../shared/types";
-import { readAllPages, splitIntoBatches } from "./eventRecord.mapper";
+import { parseLastEventId, readAllPages, splitIntoBatches } from "./eventRecord.mapper";
 
 const action = (eventIndex: number, recipient?: string): RewardsAction => ({
   sourceContract: "1111111111111111111111111111111111111111",
@@ -80,4 +80,17 @@ test("stops at the last id of the cycle, also for rows that arrive while it read
 test("fails rather than return part of a read", async () => {
   await assert.rejects(readAllPages(async () => ({ message: "error" }), 1000, 10));
   await assert.rejects(readAllPages(async () => [{ address: "no id selected" }], 1000, 10));
+  await assert.rejects(readAllPages(async () => [{ id: "7" }], 1000, 10));
+});
+
+test("takes the newest event id, and none from a table without events", () => {
+  assert.equal(parseLastEventId([{ id: 5807311 }]), 5807311);
+  assert.equal(parseLastEventId([]), undefined);
+});
+
+test("fails on a reply without a valid newest event id", () => {
+  const replies = [{ message: "error" }, null, [{}], [null], [{ id: "invalid" }], [{ id: "7" }], [{ id: 0 }], [{ id: -1 }], [{ id: 1.5 }]];
+  for (const reply of replies) {
+    assert.throws(() => parseLastEventId(reply), JSON.stringify(reply));
+  }
 });

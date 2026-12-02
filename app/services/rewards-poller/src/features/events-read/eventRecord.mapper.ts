@@ -16,6 +16,25 @@ export const parseJson = (input: any): any => {
   return input;
 };
 
+const isEventId = (id: unknown): id is number =>
+  Number.isSafeInteger(id) && (id as number) > 0;
+
+// The id in the reply to the newest-event query, or undefined when there is no
+// event yet. Any other reply fails the cycle: a skipped cycle would go
+// unnoticed, and an id that is not a number would never end a read.
+export const parseLastEventId = (data: unknown): number | undefined => {
+  if (!Array.isArray(data)) {
+    throw new Error("Cirrus did not return a list of rows");
+  }
+  if (data.length === 0) return undefined;
+
+  const id = data[0]?.id;
+  if (!isEventId(id)) {
+    throw new Error("Cirrus returned no valid id for the newest event");
+  }
+  return id;
+};
+
 // Every row of a query up to the row with id `lastId`, read in pages ordered by
 // id: a page starts after the last id of the one before. `getPage` adds the
 // paging parameters it is given to the query, whose `select` must include `id`.
@@ -41,8 +60,8 @@ export const readAllPages = async <T>(
       throw new Error("Cirrus did not return a list of rows");
     }
     for (const row of page) {
-      if (typeof row?.id !== "number") {
-        throw new Error("Cirrus rows have no id to page by");
+      if (!isEventId(row?.id)) {
+        throw new Error("Cirrus rows have no valid id to page by");
       }
       if (row.id > lastId) return rows;
       rows.push(row);

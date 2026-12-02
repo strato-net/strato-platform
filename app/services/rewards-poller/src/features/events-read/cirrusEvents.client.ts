@@ -13,6 +13,7 @@ import { blockTrackingService } from "../../infra/state/blockTracking.repo";
 import {
   buildFilter,
   parseJson,
+  parseLastEventId,
   readAllPages,
   sortEventsByBlock,
   ZERO_ADDRESS,
@@ -61,7 +62,7 @@ const getLastEventId = async (): Promise<number | undefined> => {
       limit: 1,
     },
   });
-  return Array.isArray(data) ? data[0]?.id : undefined;
+  return parseLastEventId(data);
 };
 
 const queryRegularEvents = async (
