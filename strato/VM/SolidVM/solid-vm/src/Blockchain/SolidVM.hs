@@ -700,18 +700,25 @@ zipStructFields [(name, ft, _)] args
 zipStructFields ((name, _, _) : rest) (v : vs) = (name, v) : zipStructFields rest vs
 zipStructFields _ [] = []
 
-runModifiersAndStatements :: MonadSM m => [[CC.Statement]] -> [CC.Statement] -> m (Maybe Value)
-runModifiersAndStatements []   stmts = runStatementBlock stmts
-runModifiersAndStatements mods stmts = withLocalVars $ go mods
-  where go [] = pure Nothing
-        go (ss:rest) = do
-          (mv, ss') <- runStatements ss
-          case mv of
-            Just SContinue -> do
-              mv1 <- runModifiersAndStatements rest stmts
-              mv2 <- go $ ss':rest
-              pure $ mv2 <|> mv1
-            _ -> pure mv
+-- | Run a function's modifiers around its body. Each modifier runs in a scope
+-- of its own that holds its parameters; the body and the later modifiers run
+-- in the function's scope and see none of them.
+runModifiersAndStatements :: MonadSM m => [([((SolidString, SVMType.Type), Value)], [CC.Statement])] -> [CC.Statement] -> m (Maybe Value)
+runModifiersAndStatements mods stmts = do
+  functionScope <- NE.head . localVariables <$> getCurrentCallInfo
+  let run [] = runStatementBlock stmts
+      run ((params, ss) : rest) = withLocalVars $ do
+        for_ params $ \((n, typ), v) -> addTypedLocalVariable typ n v
+        let go statements = do
+              (mv, statements') <- runStatements statements
+              case mv of
+                Just SContinue -> do
+                  mv1 <- withLocalVars $ setLocalScope functionScope >> run rest
+                  mv2 <- go statements'
+                  pure $ mv2 <|> mv1
+                _ -> pure mv
+        go ss
+  run mods
 
 runStatementBlock :: MonadSM m => [CC.Statement] -> m (Maybe Value)
 runStatementBlock = fmap fst . runStatementBlock'
@@ -2722,7 +2729,7 @@ runTheConstructors from to hsh cc contractName' argVals' = do
           Just cms -> pure cms
         -- let modifierArgs = map CC.modifierArgs theModifiers
         let !modContentsList = map (\m -> fromMaybe (throw (MissingField "Function call: Modifier has been declared but not defined" (show $ CC._modifierContext m))) (CC._modifierContents m)) theModifiers
-        _ <- runModifiersAndStatements modContentsList commands
+        _ <- runModifiersAndStatements (map ([],) modContentsList) commands
         pure ()
       Nothing -> return ()
     addDelegatecall to hsh $ labelToText contractName'
@@ -2827,6 +2834,14 @@ addLocalBinding name newVariable = unless (name == "") $ do
                 NE.:| lvs'
           } :
         rest
+
+-- | Replace the innermost scope of local variables.
+setLocalScope :: MonadSM m => M.Map SolidString Variable -> m ()
+setLocalScope scope = Mod.modify_ (Mod.Proxy @[CallInfo]) $ \case
+  [] -> throw (InternalError "setLocalScope was called with an empty stack")
+  (frame : rest) ->
+    let _ NE.:| outer = localVariables frame
+     in pure $ frame {localVariables = scope NE.:| outer} : rest
 
 addTypedLocalVariable :: MonadSM m => SVMType.Type -> SolidString -> Value -> m ()
 addTypedLocalVariable typ name value = do
@@ -2964,13 +2979,13 @@ runTheCallWithVars _ _ contract' funcName _ _ theFunction argVals' _ _ _ _
 runTheCallWithVars address' codeAddr contract' funcName hsh cc theFunction argVals' argVars validation ro ff = do
   Metered.functionEntry (ValueArguments argVals')
   let !returnNamesAndTypes = [(n, t) | (Just n, CC.IndexedType _ t _) <- CC._funcVals theFunction]
-      !theModifierNames = map fst $ (CC._funcModifiers theFunction)
   !returns <- traverse (\(n, t) -> (n,) <$> createDefaultValueWith (decrementGas 1) cc contract' t) returnNamesAndTypes
 
-  theModifiers' <- forM theModifierNames $ \name -> do
+  -- Each use of a modifier keeps its own arguments.
+  theModifiers' <- forM (CC._funcModifiers theFunction) $ \(name, margList) -> do
     case M.lookup name (contract' ^. CC.modifiers) of
       Just theModifier -> do
-        return $ Just theModifier
+        return $ Just (theModifier, margList)
       Nothing -> if name `elem` contract' ^. CC.parents then return Nothing else throw (MissingField "modifier not found" (labelToString name))
   let !theModifiers = catMaybes theModifiers'
 
@@ -3035,10 +3050,7 @@ runTheCallWithVars address' codeAddr contract' funcName hsh cc theFunction argVa
 
   val' <- withCallInfo address' codeAddr contract' funcName hsh cc (M.fromList [(n, v) | (Just n, v) <- localVars1, n /= ""]) ro ff $ do -- [(n, (t, Constant v)) | (n, (t, v)) <- locals]
     setCallArguments (map snd $ take (length argsWithLoc) localVars1)
-    matchedArgvals <- forM theModifiers $ \modi -> do
-      let !margList =
-              fromMaybe []
-              $ M.lookup (textToLabel (CC._modifierSelector modi)) $ M.fromList $ CC._funcModifiers theFunction
+    matchedArgvals <- forM theModifiers $ \(modi, margList) -> do
       vs <- argsToVals margList
       let argMeta = [(n, CC.indexedTypeType it) | (n, it) <- CC._modifierArgs modi]
       return $ zip argMeta vs
@@ -3053,14 +3065,11 @@ runTheCallWithVars address' codeAddr contract' funcName hsh cc theFunction argVa
     --       newVar <- liftIO $ fmap Variable $ newIORef v
     --       myCombinerForEfficiency ((n, (t, newVar)) : xs) ys
 
-    forM_ (concat matchedArgvals) $ \((n, typ), v) -> do
-      addTypedLocalVariable typ n v
-
     -- theCallInfo <- getCurrentCallInfo
     -- when (True || (not $ null matchedArgvals)) $ error (show theCallInfo)
     let !commands = fromMaybe (throw (MissingField "Function call: function has been declared but not defined" (labelToString funcName))) $ CC._funcContents theFunction
-    let modContentsList = map (\m -> fromMaybe (throw (MissingField "Function call: Modifier has been declared but not defined" (show $ CC._modifierContext m))) (CC._modifierContents m)) theModifiers
-    val <- runModifiersAndStatements modContentsList commands
+    let modContentsList = map (\(m, _) -> fromMaybe (throw (MissingField "Function call: Modifier has been declared but not defined" (show $ CC._modifierContext m))) (CC._modifierContents m)) theModifiers
+    val <- runModifiersAndStatements (zip matchedArgvals modContentsList) commands
 
     let findNamedReturns = do
           case returns of
