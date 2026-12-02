@@ -193,6 +193,13 @@ Returns service health status. Returns 500 if error file exists, 200 otherwise.
 4. Batched transactions are posted to the Rewards contract
 5. Last processed block numbers are tracked to avoid reprocessing
 
+The event reads of one cycle are paged (`CIRRUS_PAGE_SIZE` rows per request,
+each page starting after the last event id of the one before), and all of them
+stop at the newest event id found when the cycle starts. Cirrus cuts a response
+at its row limit without an error, and the reads share one cursor: each has to
+be complete up to the same point, or the cursor passes events that were never
+processed.
+
 ### Error Handling
 
 - Duplicate transaction errors are handled gracefully
