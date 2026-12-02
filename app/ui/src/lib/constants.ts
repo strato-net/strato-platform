@@ -20,6 +20,12 @@ export const rewardsAddress = "0000000000000000000000000000000000001020" // TODO
 export const DECIMAL = 18
 export const WAD = 10n ** 18n;
 
+export const ROUTE_DESTINATIONS = [
+  { value: "token", label: "Tokens" },
+  { value: "savings", label: "Savings" },
+  { value: "vault", label: "Yield vaults" },
+] as const;
+
 // ============================================
 // Feature Flags
 // ============================================
@@ -72,6 +78,7 @@ export const AIRDROP_CLAIM_CALLS = 1;
 export const METAL_BUY_CALLS = 2; // approve + mintMetal
 export const PSM_MINT_CALLS = 2; // approve + mint
 export const PSM_REDEEM_CALLS = 2; // approve + redeem
+export const USDST_BALANCE_REFRESH_MS = 10_000;
 
 // ============================================
 // Withdrawal limits

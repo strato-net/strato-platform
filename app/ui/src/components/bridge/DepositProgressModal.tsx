@@ -4,10 +4,12 @@ import { CheckCircle2, Loader2, Clock, AlertCircle } from "lucide-react";
 import { formatTxHash, getExplorerUrl } from "@/lib/bridge/utils";
 
 export type DepositStep = 
+  | "preparing"
   | "approve"
   | "sign_permit"
   | "confirm_tx"
   | "waiting_tx"
+  | "submitted"
   | "complete"
   | "unknown"
   | "error";
@@ -20,6 +22,9 @@ interface DepositProgressModalProps {
   networkName?: string;
   isNative?: boolean;
   isRedemption?: boolean;
+  approvalRequired?: boolean;
+  permitRequired?: boolean;
+  autoRoute?: boolean;
   error?: string;
   onClose?: () => void;
 }
@@ -32,6 +37,9 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
   networkName,
   isNative = true,
   isRedemption = false,
+  approvalRequired = !isNative,
+  permitRequired = !isNative && !isRedemption,
+  autoRoute = false,
   error,
   onClose,
 }) => {
@@ -41,17 +49,21 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
   const getSteps = () => {
     // For Bridge In, include approve and sign_permit steps only if it's not native (ERC20 token);
     // redemptions approve the bridge directly and sign no permit
-    const steps = [];
-    if (!isNative) {
+    const steps = autoRoute ? [{ key: "preparing", label: "Check Deposit", description: "Check your account, network, and deposit details" }] : [];
+    if (approvalRequired) {
       steps.push({ key: "approve", label: "Approve Token", description: "Approve token spending" });
-      if (!isRedemption) {
-        steps.push({ key: "sign_permit", label: "Sign Permit", description: "Sign permit message in your wallet" });
-      }
+    }
+    if (permitRequired) {
+      steps.push({ key: "sign_permit", label: "Sign Permit", description: "Sign permit message in your wallet" });
     }
     steps.push(
       { key: "confirm_tx", label: "Confirm Transaction", description: "Confirm transaction in your wallet" },
       { key: "waiting_tx", label: "Waiting for Transaction", description: "Transaction is being processed on-chain" },
-      {
+      autoRoute ? {
+        key: "submitted",
+        label: "Processing on STRATO",
+        description: "Your transaction on the source network is confirmed. Your deposit is still being processed on STRATO, including any requested trade or fallback. You can close this window and track your deposit in recent activity."
+      } : {
         key: "complete",
         label: isRedemption ? "Processing Redemption" : "Processing Deposit",
         description: isRedemption
@@ -63,6 +75,7 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
   };
 
   const steps = getSteps();
+  const awaitingSettlement = currentStep === "submitted";
   const rawStepIndex = steps.findIndex((s) => s.key === currentStep);
   const isError = currentStep === "error";
   const isUnknown = currentStep === "unknown";
@@ -89,7 +102,7 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
 
   const getStepIcon = (stepIndex: number) => {
     const step = steps[stepIndex];
-    const isCompleteStep = step?.key === "complete";
+    const isFinalStep = step?.key === "submitted" || step?.key === "complete";
     
     if (effectiveStepIndex === -1) {
       return <Clock className="w-5 h-5 text-muted-foreground" />;
@@ -101,7 +114,7 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
       if (isError) {
         return <AlertCircle className="w-5 h-5 text-red-500" />;
       }
-      if (isCompleteStep || isUnknown) {
+      if (isFinalStep || isUnknown) {
         return <Clock className="w-5 h-5 text-yellow-500" />;
       }
       return <Loader2 className="w-5 h-5 text-blue-500 animate-spin" />;
@@ -120,15 +133,15 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
       if (isError) {
         return "error";
       }
-      if (currentStep === "complete") {
-        return "completed";
+      if (awaitingSettlement || currentStep === "complete") {
+        return "settling";
       }
       return "active";
     }
     return "pending";
   };
 
-  const isDone = currentStep === "complete" || isUnknown || isError;
+  const isDone = currentStep === "complete" || awaitingSettlement || isUnknown || isError;
   const awaitingWallet = currentStep === "approve" || currentStep === "sign_permit" || currentStep === "confirm_tx";
 
   return (
@@ -140,7 +153,7 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
               <AlertCircle className="w-5 h-5 text-red-500" />
             ) : currentStep === "complete" ? (
               <CheckCircle2 className="w-5 h-5 text-green-500" />
-            ) : isUnknown ? (
+            ) : awaitingSettlement || isUnknown ? (
               <Clock className="w-5 h-5 text-yellow-500" />
             ) : (
               <Loader2 className="w-5 h-5 text-blue-500 animate-spin" />
@@ -149,9 +162,9 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
           <span className="text-lg font-semibold text-foreground">
             {currentStep === "error" 
               ? (isRedemption ? "Redemption Failed" : "Deposit Failed")
-              : currentStep === "complete" 
+              : currentStep === "complete"
               ? (networkName ? `Confirmed on ${networkName}` : (isRedemption ? "Redemption Sent" : "Deposit Sent"))
-              : isUnknown
+              : awaitingSettlement || isUnknown
               ? (isRedemption ? "Redemption Submitted" : "Deposit Submitted")
               : (isRedemption ? "Processing Redemption" : "Processing Deposit")}
           </span>
@@ -202,14 +215,14 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
             const isCurrentStep = index === effectiveStepIndex;
             const isCollapsed = collapsedSteps.has(index);
 
-            const isCompleteStep = step.key === "complete" && isCurrentStep;
+            const isSettlementStep = status === "settling" && isCurrentStep;
             return (
               <div
                 key={step.key}
                 className={`rounded-lg transition-all ${
                   isActive
                     ? "bg-blue-500/10 border-2 border-blue-500/30"
-                    : isCompleted && isCompleteStep
+                    : isSettlementStep
                     ? "bg-yellow-500/10 border border-yellow-500/30"
                     : isCompleted
                     ? "bg-green-500/10 border border-green-500/30"
@@ -221,7 +234,7 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
                 {isCollapsed ? (
                   <div 
                     className={`flex items-center gap-3 px-4 py-2 transition-colors cursor-pointer ${
-                      isCompleteStep ? "hover:bg-yellow-500/20" : isCompleted ? "hover:bg-green-500/20" : "hover:bg-muted/50"
+                      isSettlementStep ? "hover:bg-yellow-500/20" : isCompleted ? "hover:bg-green-500/20" : "hover:bg-muted/50"
                     }`}
                     onClick={() => setCollapsedSteps(prev => {
                       const next = new Set(prev);
@@ -232,11 +245,11 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
                     <div className="flex-shrink-0">{getStepIcon(index)}</div>
                     <div className="flex-1 min-w-0">
                       <h4 className={`font-medium text-sm ${
-                        isCompleteStep ? "text-yellow-500" : isCompleted ? "text-green-500" : "text-muted-foreground"
+                        isSettlementStep ? "text-yellow-500" : isCompleted ? "text-green-500" : "text-muted-foreground"
                       }`}>{step.label}</h4>
                     </div>
                     <span className={`text-xs ${
-                      isCompleteStep ? "text-yellow-500" : isCompleted ? "text-green-500" : "text-muted-foreground"
+                      isSettlementStep ? "text-yellow-500" : isCompleted ? "text-green-500" : "text-muted-foreground"
                     }`}>Click to expand</span>
                   </div>
                 ) : (
@@ -248,7 +261,7 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
                           className={`font-medium ${
                             isActive
                               ? "text-blue-500"
-                              : isCompleted && isCompleteStep
+                              : isSettlementStep
                               ? "text-yellow-500"
                               : isCompleted
                               ? "text-green-500"
@@ -266,7 +279,7 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
                           <button
                             onClick={() => setCollapsedSteps(prev => new Set(prev).add(index))}
                             className={`text-xs underline ${
-                              isCompleteStep 
+                              isSettlementStep
                                 ? "text-yellow-500 hover:text-yellow-600" 
                                 : isCompleted
                                 ? "text-green-500 hover:text-green-600"
@@ -281,7 +294,7 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
                         className={`text-sm mt-1 ${
                           isActive
                             ? "text-blue-500/80"
-                            : isCompleted && isCompleteStep
+                            : isSettlementStep
                             ? "text-yellow-500/80"
                             : isCompleted
                             ? "text-green-500/80"
@@ -317,4 +330,3 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
 };
 
 export default DepositProgressModal;
-
