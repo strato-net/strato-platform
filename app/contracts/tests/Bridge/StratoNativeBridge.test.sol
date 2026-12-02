@@ -1,6 +1,6 @@
-import "../../abstract/ERC20/access/Authorizable.sol";
 import "../../abstract/ERC20/IERC20.sol";
 import "../../concrete/Admin/AdminRegistry.sol";
+import "../../concrete/BaseCodeCollection.sol";
 import "../../concrete/Bridge/StratoNativeBridge.sol";
 import "../../concrete/Bridge/StratoNativeCustodyVault.sol";
 import "../../concrete/Proxy/Proxy.sol";
@@ -10,9 +10,10 @@ import "../../concrete/Tokens/TokenFactory.sol";
 
 import "../Util.sol";
 
-contract Describe_StratoNativeBridge is Authorizable {
+contract Describe_StratoNativeBridge {
     using NativeBridgeTypes for *;
 
+    Mercata mercata;
     AdminRegistry adminRegistry;
     TokenFactory tokenFactory;
     StratoNativeBridge nativeBridge;
@@ -37,7 +38,6 @@ contract Describe_StratoNativeBridge is Authorizable {
     string externalTxHash;
 
     function beforeAll() {
-        bypassAuthorizations = true;
 
         user1 = new User();
         user2 = new User();
@@ -57,10 +57,9 @@ contract Describe_StratoNativeBridge is Authorizable {
     function beforeEach() {
         address implOwnerIgnored = address(0xdeadbeef);
 
-        adminRegistry = new AdminRegistry();
-        address[] admins = [address(this)];
-        adminRegistry.initialize(admins);
-        tokenFactory = new TokenFactory(address(adminRegistry));
+        mercata = new Mercata();
+        adminRegistry = mercata.adminRegistry();
+        tokenFactory = mercata.tokenFactory();
 
         nativeBridge = StratoNativeBridge(
             address(
@@ -81,13 +80,17 @@ contract Describe_StratoNativeBridge is Authorizable {
         );
         custodyVaultAddress = address(custodyVault);
 
-        nativeBridge.initialize(
+        adminRegistry.castVoteOnIssue(
+            address(nativeBridge),
+            "initialize",
             address(tokenFactory),
             address(custodyVault),
             address(relayer),
             address(this)
         );
-        custodyVault.initialize(
+        adminRegistry.castVoteOnIssue(
+            address(custodyVault),
+            "initialize",
             address(nativeBridge),
             address(this)
         );
@@ -98,9 +101,11 @@ contract Describe_StratoNativeBridge is Authorizable {
         require(nativeBridge.custodyVault() == address(custodyVault), "Native bridge custodyVault should initialize");
         require(custodyVault.bridge() == address(nativeBridge), "Custody vault bridge should initialize");
 
-        adminRegistry.addWhitelist(address(nativeBridge), "abortWithdrawal", address(relayer));
+        adminRegistry.castVoteOnIssue(address(adminRegistry), "addWhitelist", address(nativeBridge), "abortWithdrawal", address(relayer));
 
-        nativeTokenAddress = tokenFactory.createToken(
+        (bool executed, variadic ret) = adminRegistry.castVoteOnIssue(
+            address(tokenFactory),
+            "createToken",
             "Native STRATO",
             "NST",
             [],
@@ -110,11 +115,14 @@ contract Describe_StratoNativeBridge is Authorizable {
             0,
             18
         );
+        nativeTokenAddress = address(ret);
         nativeToken = Token(nativeTokenAddress);
-        nativeToken.setStatus(2);
-        nativeToken.mint(address(user1), 1000e18);
+        adminRegistry.castVoteOnIssue(nativeTokenAddress, "setStatus", 2);
+        adminRegistry.castVoteOnIssue(nativeTokenAddress, "mint", address(user1), 1000e18);
 
-        nativeBridge.setAsset(
+        adminRegistry.castVoteOnIssue(
+            address(nativeBridge),
+            "setAsset",
             true,
             externalChainId,
             externalBridge,
@@ -125,9 +133,9 @@ contract Describe_StratoNativeBridge is Authorizable {
             100e18,
             nativeTokenAddress
         );
-        nativeBridge.setSettlementVerifier(address(verifier1), true);
-        nativeBridge.setSettlementVerifier(address(verifier2), true);
-        nativeBridge.setSettlementVerifierThreshold(2);
+        adminRegistry.castVoteOnIssue(address(nativeBridge), "setSettlementVerifier", address(verifier1), true);
+        adminRegistry.castVoteOnIssue(address(nativeBridge), "setSettlementVerifier", address(verifier2), true);
+        adminRegistry.castVoteOnIssue(address(nativeBridge), "setSettlementVerifierThreshold", 2);
     }
 
     function attestWithdrawal(uint256 withdrawalId, string txHash, string proposalHash) {
@@ -209,7 +217,9 @@ contract Describe_StratoNativeBridge is Authorizable {
             address(user1)
         );
 
-        nativeBridge.setAsset(
+        adminRegistry.castVoteOnIssue(
+            address(nativeBridge),
+            "setAsset",
             true,
             externalChainId,
             externalBridge,
@@ -237,7 +247,7 @@ contract Describe_StratoNativeBridge is Authorizable {
     }
 
     function it_native_withdrawal_rejects_inactive_factory_token() {
-        nativeToken.setStatus(1);
+        adminRegistry.castVoteOnIssue(nativeTokenAddress, "setStatus", 1);
         user1.do(nativeTokenAddress, "approve", custodyVaultAddress, 50e18);
 
         bool reverted = false;
@@ -258,13 +268,13 @@ contract Describe_StratoNativeBridge is Authorizable {
     }
 
     function it_preserves_deprecated_instant_delay_storage_for_upgrade_compatibility() {
-        nativeBridge.setInstantWithdrawalDelaySeconds(1234);
+        adminRegistry.castVoteOnIssue(address(nativeBridge), "setInstantWithdrawalDelaySeconds", 1234);
 
         require(nativeBridge.INSTANT_WITHDRAWAL_DELAY_SECONDS() == 1234, "Deprecated storage should remain writable");
     }
 
     function it_owner_can_configure_token_bridge_directions_and_cap() {
-        nativeBridge.setTokenBridgeConfig(nativeTokenAddress, true, true, 250e18);
+        adminRegistry.castVoteOnIssue(address(nativeBridge), "setTokenBridgeConfig", nativeTokenAddress, true, true, 250e18);
 
         (
             bool depositsDisabled,
@@ -295,7 +305,7 @@ contract Describe_StratoNativeBridge is Authorizable {
     }
 
     function it_token_withdrawal_control_does_not_disable_deposits() {
-        nativeBridge.setTokenBridgeConfig(nativeTokenAddress, false, true, 0);
+        adminRegistry.castVoteOnIssue(address(nativeBridge), "setTokenBridgeConfig", nativeTokenAddress, false, true, 0);
         user1.do(nativeTokenAddress, "approve", custodyVaultAddress, 50e18);
 
         bool withdrawalReverted = false;
@@ -331,7 +341,7 @@ contract Describe_StratoNativeBridge is Authorizable {
     }
 
     function it_token_deposit_control_does_not_disable_withdrawals() {
-        nativeBridge.setTokenBridgeConfig(nativeTokenAddress, true, false, 0);
+        adminRegistry.castVoteOnIssue(address(nativeBridge), "setTokenBridgeConfig", nativeTokenAddress, true, false, 0);
         user1.do(nativeTokenAddress, "approve", custodyVaultAddress, 50e18);
 
         uint256 withdrawalId = user1.do(
@@ -365,7 +375,7 @@ contract Describe_StratoNativeBridge is Authorizable {
     }
 
     function it_aggregate_withdrawal_cap_counts_locked_supply_and_abort_restores_capacity() {
-        nativeBridge.setTokenBridgeConfig(nativeTokenAddress, false, false, 100e18);
+        adminRegistry.castVoteOnIssue(address(nativeBridge), "setTokenBridgeConfig", nativeTokenAddress, false, false, 100e18);
         user1.do(nativeTokenAddress, "approve", custodyVaultAddress, 250e18);
 
         uint256 withdrawalId = user1.do(
@@ -601,7 +611,7 @@ contract Describe_StratoNativeBridge is Authorizable {
         bool rejected = false;
         try relayer.do(nativeBridgeAddress, "requestWithdrawalCancellation", id) {} catch { rejected = true; }
         require(rejected, "Operator cannot make governance cancellation decision");
-        nativeBridge.requestWithdrawalCancellation(id);
+        adminRegistry.castVoteOnIssue(address(nativeBridge), "requestWithdrawalCancellation", id);
         rejected = false;
         try nativeBridge.refundCanceledWithdrawal(id, "aaaa") {} catch { rejected = true; }
         require(rejected, "No escrow release before cancellation evidence");
@@ -637,7 +647,7 @@ contract Describe_StratoNativeBridge is Authorizable {
         user1.do(nativeTokenAddress, "approve", custodyVaultAddress, 50e18);
         uint256 id = user1.do(nativeBridgeAddress, "requestWithdrawal", externalChainId, externalRecipient, nativeTokenAddress, 50e18);
         relayer.do(nativeBridgeAddress, "markWithdrawalPending", id);
-        nativeBridge.requestWithdrawalCancellation(id);
+        adminRegistry.castVoteOnIssue(address(nativeBridge), "requestWithdrawalCancellation", id);
         attestWithdrawal(id, "0xaaaa", "");
         relayer.do(nativeBridgeAddress, "finalizeWithdrawal", id, "0xaaaa", "");
         bool rejected = false;
@@ -904,7 +914,9 @@ contract Describe_StratoNativeBridge is Authorizable {
     }
 
     function it_zero_instant_threshold_disables_instant_withdrawals() {
-        nativeBridge.setAsset(
+        adminRegistry.castVoteOnIssue(
+            address(nativeBridge),
+            "setAsset",
             true,
             externalChainId,
             externalBridge,
@@ -938,13 +950,13 @@ contract Describe_StratoNativeBridge is Authorizable {
             externalSender, externalTxHash, representationToken, address(user2), 60e18);
         string depositId = nativeBridge.getDepositId(externalChainId, externalBridge, externalRedemptionId);
         relayer.do(nativeBridgeAddress, "abortDeposit", externalChainId, externalBridge, externalRedemptionId);
-        nativeBridge.reopenDeposit(depositId);
+        adminRegistry.castVoteOnIssue(address(nativeBridge), "reopenDeposit", depositId);
         attestDeposit(depositId);
         relayer.do(nativeBridgeAddress, "confirmDeposit", externalChainId, externalBridge, externalRedemptionId);
         require(nativeToken.balanceOf(address(user2)) == 60e18, "Reopened deposit must deliver");
         require(custodyVault.lockedBalance(nativeTokenAddress) == 40e18, "Delivery releases custody exactly once");
         bool rejected = false;
-        try nativeBridge.requestDepositRefund(depositId) {} catch { rejected = true; }
+        try adminRegistry.castVoteOnIssue(address(nativeBridge), "requestDepositRefund", depositId) {} catch { rejected = true; }
         require(rejected, "Delivered deposit cannot refund");
     }
 
@@ -956,14 +968,14 @@ contract Describe_StratoNativeBridge is Authorizable {
         bool rejected = false;
         try relayer.do(nativeBridgeAddress, "rejectDepositNoFunds", depositId) {} catch { rejected = true; }
         require(rejected, "Only governance may reject without refund");
-        nativeBridge.rejectDepositNoFunds(depositId);
+        adminRegistry.castVoteOnIssue(address(nativeBridge), "rejectDepositNoFunds", depositId);
         (NativeBridgeStatus status,,,,,,,,,,) = nativeBridge.getDepositInfo(depositId);
         require(status == NativeBridgeStatus.REJECTED_NO_FUNDS, "No-funds rejection has distinct status");
         rejected = false;
-        try nativeBridge.requestDepositRefund(depositId) {} catch { rejected = true; }
+        try adminRegistry.castVoteOnIssue(address(nativeBridge), "requestDepositRefund", depositId) {} catch { rejected = true; }
         require(rejected, "Closed no-funds record cannot refund");
         rejected = false;
-        try nativeBridge.reopenDeposit(depositId) {} catch { rejected = true; }
+        try adminRegistry.castVoteOnIssue(address(nativeBridge), "reopenDeposit", depositId) {} catch { rejected = true; }
         require(rejected, "Closed no-funds record cannot reopen");
         require(nativeToken.balanceOf(address(user2)) == 0, "No-funds rejection must not unlock custody");
     }
@@ -977,12 +989,12 @@ contract Describe_StratoNativeBridge is Authorizable {
         bool rejected = false;
         try relayer.do(nativeBridgeAddress, "requestDepositRefund", depositId) {} catch { rejected = true; }
         require(rejected, "Only governance may select a refund");
-        nativeBridge.requestDepositRefund(depositId);
+        adminRegistry.castVoteOnIssue(address(nativeBridge), "requestDepositRefund", depositId);
         rejected = false;
         try relayer.do(nativeBridgeAddress, "confirmDeposit", externalChainId, externalBridge, externalRedemptionId) {} catch { rejected = true; }
         require(rejected, "Refund decision blocks source delivery");
         rejected = false;
-        try nativeBridge.reopenDeposit(depositId) {} catch { rejected = true; }
+        try adminRegistry.castVoteOnIssue(address(nativeBridge), "reopenDeposit", depositId) {} catch { rejected = true; }
         require(rejected, "Refund decision cannot reopen");
         rejected = false;
         try user2.do(nativeBridgeAddress, "finalizeDepositRefund", depositId, "0xaaaa") {} catch { rejected = true; }

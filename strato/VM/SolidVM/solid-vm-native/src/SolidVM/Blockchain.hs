@@ -25,10 +25,11 @@ module SolidVM.Blockchain
     create,
     callReturnEnv,
     createReturnEnv,
+    call', createContractValues, createCode, selfdestruct, derive, getPrevBlockFacts,
   )
 where
 
-import Blockchain.DB.ModifyStateDB (pay)
+import Control.Exception (throw)
 import Blockchain.Data.AddressStateDB
 import Blockchain.Data.BlockHeader (BlockHeader)
 import qualified Blockchain.Data.BlockHeader as BlockHeader
@@ -39,12 +40,13 @@ import qualified Blockchain.SolidVM.Environment as Env
 import Blockchain.SolidVM.Exception
 import Blockchain.SolidVM.GasInfo
 import Blockchain.SolidVM.Metrics (recordCall)
+import qualified Blockchain.SolidVM.Builtins.Operations.Metered as Metered
+import Blockchain.SolidVM.Builtins.Size.Values (ValueArguments (..))
+import qualified Blockchain.SolidVM.Builtins.Contracts.Metered as ContractBuiltins
 import Blockchain.SolidVM.SM hiding (action)
 import SolidVM.Storage
 import SolidVM.Values
-import SolidVM.Events
 import SolidVM.Gas
-import qualified SolidVM.Core as N
 import qualified SolidVM.Runtime as Runtime
 import Blockchain.Strato.Model.Address
 import Blockchain.Strato.Model.Code
@@ -164,13 +166,14 @@ createReturnEnv blockData sender' origin' proposer' availableGas newAddress code
             _gasMetadata = ""
           }
 
-  fmap (fmap $ either solidvmErrorResults id) . runTransaction (Just code) env' gasInfo' $ do
+  fmap (fmap $ either solidvmErrorResults id) . runSM (Just code) env' gasInfo' $ do
 
     opts <- parseOptionsForCurrentBlock
-    (hsh, cc) <- codeCollectionFromSourceWith opts isRunningTests True $ DT.encodeUtf8 initCode
+    (hsh, cc) <- codeCollectionFromSourceWith opts isRunningTests False $ DT.encodeUtf8 initCode
+    rejectCodelessImports opts $ DT.encodeUtf8 initCode
     addNewCodeCollection hsh cc
     let eArgExps = traverse (Fast.parseArg initialParserState "") argsStrings
-        !argExps = either (parseError "create arguments") id eArgExps
+        !argExps = either ((throw . ParseError "create arguments") . show) id eArgExps
     argVals <- argsToVals argExps
 
     create' sender' newAddress hsh cc (textToLabel contractName) argVals
@@ -178,7 +181,7 @@ createReturnEnv blockData sender' origin' proposer' availableGas newAddress code
 createContractValues :: SolidString -> Maybe (SM Value) -> SM ValList -> SM Address
 createContractValues contractName' mSalt getArgs = do
   ro <- readOnly <$> getCurrentCallInfo
-  when ro $ invalidWrite "Invalid contract creation during read-only access" $ "contractName: " ++ show contractName'
+  when ro $ throw (InvalidWrite "Invalid contract creation during read-only access" $ "contractName: " ++ format contractName')
   creator <- getCurrentAddress
   (hsh, cc) <- getCurrentCodeCollection
   (newAddress, argVals) <- case mSalt of
@@ -189,15 +192,15 @@ createContractValues contractName' mSalt getArgs = do
     Just getSalt -> do
       salt <- getSalt
       values <- getArgs
-      address <- getNewAddressWithSalt creator salt hsh (SString (labelToString contractName') : values)
+      address <- getNewAddressWithSalt creator salt hsh =<< rlpForkValues (SString (labelToString contractName') : values)
       pure (address, values)
   execResults <- create' creator newAddress hsh cc contractName' argVals
-  pure $ fromMaybe (internalError "a call to create did not create an address" execResults) $ erNewContractAddress execResults
+  pure $ fromMaybe (throw (InternalError ("a call to create did not create an address: " ++ (maybe "no VM exception" (either displayException displayException) $ erException execResults)))) $ erNewContractAddress execResults
 
 create' :: Address -> Address -> Keccak256 -> CC.CodeCollection -> SolidString -> ValList -> SM ExecResults
-create' creator newAddress ch cc contractName' valList = do
+create' creator newAddress ch cc contractName' valList = withContractConstruction newAddress $ \deferPublication -> do
 
-  let !contract' = fromMaybe (missingType "create'/contract" contractName') (cc ^. CC.contracts . at contractName')
+  let !contract' = fromMaybe (throw (MissingType "create'/contract" (labelToString contractName'))) (cc ^. CC.contracts . at contractName')
   -- $logInfoS "create': contract' " . T.pack $ show $ contract'
   -- $logInfoS "create': abstracts1' " . T.pack $ show $ abstracts'
 
@@ -207,7 +210,9 @@ create' creator newAddress ch cc contractName' valList = do
     pure
       newAddressState
         { addressStateContractRoot = MP.emptyTriePtr,
-          addressStateCodeHash = SolidVMCode (labelToString contractName') ch
+          addressStateCodeHash = if deferPublication
+            then addressStateCodeHash blankAddressState
+            else SolidVMCode (labelToString contractName') ch
         }
 
   -- get the gasLeft from the environment
@@ -230,6 +235,12 @@ create' creator newAddress ch cc contractName' valList = do
 
   -- Run the constructor
   runTheConstructors creator newAddress ch cc contractName' resolvedValList
+
+  when deferPublication $
+    A.adjustWithDefault_ (A.Proxy @AddressState) newAddress $ \addressState ->
+      pure $ if addressStateCodeHash addressState == addressStateCodeHash blankAddressState
+        then addressState {addressStateCodeHash = SolidVMCode (labelToString contractName') ch}
+        else addressState
 
   onTraced $ liftIO $ putStrLn $ C.green $ "Done Creating Contract: " ++ show newAddress ++ " of type " ++ labelToString contractName'
 
@@ -314,12 +325,12 @@ callReturnEnv blockData codeAddress sender' proposer' availableGas origin' txHas
             _gasMetadata = ""
           }
 
-  fmap (fmap $ either solidvmErrorResults id) . runTransaction Nothing env' gasInfo' $ do
+  fmap (fmap $ either solidvmErrorResults id) . runSM Nothing env' gasInfo' $ do
     --requireOriginCert origin'
     let -- maybeSrcLength = M.lookup "srcLength" =<< metadata
         -- !srcLength = maybe 0 (\sl -> read (T.unpack sl) :: Int) maybeSrcLength
         srcLength = 0
-        !argExps = either (parseError "call arguments") id $
+        !argExps = either ((throw . ParseError "call arguments") . show) id $
           traverse (Fast.parseArg (initialParserStateWithLength srcLength) "") argsStrings
     argVals <- argsToVals argExps
 
@@ -369,7 +380,7 @@ call' from to' fnCalltype functionName valList = do
         else pure to'
   let shouldPushSender = bool False (fnCalltype /= CC.DelegateCall) isExternal
       currentReadOnly = maybe False readOnly currentCall
-  (contract, hsh, cc) <- getCodeAndCollection codeAddress
+  (contract, hsh, cc) <- Runtime.getCodeAndCollection codeAddress
 
   unless (maybe False ((storageAddress ==) . currentAddress) currentCall) $
     initializeAction storageAddress
@@ -428,7 +439,7 @@ call' from to' fnCalltype functionName valList = do
       (Just theFunction, CC.DefaultCall) -> do
         let isForbidden = theFunction ^. CC.funcVisibility == Just CC.Private || theFunction ^. CC.funcVisibility == Just CC.Internal
         when (isExternal && isForbidden) $
-          unknownFunction "logFunctionCall" (functionName, "asdf2" :: String) -- contract) -- ^. CC.contractName)
+          throw (UnknownFunction "logFunctionCall" (labelToString functionName)) -- contract) -- ^. CC.contractName)
         resolvedValList <- resolveArgs shouldPushSender theFunction valList
         pure . bool id (pushSender from) shouldPushSender $
           runTheCall storageAddress codeAddress contract functionName' hsh cc theFunction resolvedValList currentReadOnly False
@@ -436,7 +447,7 @@ call' from to' fnCalltype functionName valList = do
       (Just theFunction, _) -> do
         let isForbidden = theFunction ^. CC.funcVisibility == Just CC.Private || theFunction ^. CC.funcVisibility == Just CC.Internal
         when (isExternal && isForbidden) $
-          unknownFunction "logFunctionCall" (functionName, "asdf" :: String) -- contract ^. CC.contractName)
+          throw (UnknownFunction "logFunctionCall" (labelToString functionName)) -- contract ^. CC.contractName)
         validateFunctionArguments cc contract theFunction valList >>= \case
           Just (theFunction', valList') -> do
             resolvedValList <- resolveArgs shouldPushSender theFunction' valList'
@@ -451,14 +462,27 @@ call' from to' fnCalltype functionName valList = do
               resolvedValList <- resolveArgs shouldPushSender fallbackFunc valList
               pure . bool id (pushSender from) shouldPushSender $
                 runTheCall storageAddress codeAddress contract functionName' hsh cc fallbackFunc resolvedValList currentReadOnly False
-            _ -> unknownFunction "logFunctionCall" (functionName, valList) -- contract ^. CC.contractName)
+            _ -> throw (UnknownFunction "logFunctionCall" (format (functionName, map renderValueShallow valList))) -- contract ^. CC.contractName)
       -- Maybe the function is actually a getter
       _ -> case M.lookup functionName $ contract ^. CC.storageDefs of
         Just CC.VariableDecl {..} | not (isExternal && _varVisibility /= Just CC.Public) -> do
           _ <- Runtime.compiledContract hsh cc contract
+          let checkIndices typ (v : vs) = case typ of
+                SVMType.Mapping _ keyType valueType _ _ -> do
+                  void $ coerceUnsignedValue contract cc keyType v
+                  checkIndices valueType vs
+                SVMType.Array valueType _ -> do
+                  void $ coerceUnsignedValue contract cc (SVMType.Int (Just False) Nothing) v
+                  checkIndices valueType vs
+                _ -> pure ()
+              checkIndices _ [] = pure ()
+              checkedValue typ v
+                | SReference _ <- v, SVMType.Int (Just False) _ <- typ = pure (SUnsigned 0)
+                | otherwise = coerceUnsignedValue contract cc typ v
+          checkIndices _varType valList
           let args' = fromMaybe [] $ case (_varType, valList) of
                 ((SVMType.Array _ _), oa) -> for oa $ \case
-                  SInteger n -> Just . MS.Index . BC.pack $ show n
+                  SIntegral n -> Just . MS.Index . BC.pack $ show n
                   _ -> Nothing
                 ((SVMType.Mapping _ _ _ _ _), oa) ->
                   traverse convertValueToStoragePathPiece oa
@@ -478,15 +502,15 @@ call' from to' fnCalltype functionName valList = do
                           SVMType.Error{} -> Nothing
                           SVMType.Array{} -> Nothing
                           SVMType.Mapping{} -> Nothing
-                          _ -> Just n
+                          _ -> Just (n, t)
                         ) <$> fields
-                  fieldVals <- for fieldsToLoad $ \fieldName ->
-                    getVar $ Constant $ SReference $ path `MS.snoc` MS.Field (BC.pack $ labelToString fieldName)
+                  fieldVals <- for fieldsToLoad $ \(fieldName, typ) ->
+                    getVar (Constant $ SReference $ path `MS.snoc` MS.Field (BC.pack $ labelToString fieldName)) >>= checkedValue typ
                   fieldVars <- traverse createVar fieldVals
                   pure . STuple $ V.fromList fieldVars
               handleSimple path = do
                 v <- getVar $ Constant $ SReference path
-                pure $ Just v
+                Just <$> checkedValue (returnType _varType) v
               typeTuple = [(Nothing, CC.IndexedType 0 (returnType _varType) Nothing)]
           case args' of
             [] -> do
@@ -506,7 +530,7 @@ call' from to' fnCalltype functionName valList = do
             resolvedValList <- resolveArgs shouldPushSender fallbackFunc valList
             pure . bool id (pushSender from) shouldPushSender $
               runTheCall storageAddress codeAddress contract functionName hsh cc fallbackFunc resolvedValList currentReadOnly False
-          _ -> unknownFunction "logFunctionCall" (functionName, "asdf5" :: String) -- ^. CC.contractName)
+          _ -> throw (UnknownFunction "logFunctionCall" (labelToString functionName)) -- ^. CC.contractName)
 
   when (fnCalltype == CC.DelegateCall) $
     addDelegatecall storageAddress hsh (labelToText $ contract ^. CC.contractName)
@@ -515,7 +539,7 @@ call' from to' fnCalltype functionName valList = do
     convertValueToStoragePathPiece :: Value -> Maybe MS.StoragePathPiece
     convertValueToStoragePathPiece v =
       case v of
-        SInteger i -> Just $ MS.Index $ BC.pack $ show i
+        SIntegral i -> Just $ MS.Index $ BC.pack $ show i
         SString s -> Just $ MS.Index $ DT.encodeUtf8 $ T.pack s
         SAddress a _ -> Just $ MS.Index $ BC.pack $ show a
         SBool b -> Just $ MS.Index $ bool "false" "true" b
@@ -544,7 +568,7 @@ logFunctionCall args address contract functionName f = do
 runTheConstructors :: Address -> Address -> Keccak256 -> CC.CodeCollection -> SolidString -> ValList -> SM ()
 runTheConstructors from to hsh cc contractName' argVals' = do
   let !contract' =
-        fromMaybe (missingType "contract inherits from nonexistent parent" contractName') $
+        fromMaybe (throw (MissingType "contract inherits from nonexistent parent" (labelToString contractName'))) $
           cc ^. CC.contracts . at contractName'
       argPairs = fromMaybe [] . fmap CC._funcArgs $ contract' ^. CC.constructor
       argTypeNames =
@@ -563,13 +587,15 @@ runTheConstructors from to hsh cc contractName' argVals' = do
     Nothing -> pure argVals'
     Just theConstructor -> validateFunctionArguments cc contract' theConstructor argVals' >>= \case
       Just (_, vals) -> pure vals
-      Nothing -> invalidArguments "constructor arguments don't match" (contractName', argVals')
+      Nothing -> throw (InvalidArguments "constructor arguments don't match" (format (contractName', map renderValueShallow argVals')))
+
+  Metered.functionEntry (ValueArguments argVals)
 
   nativeArgs <- liftIO $ newIORef $ maybe [] (const argVals) (contract' ^. CC.constructor)
   let runStage stage = do
         fun <- Runtime.constructorStage hsh cc contract' stage
         values <- liftIO $ readIORef nativeArgs
-        result <- runAction cc contract' "constructor" (CC._contractContext contract') fun values
+        result <- Runtime.runAction cc contract' "constructor" fun values
         if stage == "<constructor>" then pure result else case result of
           Just (STuple outputs) -> case V.toList outputs of
             [updatedVar, valueVar] -> do
@@ -577,10 +603,10 @@ runTheConstructors from to hsh cc contractName' argVals' = do
               case updated of
                 SVariadic parameters | length parameters == length argTypeNames ->
                   liftIO $ writeIORef nativeArgs parameters
-                _ -> internalError "constructor parameter snapshot" stage
+                _ -> throw (InternalError ("constructor parameter snapshot: " ++ labelToString stage))
               Just <$> getVar valueVar
-            _ -> internalError "constructor stage result" stage
-          _ -> internalError "constructor stage result" stage
+            _ -> throw (InternalError ("constructor stage result: " ++ labelToString stage))
+          _ -> throw (InternalError ("constructor stage result: " ++ labelToString stage))
 
   void . withCallInfo to to contract' "constructor" hsh cc M.empty False False . pushSender from $ do
 
@@ -604,7 +630,7 @@ runTheConstructors from to hsh cc contractName' argVals' = do
           result <- runStage parent
           vals <- case result of
             Just (SVariadic vs) -> pure vs
-            _ -> internalError "native parent constructor arguments" parent
+            _ -> throw (InternalError ("native parent constructor arguments: " ++ labelToString parent))
           runTheConstructors from to hsh cc parent vals
         Nothing -> do
           -- Only call parent constructor with empty args if it has no parameters
@@ -631,21 +657,6 @@ getPrevBlockFacts = do
       maybe noProposalFacts bSumProposalFacts
         <$> A.lookup (A.Proxy @BlockSummary) (BlockHeader.parentHash $ Env.blockHeader env')
 
--- The shared transaction-state runner treats unknown exceptions as receipts.
--- Engine and host failures must escape it and stop block execution.
-runTransaction :: Maybe Code -> Env.Environment -> GasInfo -> SM a -> ContextM (Env.Environment, Either SolidException a)
-runTransaction code environment gas action = do
-  fatal <- newIORef Nothing
-  result <- runSM code environment gas $ action `catch` (\(e :: SomeException) -> do
-    case fromException e :: Maybe SolidException of
-      Just InternalError{} -> writeIORef fatal (Just e)
-      Just TODO{} -> writeIORef fatal (Just e)
-      Just _ -> pure ()
-      Nothing -> writeIORef fatal (Just e)
-    throwIO e)
-  readIORef fatal >>= mapM_ throwIO
-  pure result
-
 argsToVals :: CC.ArgList -> SM ValList
 argsToVals = traverse literalValue
   where
@@ -662,10 +673,10 @@ argsToVals = traverse literalValue
         CC.StringLiteral _ s -> pure $ SString s
         CC.AddressLiteral _ a -> pure $ SAddress a False
         CC.BoolLiteral _ b -> pure $ SBool b
-        CC.HexaLiteral _ s -> pure $ SBytes $ either (parseError "hexadecimal argument") id (B16.decode (DT.encodeUtf8 s))
-        CC.ArrayExpression _ xs -> SArray . V.fromList . map Constant <$> traverse literalValue xs
+        CC.HexaLiteral _ s -> pure $ SBytes $ either ((throw . ParseError "hexadecimal argument")) id (B16.decode (DT.encodeUtf8 s))
+        CC.ArrayExpression _ xs -> SArray undeterminedType . V.fromList . map Constant <$> traverse literalValue xs
         CC.ObjectLiteral _ fields -> SStruct "" . M.map Constant <$> traverse literalValue fields
-        _ -> invalidArguments "transaction argument must be a literal" (unparseExpression expression)
+        _ -> throw (InvalidArguments "transaction argument must be a literal" (unparseExpression expression))
 
 data CallValidation = NeedsValidation | AlreadyValidated
 
@@ -686,49 +697,50 @@ runTheCallValidated validation address codeAddress contract name hsh cc original
     AlreadyValidated -> pure (original, args)
     NeedsValidation -> validateFunctionArguments cc contract original args >>= \case
       Just pair -> pure pair
-      Nothing -> typeError "function arguments do not match" (labelToString name)
+      Nothing -> throw (TypeError "function arguments do not match" (labelToString name))
   fun <- Runtime.compiledFunction hsh cc contract name selected
-  decrementGas 5
+  Metered.functionEntry (ValueArguments values)
   result <- withCallInfo address codeAddress contract name hsh cc M.empty ro ff $
-    runAction cc contract name (CC._funcContext selected) fun values
+    Runtime.runAction cc contract name fun values
   pure (selected ^. CC.funcVals, result)
-
-runAction :: CC.CodeCollection -> CC.Contract -> T.Text -> SourceAnnotation () -> N.Fun -> ValList -> SM (Maybe Value)
-runAction cc contract name annotation = Runtime.runAction (decrementGas . Gas) call' createContractValues host emit cc contract name
-  where
-    host = Runtime.Host createCode selfdestruct getPrevBlockFacts derive
-    emit eventContractName event values = do
-      eventContract <- maybe (missingType "event contract" eventContractName) pure $ M.lookup eventContractName (cc ^. CC.contracts)
-      void $ emitEventValuesForContract eventContract (CC.EmitStatement event [] annotation) event values
 
 createCode :: Maybe Value -> T.Text -> T.Text -> ValList -> SM Address
 createCode salt name source args = do
   ro <- readOnly <$> getCurrentCallInfo
-  when ro $ invalidWrite "contract creation during read-only access" (T.unpack name)
+  when ro $ throw (InvalidWrite "contract creation during read-only access" (T.unpack name))
+  let name' = T.unpack name
+      source' = T.unpack source
+  ContractBuiltins.chargeCreation source'
+  ContractBuiltins.checkCreation salt name' source' args
   creator <- getCurrentAddress
+  (hsh, cc) <- compileForCreation source'
+  address <- ContractBuiltins.creationAddress salt creator hsh name' args
+  ContractBuiltins.createdAddress <$> create' creator address hsh cc (stringToLabel name') args
+
+-- | Compile the source of a contract being created. The native compiler
+-- checks its types, so the type checker is not run here.
+compileForCreation :: String -> SM (Keccak256, CC.CodeCollection)
+compileForCreation source = do
+  -- Because of the current testnet stateroot problem with contracts using an older version of
+  -- create/create2 with incomplete codeptrs, this pragma will allow new contract using the
+  -- create/create2 features to work correctly but unfortunately, even without the pragma, the contracts
+  -- will still work but will have incorrect codeptrs.
+  -- Thus, when the testnet wipes, this pragma can largely be removed because the old contracts on the
+  -- testnet won't exist anymore and the stateroot mismatches will be fixed.
   isRunningTests <- Env.runningTests <$> getEnv
   opts <- parseOptionsForCurrentBlock
-  (hsh, cc) <- codeCollectionFromSourceWith opts isRunningTests True (DT.encodeUtf8 source)
+  pair@(hsh, cc) <- codeCollectionFromSourceWith opts isRunningTests False (DT.encodeUtf8 $ T.pack source)
+  rejectCodelessImports opts (DT.encodeUtf8 $ T.pack source)
   addNewCodeCollection hsh cc
-  address <- case salt of
-    Nothing -> getNewAddress creator
-    Just s -> getNewAddressWithSalt creator s hsh (SString (T.unpack name) : args)
-  result <- create' creator address hsh cc name args
-  pure $ fromMaybe (internalError "create did not produce an address" result) (erNewContractAddress result)
+  pure pair
 
 selfdestruct :: Address -> SM Bool
 selfdestruct target = do
   ro <- readOnly <$> getCurrentCallInfo
-  when ro $ invalidWrite "selfdestruct during read-only access" (show target)
-  address <- getCurrentAddress
-  balance <- addressStateBalance <$> A.lookupWithDefault (A.Proxy @AddressState) address
-  A.adjustWithDefault_ (A.Proxy @AddressState) address $ \addressState ->
-    pure addressState {addressStateCodeHash = SolidVMCode "Code_0" (unsafeCreateKeccak256FromWord256 0)}
-  sent <- pay "selfdestruct function" address target balance
-  purgeStorageMap address
-  pure sent
+  when ro $ throw (InvalidWrite "selfdestruct during read-only access" (format target))
+  ContractBuiltins.selfdestruct target
 
 derive :: Address -> T.Text -> T.Text -> ValList -> SM Address
 derive address salt name args = do
-  (_, hsh, _) <- getCodeAndCollection address
-  pure $ getNewAddressWithSalt_unsafe address (T.unpack salt) (keccak256ToByteString hsh) (SString (T.unpack name) : args)
+  hsh <- getCodeHashForDerivation address
+  getNewAddressWithSalt_unsafe address (T.unpack salt) (keccak256ToByteString hsh) <$> rlpForkValues (SString (T.unpack name) : args)

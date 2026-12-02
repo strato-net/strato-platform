@@ -17,6 +17,7 @@ library:
     - Blockchain.Event
     - Blockchain.JsonRpcCommand
     - Blockchain.TraceReplay
+    - Blockchain.Verifier
     - Executable.EthereumVM
     - Executable.EthereumVM2
   ghc-options: -Wall -O2
@@ -129,15 +130,20 @@ tests:
       - blockstanbul
       - bytestring
       - common-log
+      - composable-monads-base
       - containers
       #- ethereum-vm
       - hflags
       - hspec
       - hspec-expectations-lifted
       - labeled-error
+      - lens
       - statedb-monad
       - monad-alter
+      - solid-vm
       - strato-model
+      - text
+      - time
       - vm-runner
       - vm-tools
     ghc-options: -Wall -Werror -threaded -rtsopts -with-rtsopts=-N -dynamic

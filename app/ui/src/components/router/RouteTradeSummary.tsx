@@ -1,6 +1,7 @@
 import { AlertCircle } from "lucide-react";
 import type { RouteDestination, RouteQuoteResponse, CompositeRouteQuoteResponse, SwapToken } from "@strato/shared-types";
-import { SWAP_FEE, WAD } from "@/lib/constants";
+import { SWAP_CALLS, WAD } from "@/lib/constants";
+import NetworkFee from "@/components/NetworkFee";
 import { formatAmount, formatUnits } from "@/utils/numberUtils";
 
 export default function RouteTradeSummary({ quote, inputAmount, inputDecimals, inputSymbol, outputToken, external, error }: {
@@ -24,7 +25,7 @@ export default function RouteTradeSummary({ quote, inputAmount, inputDecimals, i
     </p>}
     <div className="flex justify-between gap-3"><span className="text-muted-foreground">Rate</span><span className="text-right">{rate === undefined ? "—" : `1 ${inputSymbol} ≈ ${formatAmount(formatUnits(rate))} ${outputToken?._symbol}`}</span></div>
     <div className="flex justify-between gap-3"><span className="text-muted-foreground">{deposit ? fallback ? "Minimum shares if deposited" : "Minimum shares received" : fallback ? "Minimum if swapped" : "Minimum received"}</span><span className="text-right font-semibold">{!quote ? "—" : bridge?.rebaseFactor && !fallback ? "Depends on rebase factor at settlement" : `${formatUnits(quote.minFinalOut, outputToken?.customDecimals ?? 18)} ${outputToken?._symbol}`}</span></div>
-    <div className="flex justify-between gap-3"><span className="text-muted-foreground">{external ? "Network gas" : "Transaction fee"}</span><span className="text-right">{external ? "Shown in wallet" : `${SWAP_FEE} USDST · vouchers applied first`}</span></div>
+    <div className="flex justify-between gap-3"><span className="text-muted-foreground">{external ? "Network gas" : "Transaction fee"}</span><span className="text-right">{external ? "Shown in wallet" : <NetworkFee calls={SWAP_CALLS} />}</span></div>
   </div>;
 }
 

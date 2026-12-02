@@ -1,5 +1,6 @@
 import { cirrus, strato } from "../../utils/appApiHelper";
 import { buildFunctionTx } from "../../utils/txBuilder";
+import { governedInput } from "./user.service";
 import { postAndWaitForTx } from "../../utils/txHelper";
 import { StratoPaths, constants } from "../../config/constants";
 import * as config from "../../config/config";
@@ -10,7 +11,7 @@ import {
   OFF_CHAIN_EVENT_WINDOW_DAYS,
 } from "../../config/config";
 import { getServiceToken } from "../../utils/authHelper";
-import { fetchPriceEvents, getOraclePrices } from "./oracle.service";
+import { fetchSampledPrices, getOraclePrices } from "./oracle.service";
 import {
   computePerSecondRateApy,
   getYieldWindowBounds,
@@ -1618,9 +1619,13 @@ export const getYieldVaultActionState = async (
   };
 };
 
+// `valueOnly` is for the net balance calculation only: it skips the reads behind the asset
+// symbol, strategy holdings and APY, which then keep their defaults.
+// `oraclePrices` is the service-token oracle price map when the caller already has it.
 export const getYieldVaultInfo = async (
   _accessToken: string,
-  key: string
+  key: string,
+  { valueOnly = false, oraclePrices }: { valueOnly?: boolean; oraclePrices?: Map<string, string> } = {}
 ): Promise<YieldVaultInfo> => {
   const def = resolveVaultDef(key);
   const fallback = emptyInfo(def, key);
@@ -1643,12 +1648,12 @@ export const getYieldVaultInfo = async (
   // the vault's underlying) so that `computeStrategyBaseApyPct` can USD-price
   // every asset the strategy holds.
   const [assetTokenData, liveAssetBalance, priceMap, baseApyMap] = await Promise.all([
-    cirrus.get(serviceToken, `/${Token}`, {
+    valueOnly ? null : cirrus.get(serviceToken, `/${Token}`, {
       params: { address: `eq.${assetAddress}`, select: "_symbol" },
     }),
     getAssetBalance(serviceToken, assetAddress, def.address),
-    getOraclePrices(serviceToken),
-    getStrategyBaseApyMap(serviceToken),
+    oraclePrices ?? getOraclePrices(serviceToken),
+    valueOnly ? new Map<string, number>() : getStrategyBaseApyMap(serviceToken),
   ]);
 
   const idleAssets = parseBigIntLike(liveAssetBalance);
@@ -1710,7 +1715,7 @@ export const getYieldVaultInfo = async (
     vaultAssetDecimals: decimals,
     vaultAssetPriceWad: assetPrice,
   };
-  const strategyHoldings = await getStrategyHoldings(
+  const strategyHoldings = valueOnly ? [] : await getStrategyHoldings(
     serviceToken,
     def.address,
     apyCtx
@@ -1722,7 +1727,7 @@ export const getYieldVaultInfo = async (
     assetPrice,
     decimals
   );
-  const apy = accrualInitialized
+  const apy = accrualInitialized || valueOnly
     ? "-"
     : await computeApy(serviceToken, def.address, assetAddress, activeAssets, totalShares);
   const fundedApy = accrualInitialized
@@ -1781,9 +1786,6 @@ export const getYieldVaultHistory = async (
   const assetAddress = String(vaultState._asset);
   const decimals = Number(vaultState._underlyingDecimals ?? 18);
   const params = getHistoryParams(duration, end, 90);
-  const startTime = new Date(
-    params.endTimestamp - params.interval * params.numTicks
-  ).toISOString();
   const historyTimestamps = Array.from(
     { length: params.numTicks + 1 },
     (_, i) => params.endTimestamp - params.interval * (params.numTicks - i)
@@ -1810,12 +1812,22 @@ export const getYieldVaultHistory = async (
       },
       historyTimestamps
     ),
-    fetchPriceEvents(
-      serviceToken,
-      priceOracle,
-      assetAddress,
-      new Date(startTime),
-      "block_timestamp.asc"
+    // the last price update up to each timestamp, however old for the first
+    // one: that window goes in a request of its own, as a request is bounded
+    // by the span of its windows
+    Promise.all([
+      fetchSampledPrices(serviceToken, priceOracle, [assetAddress], [
+        0,
+        historyTimestamps[0] + 1,
+      ]),
+      fetchSampledPrices(
+        serviceToken,
+        priceOracle,
+        [assetAddress],
+        historyTimestamps.map((timestamp) => timestamp + 1)
+      ),
+    ]).then((samples) =>
+      samples.flatMap((sample) => sample.get(assetAddress) ?? [])
     ),
   ]);
 
@@ -1872,17 +1884,21 @@ export const getYieldVaultHistory = async (
   return points;
 };
 
+// `vaultInfo` is the vault's info when the caller already has it. `valueOnly` is for the
+// net balance calculation only: it skips the wallet balance read, so `walletAssets` and
+// `maxDeposit` are "0".
 export const getYieldVaultUserInfo = async (
   accessToken: string,
   key: string,
-  userAddress: string
+  userAddress: string,
+  { vaultInfo, valueOnly = false }: { vaultInfo?: YieldVaultInfo; valueOnly?: boolean } = {}
 ): Promise<YieldVaultUserInfo> => {
-  const info = await getYieldVaultInfo(accessToken, key);
+  const info = vaultInfo ?? (await getYieldVaultInfo(accessToken, key));
   const def = resolveVaultDef(key);
   if (!info.deployed) return emptyUserInfo(def, key);
 
   const [walletAssetsRaw, userSharesRaw] = await Promise.all([
-    getAssetBalance(accessToken, info.assetAddress, userAddress),
+    valueOnly ? "0" : getAssetBalance(accessToken, info.assetAddress, userAddress),
     getShareBalance(accessToken, info.vaultAddress, userAddress),
   ]);
 
@@ -2063,12 +2079,12 @@ const executeYieldVaultAdminCall = async (
   if (!info.deployed) throw new Error(`Yield vault ${key} is not deployed`);
 
   const builtTx = await buildFunctionTx(
-    {
+    await governedInput(accessToken, {
       contractName: "YieldVault",
       contractAddress: info.vaultAddress,
       method,
       args,
-    },
+    }),
     userAddress,
     accessToken
   );

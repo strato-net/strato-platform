@@ -5,6 +5,7 @@ import { Link } from 'react-router-dom';
 import { Card, CardContent, CardTitle } from "@/components/ui/card";
 import { ArrowDown, ArrowUp, Gem, Frown } from 'lucide-react';
 import { useUser } from '@/context/UserContext';
+import { metalPurchasesEnabled } from '@/lib/constants';
 import { useBridgeContext } from '@/context/BridgeContext';
 import { formatBalance } from '@/utils/numberUtils';
 import { ExternalBridgeStatus, WITHDRAWAL_STATUS_LABELS, getBridgeStatusLabel, getDepositStatusLabel, getExplorerUrl, getWithdrawalExplorerUrl, mergePendingDeposits } from '@/lib/bridge/utils';
@@ -231,9 +232,8 @@ const RecentTransactions = ({
         if (disposed) return;
         const apiDeposits = (depositResult.data || []) as unknown as Record<string, unknown>[];
         let remaining = [];
-        try { if (!withdrawalsOnly) ({ remaining } = mergePendingDeposits(apiDeposits, pendingDepositsKey)); }
+        try { if (!withdrawalsOnly) ({ remaining } = mergePendingDeposits(apiDeposits, userAddress, pendingDepositsKey)); }
         catch { /* Indexed history remains available when local storage is unavailable. */ }
-        if (includeRoutes) remaining = remaining.filter(p => normalizeAddress(p.DepositInfo?.stratoRecipient) === normalizeAddress(userAddress));
         const routeEvents = routeResult.events || [];
         const seenWithdrawals = new Set<string>();
         const withdrawals = ((withdrawalResult.data || []) as unknown as Record<string, unknown>[])
@@ -295,6 +295,15 @@ const RecentTransactions = ({
       }
     };
   }, [retryKey, isLoggedIn, userAddress, fundingMode, fetchDepositTransactions, fetchWithdrawTransactions, depositRefreshKey, withdrawalRefreshKey, recentLimit, includeRoutes, withdrawalsOnly, routeRefreshKey, pendingDepositsKey]);
+
+  // Poll while a deposit from the last 30 minutes is still Initiated, so it turns Complete without a reload
+  const hasRecentInitiated = bridgeTxs.some((tx) => tx._type === 'deposit' && String(tx.status) === '1'
+    && Date.now() - new Date(tx.block_timestamp || 0).getTime() < 30 * 60 * 1000);
+  useEffect(() => {
+    if (!hasRecentInitiated || fundingMode !== "bridge") return;
+    const id = setInterval(() => setRetryKey((k) => k + 1), 10_000);
+    return () => clearInterval(id);
+  }, [hasRecentInitiated, fundingMode]);
 
   if (fundingMode === "metals" && isLoggedIn && lastMetalRefreshKey !== metalRefreshKey) {
     setLastMetalRefreshKey(metalRefreshKey);
@@ -418,6 +427,13 @@ const RecentTransactions = ({
               ? emptyState
               : renderTxRows(activeTxs)
         }
+        {!metalPurchasesEnabled && isBridge && isLoggedIn && (
+          <div className="border-t border-border/70 px-4 py-3">
+            <Link to="/metal-transactions?from=deposits" className={linkClass}>
+              Metal purchase history {"\u2192"}
+            </Link>
+          </div>
+        )}
       </CardContent>
     </Card>
   );

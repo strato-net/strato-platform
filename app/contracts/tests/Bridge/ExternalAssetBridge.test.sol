@@ -1,4 +1,3 @@
-import "../../abstract/ERC20/access/Authorizable.sol";
 import "../../abstract/ERC20/IERC20.sol";
 import "../../concrete/Admin/AdminRegistry.sol";
 import "../../concrete/Admin/FeeCollector.sol";
@@ -50,7 +49,7 @@ contract RefundTestBridge is ExternalAssetBridge {
     }
 }
 
-contract Describe_ExternalAssetBridge is Authorizable {
+contract Describe_ExternalAssetBridge {
     using ExternalBridgeTypes for *;
     using RouterTypes for *;
 
@@ -79,7 +78,6 @@ contract Describe_ExternalAssetBridge is Authorizable {
     address depositRouter;
 
     function beforeAll() {
-        bypassAuthorizations = true;
         externalChainId = 1;
         externalToken = address(0x5555);
         externalRecipient = address(0x2222);
@@ -88,9 +86,10 @@ contract Describe_ExternalAssetBridge is Authorizable {
     }
 
     function beforeEach() {
-        adminRegistry = new AdminRegistry();
+        adminRegistry = AdminRegistry(address(new Proxy(address(new AdminRegistry()), address(this))));
         address[] admins = [address(this)];
         adminRegistry.initialize(admins);
+        Ownable(address(adminRegistry)).transferOwnership(address(adminRegistry));
         tokenFactory = new TokenFactory(address(adminRegistry));
         user = new ExternalBridgeUser();
         relayer = new ExternalBridgeUser();
@@ -107,42 +106,44 @@ contract Describe_ExternalAssetBridge is Authorizable {
             )
         );
 
-        stratoToken = Token(
-            tokenFactory.createTokenWithInitialOwner(
-                "External USD",
-                "xUSD",
-                [],
-                [],
-                [],
-                "xUSD",
-                0,
-                18,
-                address(adminRegistry)
-            )
+        (bool stratoCreated, variadic stratoTokenAddress) = adminRegistry.castVoteOnIssue(
+            address(tokenFactory),
+            "createTokenWithInitialOwner",
+            "External USD",
+            "xUSD",
+            [],
+            [],
+            [],
+            "xUSD",
+            0,
+            18,
+            address(adminRegistry)
         );
-        stratoToken.setStatus(2);
-        metalToken = Token(
-            tokenFactory.createTokenWithInitialOwner(
-                "Gold",
-                "GOLD",
-                [],
-                [],
-                [],
-                "GOLD",
-                0,
-                18,
-                address(adminRegistry)
-            )
+        stratoToken = Token(address(stratoTokenAddress));
+        adminRegistry.castVoteOnIssue(address(stratoToken), "setStatus", 2);
+        (bool metalCreated, variadic metalTokenAddress) = adminRegistry.castVoteOnIssue(
+            address(tokenFactory),
+            "createTokenWithInitialOwner",
+            "Gold",
+            "GOLD",
+            [],
+            [],
+            [],
+            "GOLD",
+            0,
+            18,
+            address(adminRegistry)
         );
-        metalToken.setStatus(2);
+        metalToken = Token(address(metalTokenAddress));
+        adminRegistry.castVoteOnIssue(address(metalToken), "setStatus", 2);
 
-        bridge.initialize(
+        adminRegistry.castVoteOnIssue(address(bridge), "initialize",
             address(tokenFactory),
             address(relayer),
             address(user),
             address(stratoToken)
         );
-        bridge.setChain(
+        adminRegistry.castVoteOnIssue(address(bridge), "setChain",
             "External",
             externalVault,
             depositRouter,
@@ -150,7 +151,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
             externalChainId,
             100
         );
-        bridge.setRoute(
+        adminRegistry.castVoteOnIssue(address(bridge), "setRoute",
             externalToken,
             externalChainId,
             address(stratoToken),
@@ -187,7 +188,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
 
         oracle = new PriceOracle(address(this));
         oracle.initialize();
-        bridge.setPriceOracle(address(oracle));
+        adminRegistry.castVoteOnIssue(address(bridge), "setPriceOracle", address(oracle));
         FeeCollector feeCollector = new FeeCollector(address(this));
         metalForge = new MetalForge(address(this));
         metalForge.initialize(
@@ -237,19 +238,19 @@ contract Describe_ExternalAssetBridge is Authorizable {
             address(metalForge),
             address(saveVault)
         );
-        bridge.setTokenRouter(address(tokenRouter));
-        bridge.setDepositAction(
+        adminRegistry.castVoteOnIssue(address(bridge), "setTokenRouter", address(tokenRouter));
+        adminRegistry.castVoteOnIssue(address(bridge), "setDepositAction",
             externalToken,
             externalChainId,
             address(stratoToken),
             uint256(DepositAction.AUTO_ROUTE),
             true
         );
-        bridge.setSettlementVerifier(address(verifierOne), true);
-        bridge.setSettlementVerifier(address(verifierTwo), true);
-        bridge.setSettlementVerifier(address(verifierThree), true);
-        bridge.setSettlementVerifierThreshold(2);
-        bridge.setMintPolicy(address(stratoToken), 1000000e18, 1000e18);
+        adminRegistry.castVoteOnIssue(address(bridge), "setSettlementVerifier", address(verifierOne), true);
+        adminRegistry.castVoteOnIssue(address(bridge), "setSettlementVerifier", address(verifierTwo), true);
+        adminRegistry.castVoteOnIssue(address(bridge), "setSettlementVerifier", address(verifierThree), true);
+        adminRegistry.castVoteOnIssue(address(bridge), "setSettlementVerifierThreshold", 2);
+        adminRegistry.castVoteOnIssue(address(bridge), "setMintPolicy", address(stratoToken), 1000000e18, 1000e18);
     }
 
     function _attestDeposit(
@@ -334,7 +335,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
         );
 
         bool reverted = false;
-        try bridge.initialize(
+        try adminRegistry.castVoteOnIssue(address(bridge), "initialize",
             address(tokenFactory),
             address(relayer),
             address(user),
@@ -520,7 +521,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
         address[] assets = [address(stratoToken)];
         uint256[] factors = [2e18];
         oracle.setRebaseFactors(assets, factors);
-        bridge.setRoute(
+        adminRegistry.castVoteOnIssue(address(bridge), "setRoute",
             externalToken,
             externalChainId,
             address(stratoToken),
@@ -532,13 +533,13 @@ contract Describe_ExternalAssetBridge is Authorizable {
             1000e6,
             100e6
         );
-        bridge.setRouteRebaseRequired(
+        adminRegistry.castVoteOnIssue(address(bridge), "setRouteRebaseRequired",
             externalToken,
             externalChainId,
             address(stratoToken),
             true
         );
-        bridge.setBridgeOperator(address(this));
+        adminRegistry.castVoteOnIssue(address(bridge), "setBridgeOperator", address(this));
 
         _attestDeposit(
             depositRouter,
@@ -594,7 +595,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
         address[] assets = [address(stratoToken)];
         uint256[] factors = [2e18];
         oracle.setRebaseFactors(assets, factors);
-        bridge.setRouteRebaseRequired(
+        adminRegistry.castVoteOnIssue(address(bridge), "setRouteRebaseRequired",
             externalToken,
             externalChainId,
             address(stratoToken),
@@ -602,7 +603,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
         );
         factors[0] = 0;
         oracle.setRebaseFactors(assets, factors);
-        bridge.setBridgeOperator(address(this));
+        adminRegistry.castVoteOnIssue(address(bridge), "setBridgeOperator", address(this));
 
         bool reverted = false;
         _attestDeposit(
@@ -638,7 +639,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
         require(reverted, "Missing rebase factor should reject its deposit");
 
         address ordinaryExternalToken = address(0x9999);
-        bridge.setRoute(
+        adminRegistry.castVoteOnIssue(address(bridge), "setRoute",
             ordinaryExternalToken,
             externalChainId,
             address(stratoToken),
@@ -684,7 +685,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
     }
 
     function it_preserves_action_intent_and_falls_back_to_route_token() {
-        bridge.setDepositAction(
+        adminRegistry.castVoteOnIssue(address(bridge), "setDepositAction",
             externalToken,
             externalChainId,
             address(stratoToken),
@@ -926,7 +927,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
             address(0),
             0
         );
-        bridge.abortDeposit(externalChainId, depositRouter, 1);
+        adminRegistry.castVoteOnIssue(address(bridge), "abortDeposit", externalChainId, depositRouter, 1);
 
         bool reverted = false;
         _attestDeposit(
@@ -976,7 +977,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
         }
         require(reverted, "Only owner should authorize reuse");
 
-        bridge.authorizeDepositReuse(externalChainId, depositRouter, 1);
+        adminRegistry.castVoteOnIssue(address(bridge), "authorizeDepositReuse", externalChainId, depositRouter, 1);
         bool staleRejected = false;
         try relayer.do(address(bridge), "settleDeposit", externalChainId, depositRouter, 1,
             address(0x2222), externalToken, 15e18, "0xbbbb", address(user), address(stratoToken),
@@ -1086,7 +1087,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
 
     function it_keeps_previous_router_deposits_valid_after_rotation() {
         address nextRouter = address(0x8888);
-        bridge.setChain(
+        adminRegistry.castVoteOnIssue(address(bridge), "setChain",
             "External",
             externalVault,
             nextRouter,
@@ -1186,7 +1187,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
     }
 
     function it_fallback_votes_cannot_authorize_a_trade_or_change_the_deposit() {
-        bridge.setBridgeOperator(address(this));
+        adminRegistry.castVoteOnIssue(address(bridge), "setBridgeOperator", address(this));
         bool reverted = false;
         try _fallbackVote(user, 1) {} catch { reverted = true; }
         require(reverted, "Only registered verifiers can attest fallback");
@@ -1226,7 +1227,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
     }
 
     function it_combines_full_and_fallback_votes_without_authorizing_a_trade() {
-        bridge.setBridgeOperator(address(this));
+        adminRegistry.castVoteOnIssue(address(bridge), "setBridgeOperator", address(this));
         verifierOne.do(address(bridge), "attestDepositSettlement", externalChainId, depositRouter, 1,
             address(0x1111), externalToken, 10e18, "0x1234", address(user), address(stratoToken),
             uint256(DepositAction.AUTO_ROUTE), address(saveVault), 1, 0);
@@ -1241,7 +1242,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
     }
 
     function it_reviewed_fallback_requires_governance_and_cannot_reuse_old_votes() {
-        bridge.setBridgeOperator(address(this));
+        adminRegistry.castVoteOnIssue(address(bridge), "setBridgeOperator", address(this));
         bridge.recordDepositForReview(externalChainId, depositRouter, 1, address(0x1111), externalToken,
             10e18, "0x1234", address(user), address(stratoToken), uint256(DepositAction.AUTO_ROUTE), address(saveVault), 1);
         _fallbackVote(verifierOne, 1);
@@ -1249,7 +1250,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
         bool reverted = false;
         try bridge.confirmReviewedDeposit(externalChainId, depositRouter, 1) {} catch { reverted = true; }
         require(reverted, "Fallback votes cannot bypass governance review");
-        bridge.approveReviewedDeposit(externalChainId, depositRouter, 1, bridge.getReviewedDepositDigest(externalChainId, depositRouter, 1));
+        adminRegistry.castVoteOnIssue(address(bridge), "approveReviewedDeposit", externalChainId, depositRouter, 1, bridge.getReviewedDepositDigest(externalChainId, depositRouter, 1));
         reverted = false;
         try bridge.confirmReviewedDepositWithRoute(externalChainId, depositRouter, 1, _saveRoute(1)) {} catch { reverted = true; }
         require(reverted, "Review approval does not upgrade fallback votes to routing votes");
@@ -1260,8 +1261,8 @@ contract Describe_ExternalAssetBridge is Authorizable {
             10e18, "0x1234", address(user), address(stratoToken), uint256(DepositAction.AUTO_ROUTE), address(saveVault), 1);
         _fallbackVote(verifierOne, 2);
         _fallbackVote(verifierTwo, 2);
-        bridge.abortDeposit(externalChainId, depositRouter, 2);
-        bridge.authorizeDepositReuse(externalChainId, depositRouter, 2);
+        adminRegistry.castVoteOnIssue(address(bridge), "abortDeposit", externalChainId, depositRouter, 2);
+        adminRegistry.castVoteOnIssue(address(bridge), "authorizeDepositReuse", externalChainId, depositRouter, 2);
         reverted = false;
         try _settleFallback(2) {} catch { reverted = true; }
         require(reverted, "Old fallback quorum cannot authorize a reused slot");
@@ -1311,7 +1312,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
             reverted = true;
         }
         require(reverted, "Unprivileged relayer should not select route steps");
-        bridge.setBridgeOperator(address(this));
+        adminRegistry.castVoteOnIssue(address(bridge), "setBridgeOperator", address(this));
         _attestDeposit(
             depositRouter,
             1,
@@ -1359,8 +1360,8 @@ contract Describe_ExternalAssetBridge is Authorizable {
     }
 
     function it_executes_auto_route_for_the_native_external_token() {
-        bridge.setBridgeOperator(address(this));
-        bridge.setRoute(
+        adminRegistry.castVoteOnIssue(address(bridge), "setBridgeOperator", address(this));
+        adminRegistry.castVoteOnIssue(address(bridge), "setRoute",
             address(0),
             externalChainId,
             address(stratoToken),
@@ -1372,7 +1373,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
             1000e18,
             100e18
         );
-        bridge.setDepositAction(
+        adminRegistry.castVoteOnIssue(address(bridge), "setDepositAction",
             address(0),
             externalChainId,
             address(stratoToken),
@@ -1418,7 +1419,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
     }
 
     function it_falls_back_when_auto_route_misses_the_minimum() {
-        bridge.setBridgeOperator(address(this));
+        adminRegistry.castVoteOnIssue(address(bridge), "setBridgeOperator", address(this));
         _attestDeposit(
             depositRouter,
             1,
@@ -1462,18 +1463,18 @@ contract Describe_ExternalAssetBridge is Authorizable {
     }
 
     function it_prevents_set_chain_from_rewinding_the_poll_cursor() {
-        bridge.setChain("Test", externalVault, depositRouter, true, externalChainId, 100);
+        adminRegistry.castVoteOnIssue(address(bridge), "setChain", "Test", externalVault, depositRouter, true, externalChainId, 100);
         bool reverted = false;
-        try bridge.setChain("Test", externalVault, depositRouter, false, externalChainId, 99) {} catch {
+        try adminRegistry.castVoteOnIssue(address(bridge), "setChain", "Test", externalVault, depositRouter, false, externalChainId, 99) {} catch {
             reverted = true;
         }
         require(reverted, "setChain must not rewind the cursor");
-        bridge.setChain("Test", externalVault, depositRouter, false, externalChainId, 100);
-        bridge.setChain("Test", externalVault, depositRouter, true, externalChainId, 101);
+        adminRegistry.castVoteOnIssue(address(bridge), "setChain", "Test", externalVault, depositRouter, false, externalChainId, 100);
+        adminRegistry.castVoteOnIssue(address(bridge), "setChain", "Test", externalVault, depositRouter, true, externalChainId, 101);
     }
 
     function it_surfaces_router_step_slippage_in_deposit_action_failed() {
-        bridge.setBridgeOperator(address(this));
+        adminRegistry.castVoteOnIssue(address(bridge), "setBridgeOperator", address(this));
         _attestDeposit(
             depositRouter,
             1,
@@ -1517,8 +1518,8 @@ contract Describe_ExternalAssetBridge is Authorizable {
     }
 
     function it_surfaces_a_plain_router_revert_in_deposit_action_failed() {
-        bridge.setBridgeOperator(address(this));
-        bridge.setTokenRouter(address(new PlainRevertRouter()));
+        adminRegistry.castVoteOnIssue(address(bridge), "setBridgeOperator", address(this));
+        adminRegistry.castVoteOnIssue(address(bridge), "setTokenRouter", address(new PlainRevertRouter()));
         _attestDeposit(
             depositRouter,
             1,
@@ -1558,8 +1559,8 @@ contract Describe_ExternalAssetBridge is Authorizable {
     }
 
     function it_reverts_a_routed_settlement_when_mint_policy_is_exhausted() {
-        bridge.setBridgeOperator(address(this));
-        bridge.setMintPolicy(address(stratoToken), 5e18, 1e18);
+        adminRegistry.castVoteOnIssue(address(bridge), "setBridgeOperator", address(this));
+        adminRegistry.castVoteOnIssue(address(bridge), "setMintPolicy", address(stratoToken), 5e18, 1e18);
         _attestDeposit(
             depositRouter,
             1,
@@ -1607,7 +1608,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
     }
 
     function it_executes_a_fresh_route_for_a_reviewed_deposit() {
-        bridge.setBridgeOperator(address(this));
+        adminRegistry.castVoteOnIssue(address(bridge), "setBridgeOperator", address(this));
         bridge.recordDepositForReview(
             externalChainId,
             depositRouter,
@@ -1650,7 +1651,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
             reverted,
             "Unprivileged relayer should not force reviewed fallback"
         );
-        bridge.approveReviewedDeposit(externalChainId, depositRouter, 1, bridge.getDepositSettlementDigest(
+        adminRegistry.castVoteOnIssue(address(bridge), "approveReviewedDeposit", externalChainId, depositRouter, 1, bridge.getDepositSettlementDigest(
             externalChainId, depositRouter, 1, address(0x1111), externalToken, 10e18, "0x3456",
             address(user), address(stratoToken), uint256(DepositAction.AUTO_ROUTE), address(saveVault), 10e18
         ));
@@ -1683,7 +1684,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
     function it_rejects_an_uninitialized_token_router() {
         TokenRouter uninitializedRouter = new TokenRouter(address(this));
         bool reverted = false;
-        try bridge.setTokenRouter(address(uninitializedRouter)) {
+        try adminRegistry.castVoteOnIssue(address(bridge), "setTokenRouter", address(uninitializedRouter)) {
         } catch {
             reverted = true;
         }
@@ -1691,7 +1692,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
     }
 
     function it_keeps_deposit_and_withdrawal_route_controls_independent() {
-        bridge.setRoute(
+        adminRegistry.castVoteOnIssue(address(bridge), "setRoute",
             externalToken,
             externalChainId,
             address(stratoToken),
@@ -1779,7 +1780,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
     }
 
     function it_moves_withdrawal_from_escrow_to_ready_then_burns_after_release() {
-        stratoToken.mint(address(user), 200e18);
+        adminRegistry.castVoteOnIssue(address(stratoToken), "mint", address(user), 200e18);
         user.do(address(stratoToken), "approve", address(bridge), 200e18);
 
         uint256 withdrawalId = user.do(
@@ -1933,7 +1934,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
         refundBridge.setSettlementVerifier(address(verifierOne), true);
         refundBridge.setSettlementVerifier(address(verifierTwo), true);
         refundBridge.setSettlementVerifierThreshold(2);
-        stratoToken.mint(address(refundBridge), 100);
+        adminRegistry.castVoteOnIssue(address(stratoToken), "mint", address(refundBridge), 100);
         bool rejected = false;
         try { refundBridge.refundWithdrawal(1); } catch { rejected = true; }
         require(rejected, "Refund without proof must fail");
@@ -1954,7 +1955,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
         address[] assets = [address(stratoToken)];
         uint256[] factors = [2e18];
         oracle.setRebaseFactors(assets, factors);
-        bridge.setRoute(
+        adminRegistry.castVoteOnIssue(address(bridge), "setRoute",
             externalToken,
             externalChainId,
             address(stratoToken),
@@ -1966,13 +1967,13 @@ contract Describe_ExternalAssetBridge is Authorizable {
             1000e6,
             100e6
         );
-        bridge.setRouteRebaseRequired(
+        adminRegistry.castVoteOnIssue(address(bridge), "setRouteRebaseRequired",
             externalToken,
             externalChainId,
             address(stratoToken),
             true
         );
-        stratoToken.mint(address(user), 50e18);
+        adminRegistry.castVoteOnIssue(address(stratoToken), "mint", address(user), 50e18);
         user.do(address(stratoToken), "approve", address(bridge), 50e18);
 
         factors[0] = 0;
@@ -2033,7 +2034,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
     }
 
     function it_records_and_rejects_large_withdrawal_review() {
-        stratoToken.mint(address(user), 200e18);
+        adminRegistry.castVoteOnIssue(address(stratoToken), "mint", address(user), 200e18);
         user.do(address(stratoToken), "approve", address(bridge), 200e18);
         uint256 withdrawalId = user.do(
             address(bridge),
@@ -2086,7 +2087,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
     }
 
     function it_refreshes_signer_set_only_for_live_unreserved_withdrawals() {
-        stratoToken.mint(address(user), 20e18);
+        adminRegistry.castVoteOnIssue(address(stratoToken), "mint", address(user), 20e18);
         user.do(address(stratoToken), "approve", address(bridge), 20e18);
         uint256 withdrawalId = user.do(
             address(bridge),
@@ -2187,7 +2188,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
     }
 
     function it_records_verifier_initiated_review_below_route_threshold() {
-        stratoToken.mint(address(user), 200e18);
+        adminRegistry.castVoteOnIssue(address(stratoToken), "mint", address(user), 200e18);
         user.do(address(stratoToken), "approve", address(bridge), 200e18);
         uint256 withdrawalId = user.do(
             address(bridge),
@@ -2291,7 +2292,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
     }
 
     function it_lets_anyone_expire_a_stale_withdrawal_review() {
-        stratoToken.mint(address(user), 150e18);
+        adminRegistry.castVoteOnIssue(address(stratoToken), "mint", address(user), 150e18);
         user.do(address(stratoToken), "approve", address(bridge), 150e18);
         uint256 withdrawalId = user.do(
             address(bridge),
@@ -2370,9 +2371,9 @@ contract Describe_ExternalAssetBridge is Authorizable {
     }
 
     function it_user_cancellation_expires_review_and_refunds_atomically() {
-        stratoToken.mint(address(user), 150e18);
+        adminRegistry.castVoteOnIssue(address(stratoToken), "mint", address(user), 150e18);
         user.do(address(stratoToken), "approve", address(bridge), 150e18);
-        bridge.setWithdrawalAbortDelay(0);
+        adminRegistry.castVoteOnIssue(address(bridge), "setWithdrawalAbortDelay", 0);
         uint256 id = user.do(address(bridge), "requestWithdrawal", externalChainId, externalRecipient, externalToken, address(stratoToken), 150e18);
         relayer.do(address(bridge), "recordWithdrawalReview", id, "0xaaaa", block.timestamp + 100, "0xbbbb");
         bool rejected = false;
@@ -2390,9 +2391,9 @@ contract Describe_ExternalAssetBridge is Authorizable {
     }
 
     function it_allows_requested_reclaim_but_blocks_ready_reclaim() {
-        stratoToken.mint(address(user), 100e18);
+        adminRegistry.castVoteOnIssue(address(stratoToken), "mint", address(user), 100e18);
         user.do(address(stratoToken), "approve", address(bridge), 100e18);
-        bridge.setWithdrawalAbortDelay(0);
+        adminRegistry.castVoteOnIssue(address(bridge), "setWithdrawalAbortDelay", 0);
 
         uint256 requestedId = user.do(
             address(bridge),
@@ -2438,7 +2439,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
     }
 
     function it_does_not_finalize_without_a_matching_vault_reservation() {
-        stratoToken.mint(address(user), 25e18);
+        adminRegistry.castVoteOnIssue(address(stratoToken), "mint", address(user), 25e18);
         user.do(address(stratoToken), "approve", address(bridge), 25e18);
         uint256 withdrawalId = user.do(
             address(bridge),
@@ -2487,7 +2488,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
         );
     }
     function it_finalizes_multiple_releases_in_one_transaction_despite_cancellation_metadata() {
-        stratoToken.mint(address(user), 20e18);
+        adminRegistry.castVoteOnIssue(address(stratoToken), "mint", address(user), 20e18);
         user.do(address(stratoToken), "approve", address(bridge), 20e18);
         bool cancellationOverwritten = false;
         for (uint256 i = 1; i <= 2; i++) {
@@ -2527,22 +2528,22 @@ contract Describe_ExternalAssetBridge is Authorizable {
         try relayer.do(address(bridge), "approveReviewedDeposit", externalChainId, depositRouter, 1, digest) {}
         catch { reverted = true; }
         require(reverted, "Operator must not approve its own review");
-        bridge.approveReviewedDeposit(externalChainId, depositRouter, 1, digest);
+        adminRegistry.castVoteOnIssue(address(bridge), "approveReviewedDeposit", externalChainId, depositRouter, 1, digest);
         user.do(address(bridge), "confirmReviewedDeposit", externalChainId, depositRouter, 1);
         require(stratoToken.balanceOf(address(user)) == 10e18, "Approved review must settle");
     }
 
     function it_bounds_governance_recovery_delays() {
         bool reverted = false;
-        try bridge.setWithdrawalAbortDelay(172801) {} catch { reverted = true; }
+        try adminRegistry.castVoteOnIssue(address(bridge), "setWithdrawalAbortDelay", 172801) {} catch { reverted = true; }
         require(reverted, "Abort delay must be bounded");
         reverted = false;
-        try bridge.setMaxAuthorizationValiditySeconds(1801) {} catch { reverted = true; }
+        try adminRegistry.castVoteOnIssue(address(bridge), "setMaxAuthorizationValiditySeconds", 1801) {} catch { reverted = true; }
         require(reverted, "Authorization validity must be bounded");
     }
 
     function it_rejects_future_ready_authorizations_without_locking_escrow() {
-        stratoToken.mint(address(user), 10e18);
+        adminRegistry.castVoteOnIssue(address(stratoToken), "mint", address(user), 10e18);
         user.do(address(stratoToken), "approve", address(bridge), 10e18);
         uint256 id = user.do(address(bridge), "requestWithdrawal", externalChainId,
             externalRecipient, externalToken, address(stratoToken), 10e18);
@@ -2556,39 +2557,40 @@ contract Describe_ExternalAssetBridge is Authorizable {
     }
 
     function it_rejects_non_18_decimal_representations() {
-        address lowDecimalToken = tokenFactory.createTokenWithInitialOwner("Low", "LOW", [], [], [], "LOW", 0, 6, address(adminRegistry));
-        Token(lowDecimalToken).setStatus(2);
+        (bool lowCreated, variadic lowAddress) = adminRegistry.castVoteOnIssue(address(tokenFactory), "createTokenWithInitialOwner", "Low", "LOW", [], [], [], "LOW", 0, 6, address(adminRegistry));
+        address lowDecimalToken = address(lowAddress);
+        adminRegistry.castVoteOnIssue(lowDecimalToken, "setStatus", 2);
         bool reverted = false;
-        try bridge.setRoute(externalToken, externalChainId, lowDecimalToken, true, true, 6, "Low", "LOW", 100, 10) {}
+        try adminRegistry.castVoteOnIssue(address(bridge), "setRoute", externalToken, externalChainId, lowDecimalToken, true, true, 6, "Low", "LOW", 100, 10) {}
         catch { reverted = true; }
         require(reverted, "Non-18 representation must not be configured");
     }
 
     function it_requires_token_unpause_before_returning_withdrawal_escrow() {
-        stratoToken.mint(address(user), 10e18);
+        adminRegistry.castVoteOnIssue(address(stratoToken), "mint", address(user), 10e18);
         user.do(address(stratoToken), "approve", address(bridge), 10e18);
         uint256 id = user.do(address(bridge), "requestWithdrawal", externalChainId,
             externalRecipient, externalToken, address(stratoToken), 10e18);
-        stratoToken.pause();
+        adminRegistry.castVoteOnIssue(address(stratoToken), "pause");
         fastForward(172801);
         bool reverted = false;
         try user.do(address(bridge), "abortWithdrawal", id) {} catch { reverted = true; }
         require(reverted, "Token pause must block escrow refunds");
         require(stratoToken.balanceOf(address(user)) == 0, "Failed refund must not return tokens");
         require(stratoToken.balanceOf(address(bridge)) == 10e18, "Failed refund must preserve escrow");
-        stratoToken.unpause();
+        adminRegistry.castVoteOnIssue(address(stratoToken), "unpause");
         user.do(address(bridge), "abortWithdrawal", id);
         require(stratoToken.balanceOf(address(user)) == 10e18, "Unpausing must allow the escrow refund");
         require(stratoToken.balanceOf(address(bridge)) == 0, "Refund must empty escrow");
     }
 
     function it_limits_all_mints_and_preserves_consumption_on_policy_updates() {
-        bridge.setMintPolicy(address(stratoToken), 10e18, 1e18);
+        adminRegistry.castVoteOnIssue(address(bridge), "setMintPolicy", address(stratoToken), 10e18, 1e18);
         _attestDeposit(depositRouter, 1, address(0x1111), externalToken, 6e18, "0xaaaa",
             address(user), address(stratoToken), uint256(DepositAction.NONE), address(0), 0);
         relayer.do(address(bridge), "settleDeposit", externalChainId, depositRouter, 1, address(0x1111), externalToken, 6e18,
             "0xaaaa", address(user), address(stratoToken), uint256(DepositAction.NONE), address(0), 0);
-        bridge.setMintPolicy(address(stratoToken), 10e18, 1e18);
+        adminRegistry.castVoteOnIssue(address(bridge), "setMintPolicy", address(stratoToken), 10e18, 1e18);
         _attestDeposit(depositRouter, 2, address(0x1111), externalToken, 6e18, "0xbbbb",
             address(user), address(stratoToken), uint256(DepositAction.AUTO_ROUTE), address(metalToken), 1);
         bool rejected = false;
@@ -2621,16 +2623,16 @@ contract Describe_ExternalAssetBridge is Authorizable {
         bool rejected = false;
         try relayer.do(address(bridge), "rejectDepositNoFunds", externalChainId, depositRouter, 1) {} catch { rejected = true; }
         require(rejected, "Only governance may reject without refund");
-        bridge.rejectDepositNoFunds(externalChainId, depositRouter, 1);
+        adminRegistry.castVoteOnIssue(address(bridge), "rejectDepositNoFunds", externalChainId, depositRouter, 1);
         require(stratoToken.balanceOf(address(user)) == 0, "No-funds rejection must not mint");
         rejected = false;
-        try bridge.requestDepositRefund(externalChainId, depositRouter, 1, externalVault) {} catch { rejected = true; }
+        try adminRegistry.castVoteOnIssue(address(bridge), "requestDepositRefund", externalChainId, depositRouter, 1, externalVault) {} catch { rejected = true; }
         require(rejected, "Closed no-funds record cannot refund");
         rejected = false;
-        try bridge.authorizeDepositDelivery(externalChainId, depositRouter, 1) {} catch { rejected = true; }
+        try adminRegistry.castVoteOnIssue(address(bridge), "authorizeDepositDelivery", externalChainId, depositRouter, 1) {} catch { rejected = true; }
         require(rejected, "Closed no-funds record cannot reopen");
         rejected = false;
-        try bridge.rejectDepositNoFunds(externalChainId, depositRouter, 1) {} catch { rejected = true; }
+        try adminRegistry.castVoteOnIssue(address(bridge), "rejectDepositNoFunds", externalChainId, depositRouter, 1) {} catch { rejected = true; }
         require(rejected, "No-funds rejection is one-shot");
     }
 
@@ -2641,11 +2643,11 @@ contract Describe_ExternalAssetBridge is Authorizable {
         _attestDeposit(depositRouter, 1, address(0x1111), externalToken, 10e18,
             "0xaaaa", address(user), address(stratoToken), uint256(DepositAction.NONE), address(0), 0);
         bytes32 approval = bridge.getReviewedDepositDigest(externalChainId, depositRouter, 1);
-        bridge.approveReviewedDeposit(externalChainId, depositRouter, 1, approval);
+        adminRegistry.castVoteOnIssue(address(bridge), "approveReviewedDeposit", externalChainId, depositRouter, 1, approval);
         bool rejected = false;
         try relayer.do(address(bridge), "requestDepositRefund", externalChainId, depositRouter, 1, externalVault) {} catch { rejected = true; }
         require(rejected, "Operator cannot authorize external refunds");
-        bridge.requestDepositRefund(externalChainId, depositRouter, 1, externalVault);
+        adminRegistry.castVoteOnIssue(address(bridge), "requestDepositRefund", externalChainId, depositRouter, 1, externalVault);
         rejected = false;
         try user.do(address(bridge), "recordDepositRefundProposal", externalChainId, depositRouter, 1, "0xbbbb") {} catch { rejected = true; }
         require(rejected, "Only the operator may record a refund Safe proposal");
@@ -2655,7 +2657,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
         try user.do(address(bridge), "confirmReviewedDeposit", externalChainId, depositRouter, 1) {} catch { rejected = true; }
         require(rejected, "An old approved delivery cannot mint after a refund decision");
         rejected = false;
-        try bridge.authorizeDepositReuse(externalChainId, depositRouter, 1) {} catch { rejected = true; }
+        try adminRegistry.castVoteOnIssue(address(bridge), "authorizeDepositReuse", externalChainId, depositRouter, 1) {} catch { rejected = true; }
         require(rejected, "Refund decision cannot be reopened");
         rejected = false;
         try bridge.finalizeDepositRefund(externalChainId, depositRouter, 1, "0xcccc") {} catch { rejected = true; }
@@ -2680,8 +2682,8 @@ contract Describe_ExternalAssetBridge is Authorizable {
         relayer.do(address(bridge), "recordDepositForReview", externalChainId, depositRouter, 1,
             address(0x1111), externalToken, 10e18, "0xaaaa", address(user), address(stratoToken),
             uint256(DepositAction.NONE), address(0), 0);
-        bridge.abortDeposit(externalChainId, depositRouter, 1);
-        bridge.authorizeDepositDelivery(externalChainId, depositRouter, 1);
+        adminRegistry.castVoteOnIssue(address(bridge), "abortDeposit", externalChainId, depositRouter, 1);
+        adminRegistry.castVoteOnIssue(address(bridge), "authorizeDepositDelivery", externalChainId, depositRouter, 1);
         bool changed = false;
         try relayer.do(address(bridge), "recordDepositForReview", externalChainId, depositRouter, 1,
             address(0x1111), externalToken, 11e18, "0xaaaa", address(user), address(stratoToken),
@@ -2696,7 +2698,7 @@ contract Describe_ExternalAssetBridge is Authorizable {
         relayer.do(address(bridge), "confirmReviewedDeposit", externalChainId, depositRouter, 1);
         require(stratoToken.balanceOf(address(user)) == 10e18, "Reopened delivery must mint once");
         bool rejected = false;
-        try bridge.requestDepositRefund(externalChainId, depositRouter, 1, externalVault) {} catch { rejected = true; }
+        try adminRegistry.castVoteOnIssue(address(bridge), "requestDepositRefund", externalChainId, depositRouter, 1, externalVault) {} catch { rejected = true; }
         require(rejected, "Delivered deposit cannot also return external funds");
     }
 

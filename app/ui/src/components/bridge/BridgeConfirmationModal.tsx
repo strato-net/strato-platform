@@ -3,7 +3,8 @@ import { Modal } from "antd";
 import { BridgeToken } from "@strato/shared-types";
 import { AlertTriangle, CheckCircle2 } from "lucide-react";
 import { formatUnits, safeParseUnits } from "@/utils/numberUtils";
-import { WAD, BRIDGE_OUT_FEE } from "@/lib/constants";
+import { WAD, BRIDGE_OUT_CALLS } from "@/lib/constants";
+import NetworkFee from "@/components/NetworkFee";
 import type { WithdrawalPreview } from "@/lib/bridge/types";
 
 interface BridgeConfirmationModalProps {
@@ -92,7 +93,7 @@ const BridgeConfirmationModal: React.FC<BridgeConfirmationModalProps> = ({
             </div>
             <div className="flex justify-between gap-3">
               <span className="text-muted-foreground">Fee:</span>
-              <span>{BRIDGE_OUT_FEE} USDST · vouchers used first</span>
+              <span><NetworkFee calls={BRIDGE_OUT_CALLS} /></span>
             </div>
           </div>
         </div>

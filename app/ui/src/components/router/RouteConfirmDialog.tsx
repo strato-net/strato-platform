@@ -3,7 +3,8 @@ import CopyButton from "@/components/ui/copy";
 import type { RouteConfirmation } from "@/interface/swap";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { SWAP_FEE, WAD } from "@/lib/constants";
+import { SWAP_CALLS, WAD } from "@/lib/constants";
+import NetworkFee from "@/components/NetworkFee";
 import { formatAmount, formatUnits, truncateAddress } from "@/utils/numberUtils";
 import { getRouteActionLabel, normalizeRouteAddress } from "@/lib/route";
 import RoutePreview from "./RoutePreview";
@@ -57,7 +58,7 @@ export default function RouteConfirmDialog({ confirmation, pending, onClose, onC
           )}
           <div className="flex justify-between gap-4"><dt className="text-muted-foreground">Slippage tolerance</dt><dd className="font-medium">{quote.slippageBps / 100}%</dd></div>
           <div className="flex justify-between gap-4"><dt className="text-muted-foreground">{bridge ? "Network gas" : "Transaction fee"}</dt>
-            <dd className="text-right font-medium">{bridge ? "Shown in your wallet; approval may cost extra" : `${SWAP_FEE} USDST (vouchers applied when available)`}</dd></div>
+            <dd className="text-right font-medium">{bridge ? "Shown in your wallet; approval may cost extra" : <NetworkFee calls={SWAP_CALLS} />}</dd></div>
           {quote.steps.filter(step => BigInt(step.feeAmount) > 0n).map((step, index) => (
             <div key={`${step.target}-${index}`} className="flex justify-between gap-4"><dt className="text-muted-foreground">{step.label} fee · included in quote</dt>
               <dd className="text-right font-medium">{step.feeBps / 100}%</dd></div>

@@ -3,9 +3,10 @@
  * Cirrus tables, quotes swaps by simulating the contract's tick-walking loop over
  * indexed tick data, and builds/submits PoolV3 transactions. No V2 pool code paths.
  */
-import { cirrus } from "../../utils/appApiHelper";
+import { cirrus, cirrusGetAll } from "../../utils/appApiHelper";
 import { isMissingTableError } from "../../utils/cirrusErrors";
 import { buildFunctionTx } from "../../utils/txBuilder";
+import { governedInput } from "./user.service";
 import { executeTransaction } from "../../utils/txHelper";
 import * as config from "../../config/config";
 import {
@@ -21,6 +22,7 @@ import {
   V3_POOL_APY_MIN_TVL_USD,
 } from "../../config/poolV3Constants";
 import * as v3 from "../helpers/poolV3Math.helper";
+import { filterRegisteredPools } from "../helpers/swapping.helper";
 import { buildSwapHistoryUserFilter, toUTCTime } from "../helpers/cirrusHelpers";
 import { getOraclePrices } from "./oracle.service";
 import { getNFTItem } from "./nfts.service";
@@ -47,6 +49,7 @@ const {
   PoolV3Ticks,
   PoolV3Positions,
   PoolV3SwapEvent,
+  PoolV3Factory,
   PoolV3FactoryFeeTiers,
   PositionManagerV3Positions,
   PositionManagerV3Owners,
@@ -187,12 +190,11 @@ const fetchSwaps24h = async (
   const byPool = new Map<string, Swap24h[]>();
   if (poolAddresses.length === 0) return byPool;
   try {
-    const { data } = await cirrus.get(accessToken, `/${PoolV3SwapEvent}`, {
-      params: {
-        address: `in.(${poolAddresses.join(",")})`,
-        select: POOL_V3_SWAP_24H_SELECT_FIELDS.join(","),
-        block_timestamp: `gte.${toUTCTime(new Date(sinceMs))}`,
-      },
+    const data = await cirrusGetAll(accessToken, `/${PoolV3SwapEvent}`, {
+      address: `in.(${poolAddresses.join(",")})`,
+      select: POOL_V3_SWAP_24H_SELECT_FIELDS.join(","),
+      block_timestamp: `gte.${toUTCTime(new Date(sinceMs))}`,
+      order: "id.asc",
     });
     type Row = { address: string; amount0: string; amount1: string; liquidity: string };
     for (const ev of (data as Row[]) ?? []) {
@@ -323,13 +325,12 @@ const fetchTvlHistory = async (
   const byPool = new Map<string, TvlSample[]>();
   if (poolAddresses.length === 0) return byPool;
   try {
-    const { data } = await cirrus.get(accessToken, "/history@storage", {
-      params: {
-        address: `in.(${poolAddresses.join(",")})`,
-        select: POOL_V3_TVL_HISTORY_SELECT_FIELDS.join(","),
-        valid_to: `gte.${new Date(sinceMs).toISOString().slice(0, 19)}`,
-        order: "valid_from.asc",
-      },
+    // A storage snapshot is one per contract per block.
+    const data = await cirrusGetAll(accessToken, "/history@storage", {
+      address: `in.(${poolAddresses.join(",")})`,
+      select: POOL_V3_TVL_HISTORY_SELECT_FIELDS.join(","),
+      valid_to: `gte.${new Date(sinceMs).toISOString().slice(0, 19)}`,
+      order: "valid_from.asc,address.asc,block_hash.asc",
     });
     type Row = {
       address: string;
@@ -454,7 +455,9 @@ export const buildPool = (raw: RawV3Pool, priceMap: Map<string, string>, window?
 // READ OPERATIONS
 // ============================================================================
 
-const fetchRawPools = async (
+const REGISTRY_PAGE_SIZE = 500;
+
+export const fetchRawPools = async (
   accessToken: string,
   filters: Record<string, string> = {},
   /** drop the current-factory scope — for EXACT-address lookups only, where historical
@@ -471,7 +474,26 @@ const fetchRawPools = async (
       ...filters,
     },
   });
-  return data as RawV3Pool[];
+  const pools = data as RawV3Pool[];
+  if (anyFactory || pools.length === 0) return pools;
+  // A pool names its own factory, so a listing keeps only pools the factory recorded. The
+  // record is read page by page so a long one is never cut short.
+  const registered: { value?: string }[] = [];
+  for (let offset = 0; ; offset += REGISTRY_PAGE_SIZE) {
+    const { data: page } = await cirrus.get(accessToken, `/${PoolV3Factory}-allPools`, {
+      params: {
+        address: `eq.${config.poolV3Factory}`,
+        select: "value",
+        order: "key.asc",
+        limit: String(REGISTRY_PAGE_SIZE),
+        offset: String(offset),
+      },
+    });
+    const rows = Array.isArray(page) ? page : [];
+    registered.push(...rows);
+    if (rows.length < REGISTRY_PAGE_SIZE) break;
+  }
+  return filterRegisteredPools(pools, registered);
 };
 
 const attachPrices = async (accessToken: string, rawPools: RawV3Pool[]): Promise<PoolV3[]> => {
@@ -538,7 +560,8 @@ export const getPoolByAddress = async (accessToken: string, poolAddress: string)
   return pools[0] ?? null;
 };
 
-/** All V3 pools (any fee tier, either token order) for a token pair, deepest liquidity first */
+/** All V3 pools (any fee tier, either token order) for a token pair, deepest liquidity
+ *  first; disabled pools and config.hiddenSwapPools are excluded */
 export const getPoolsByPair = async (accessToken: string, tokenA: string, tokenB: string): Promise<PoolV3[]> => {
   const a = normalizeAddress(tokenA);
   const b = normalizeAddress(tokenB);
@@ -547,7 +570,7 @@ export const getPoolsByPair = async (accessToken: string, tokenA: string, tokenB
   });
   const pools = await attachPrices(accessToken, rawPools);
   return pools
-    .filter((p) => !p.isDisabled)
+    .filter((p) => !p.isDisabled && !config.hiddenSwapPools.has(p.address))
     .sort((x, y) => y.totalLiquidityUSD - x.totalLiquidityUSD);
 };
 
@@ -818,13 +841,14 @@ export const getLiquidityDistribution = async (
 
 const fetchInitializedTicks = async (accessToken: string, poolAddress: string): Promise<v3.TickData[]> => {
   try {
-    const { data } = await cirrus.get(accessToken, `/${PoolV3Ticks}`, {
-      params: {
-        address: `eq.${normalizeAddress(poolAddress)}`,
-        // `initialized` is a struct field inside the value JSONB, not a top-level column,
-        // so it cannot be a server-side filter here — filter the fetched rows below.
-        select: POOL_V3_TICK_SELECT_FIELDS.join(","),
-      },
+    const data = await cirrusGetAll(accessToken, `/${PoolV3Ticks}`, {
+      address: `eq.${normalizeAddress(poolAddress)}`,
+      // `initialized` is a struct field inside the value JSONB, not a top-level column,
+      // so it cannot be a server-side filter here — filter the fetched rows below.
+      select: POOL_V3_TICK_SELECT_FIELDS.join(","),
+      // Ghost rows share a tick's key and can share its block; the value tells
+      // them apart, and rows equal in all three are interchangeable.
+      order: "key.asc,block_number.asc,value.asc",
     });
     // The table can hold ghost rows per tick: zero-valued rows materialized by reads,
     // sometimes in the SAME block as the real write (observed on node5). Keep one row
@@ -1316,6 +1340,10 @@ const requirePositionManager = (): string => {
   return config.positionManagerV3;
 };
 
+export const getPositionManagerMetadata = () => ({
+  positionManagerAddress: normalizeAddress(requirePositionManager()),
+});
+
 /** The position NFT for a tokenId, resolved against the network's singleton manager —
  *  lets the UI address a position as /v3-liquidity/:tokenId with no manager in the URL */
 export const getPositionNFTItem = async (accessToken: string, tokenId: string) => {
@@ -1645,7 +1673,7 @@ export const createPool = async (
 
   const tx = await buildFunctionTx(
     [
-      {
+      await governedInput(accessToken, {
         contractName: "PoolV3Factory",
         contractAddress: config.poolV3Factory,
         method: "createPoolV3",
@@ -1655,7 +1683,7 @@ export const createPool = async (
           fee: params.fee,
           initialSqrtPriceX96,
         },
-      },
+      }),
     ],
     userAddress,
     accessToken

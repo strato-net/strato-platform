@@ -24,6 +24,8 @@ export const BRIDGE_SCOPES = {
 
 export const NATIVE_TOKEN_ADDRESS = '0x0000000000000000000000000000000000000000' as const;
 export const PERMIT2_ADDRESS = '0x000000000022D473030F116dDEE9F6B43aC78BA3' as const;
+// Gas kept back from a native-token Max: DepositRouter.depositETH plus headroom
+export const DEPOSIT_ETH_GAS_RESERVE = 150_000n;
 export const EIP7702_DELEGATION_CODE_PATTERN = /^0xef0100[0-9a-f]{40}$/i;
 
 export const EXTERNAL_BRIDGE_STATUS_LABELS: Record<number, { text: string; color: string }> = {

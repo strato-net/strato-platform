@@ -1,5 +1,5 @@
-import "../../abstract/ERC20/access/Authorizable.sol";
 import "../../concrete/Bridge/StratoNativeBridge.sol";
+import "../../concrete/Proxy/Proxy.sol";
 
 contract NativeRouteCaller {
     function do(address target, string method, variadic args) public returns (variadic) {
@@ -17,7 +17,7 @@ contract NativeFailingRouter {
     }
 }
 
-contract Describe_NativeDepositRouting is Authorizable {
+contract Describe_NativeDepositRouting {
     using NativeBridgeTypes for *;
     using RouterTypes for *;
     StratoNativeBridge bridge;
@@ -31,15 +31,15 @@ contract Describe_NativeDepositRouting is Authorizable {
     address externalBridge = address(0x3333);
     address representation = address(0x4444);
 
-    function beforeAll() { bypassAuthorizations = true; }
-
     function beforeEach() {
-        AdminRegistry registry = new AdminRegistry();
+        AdminRegistry registry = AdminRegistry(address(new Proxy(address(new AdminRegistry()), address(this))));
         registry.initialize([address(this)]);
+        Ownable(address(registry)).transferOwnership(address(registry));
         TokenFactory factory = new TokenFactory(address(registry));
-        token = Token(factory.createTokenWithInitialOwner("Native", "N", [], [], [], "N", 0, 18, address(registry)));
-        token.setStatus(2);
-        token.mint(address(this), 1000);
+        (bool tokenCreated, variadic tokenAddress) = registry.castVoteOnIssue(address(factory), "createTokenWithInitialOwner", "Native", "N", [], [], [], "N", 0, 18, address(registry));
+        token = Token(address(tokenAddress));
+        registry.castVoteOnIssue(address(token), "setStatus", 2);
+        registry.castVoteOnIssue(address(token), "mint", address(this), 1000);
         bridge = new StratoNativeBridge(address(this));
         vault = new StratoNativeCustodyVault(address(this));
         vault.initialize(address(this), address(this));
@@ -57,8 +57,9 @@ contract Describe_NativeDepositRouting is Authorizable {
         PoolV3Factory v3 = new PoolV3Factory(address(this));
         v3.initialize(address(factory), address(fees));
         DirectMintPSM psm = new DirectMintPSM(address(this));
-        Token eligible = Token(factory.createTokenWithInitialOwner("Eligible", "E", [], [], [], "E", 0, 18, address(registry)));
-        eligible.setStatus(2);
+        (bool eligibleCreated, variadic eligibleAddress) = registry.castVoteOnIssue(address(factory), "createTokenWithInitialOwner", "Eligible", "E", [], [], [], "E", 0, 18, address(registry));
+        Token eligible = Token(address(eligibleAddress));
+        registry.castVoteOnIssue(address(eligible), "setStatus", 2);
         psm.initialize(address(token), address(fees), [address(eligible)]);
         PriceOracle oracle = new PriceOracle(address(this));
         oracle.initialize();

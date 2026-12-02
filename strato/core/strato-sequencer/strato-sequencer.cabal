@@ -1,6 +1,6 @@
 cabal-version: 1.12
 
--- This file has been generated from package.yaml by hpack version 0.38.1.
+-- This file has been generated from package.yaml by hpack version 0.39.6.
 --
 -- see: https://github.com/sol/hpack
 
@@ -132,6 +132,69 @@ test-suite dependent-block-db-test
     , strato-model
     , strato-sequencer
     , temporary
+  default-language: Haskell2010
+
+test-suite transaction-intake-test
+  type: exitcode-stdio-1.0
+  main-is: Main.hs
+  other-modules:
+      Paths_strato_sequencer
+  hs-source-dirs:
+      test-intake
+  ghc-options: -Wall -O2 -threaded -rtsopts -fprof-auto -dynamic
+  build-depends:
+      aeson
+    , base
+    , blockDB
+    , blockapps-data
+    , blockapps-datadefs
+    , blockstanbul
+    , bytestring
+    , common-log
+    , conduit
+    , containers
+    , core-api2
+    , data-default
+    , directory
+    , ethereum-discovery
+    , filepath
+    , hspec
+    , monad-alter
+    , mtl
+    , prometheus-client
+    , seqevents
+    , servant-server
+    , strato-model
+    , strato-p2p
+    , strato-sequencer
+    , text
+    , time
+  default-language: Haskell2010
+
+test-suite view-timer-test
+  type: exitcode-stdio-1.0
+  main-is: Main.hs
+  other-modules:
+      Paths_strato_sequencer
+  hs-source-dirs:
+      test-view-timer
+  ghc-options: -Wall -O2 -threaded -rtsopts -fprof-auto -dynamic
+  build-depends:
+      alarmclock
+    , base
+    , blockDB
+    , blockapps-data
+    , blockstanbul
+    , hspec
+    , lens
+    , monad-alter
+    , mtl
+    , stm
+    , stm-chans
+    , strato-model
+    , strato-sequencer
+    , time
+    , vault-monad
   default-language: Haskell2010
 
 benchmark send-to-blockstanbul

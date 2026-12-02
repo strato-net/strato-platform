@@ -30,6 +30,7 @@ import qualified Data.Map.Strict as M
 import Data.Maybe
 import qualified Data.Set as S
 import qualified Data.Text as T
+import Data.Time.Clock (NominalDiffTime)
 import Text.Format
 import Text.ShortDescription
 import Prelude hiding (round, sequence)
@@ -70,6 +71,9 @@ data BlockstanbulContext = BlockstanbulContext
     -- PBFT round of the last committed block: rounds persist across heights,
     -- so this is the round the next height starts at
     _lastRound :: Integer,
+    -- How far ahead of our clock a proposal's header timestamp may be before
+    -- we refuse to vote for it (local policy; see checkProposalTimestamp)
+    _maxTimestampDrift :: NominalDiffTime,
     -- Validators who have sent us a prepare for this round
     _prepared :: M.Map Validator Keccak256,
     -- Validators who have sent us a commitment seal for this round
@@ -79,9 +83,20 @@ data BlockstanbulContext = BlockstanbulContext
     _hasPreprepared :: Bool,
     _hasPrepared :: Bool,
     _hasCommitted :: Bool,
+    -- This node's VM ran the proposal on the table and accepted it
+    _vmAccepted :: Bool,
     _pendingRound :: Maybe RoundNumber,
+    -- The ROUNDCHANGE this node signed for the current view, re-sent unchanged
+    -- on every later timeout until the view changes
+    _sentRoundChange :: Maybe OutEvent,
     -- Which peers have we received a notice for a round-change
     _roundChanged :: M.Map RoundNumber (S.Set Validator),
+    -- Validators seen to have PREPARE'd or COMMIT'd at a higher round of the
+    -- current sequence: a round-change certificate. Once more than a third of the
+    -- weight shows here for a round, a node that fell behind (a restart or replay
+    -- lands it at the committed header's round, below the live round) catches up to
+    -- it instead of waiting to time out. Scoped to one height, like _roundChanged.
+    _catchUpVotes :: M.Map RoundNumber (S.Set Validator),
     -- The identity of this node
     _selfAddr :: Maybe Address,
     -- Block locking: a safety mechanism to prevent partial commits
@@ -144,8 +159,8 @@ debugShowCtx = do
   debugLog "showctx/hasPrepared" hasPrepared show
   debugLog "showctx/roundChanged" roundChanged show
 
-newContext :: String -> Integer -> Checkpoint -> Maybe Address -> Bool -> Maybe Integer -> BlockstanbulContext
-newContext network' chainId' (Checkpoint v as mParent stakes' lastRound') addr valB activation =
+newContext :: String -> Integer -> Checkpoint -> Maybe Address -> Bool -> Maybe Integer -> NominalDiffTime -> BlockstanbulContext
+newContext network' chainId' (Checkpoint v as mParent stakes' lastRound') addr valB activation maxDrift =
   let valSet = S.fromList as
       ctx = BlockstanbulContext
         { _view = v,
@@ -158,13 +173,17 @@ newContext network' chainId' (Checkpoint v as mParent stakes' lastRound') addr v
           _stakingActivation = activation,
           _chainId = chainId',
           _lastRound = lastRound',
+          _maxTimestampDrift = maxDrift,
           _prepared = M.empty,
           _committed = M.empty,
           _hasPreprepared = False,
           _hasPrepared = False,
           _hasCommitted = False,
+          _vmAccepted = False,
           _pendingRound = Nothing,
+          _sentRoundChange = Nothing,
           _roundChanged = M.empty,
+          _catchUpVotes = M.empty,
           _selfAddr = addr,
           _blockLock = Nothing,
           _lockSender = Nothing,

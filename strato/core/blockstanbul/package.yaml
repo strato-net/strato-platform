@@ -34,6 +34,7 @@ library:
   - solid-vm-model
   - strato-model
   - text
+  - time
   - transformers
   - vault-monad
 
@@ -49,6 +50,7 @@ tests:
       - common-log
       - conduit
       - containers
+      - ethereum-rlp
       - hflags
       - hspec
       - labeled-error

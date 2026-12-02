@@ -3,6 +3,7 @@ import "../../abstract/ERC20/IERC20.sol";
 import "../../abstract/ERC20/utils/StringUtils.sol";
 import "../../libraries/Bridge/ExternalBridgeTypes.sol";
 import "../../libraries/Router/RouterTypes.sol";
+import "../Admin/AdminRegistry.sol";
 import "../Lending/PriceOracle.sol";
 import "../Router/TokenRouter.sol";
 import "../Tokens/Token.sol";
@@ -2181,7 +2182,7 @@ contract record ExternalAssetBridge is Ownable {
         require(policy.capacity > 0 && policy.consumed <= policy.capacity && amount <= policy.capacity - policy.consumed, "EAB: mint limit exceeded");
         policy.consumed += amount;
         uint256 balanceBefore = IERC20(token).balanceOf(to);
-        Token(token).mint(to, amount);
+        AdminRegistry(Ownable(token).owner()).castVoteOnIssue(token, "mint", to, amount);
         actualAmount = IERC20(token).balanceOf(to) - balanceBefore;
         require(actualAmount > 0, "EAB: no tokens minted");
     }
@@ -2191,7 +2192,7 @@ contract record ExternalAssetBridge is Ownable {
         uint256 amount
     ) internal returns (uint256 actualAmount) {
         uint256 balanceBefore = IERC20(token).balanceOf(address(this));
-        Token(token).burn(address(this), amount);
+        AdminRegistry(Ownable(token).owner()).castVoteOnIssue(token, "burn", address(this), amount);
         actualAmount =
             balanceBefore -
             IERC20(token).balanceOf(address(this));

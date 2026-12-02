@@ -72,6 +72,7 @@ cp .env.example .env
 #### Balance Configuration
 - `GAS_FEE_USDST` - Gas fee in USDST, multiplied by 1e16 (default: `1` = 0.01 USDST)
 - `GAS_FEE_VOUCHER` - Gas fee in Voucher, multiplied by 1e16 (default: `100` = 1 Voucher)
+- `STRATO_TOKEN_ADDRESS` - STRATO token address, counted toward the gas balance once the fee router charges STRATO (USDST then counts at half, since it buys STRATO at up to twice the call's value)
 - `MIN_TRANSACTIONS_THRESHOLD` - Minimum transactions that can be processed with current balance (default: `1`)
 - `WARNING_TRANSACTIONS_THRESHOLD` - Threshold for low balance warning (default: `100`)
 
@@ -195,6 +196,13 @@ Returns service health status. Returns 500 if error file exists, 200 otherwise.
 3. Actions are grouped by type (deposit/withdraw/occurred)
 4. Batched transactions are posted to the Rewards contract
 5. Last processed block numbers are tracked to avoid reprocessing
+
+The event reads of one cycle are paged (`CIRRUS_PAGE_SIZE` rows per request,
+each page starting after the last event id of the one before), and all of them
+stop at the newest event id found when the cycle starts. Cirrus cuts a response
+at its row limit without an error, and the reads share one cursor: each has to
+be complete up to the same point, or the cursor passes events that were never
+processed.
 
 ### Error Handling
 

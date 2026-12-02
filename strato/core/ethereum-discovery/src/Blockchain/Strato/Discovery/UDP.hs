@@ -6,7 +6,10 @@
 module Blockchain.Strato.Discovery.UDP
   ( dataToPacket,
     sendPacket,
+    packetHash,
+    packetExpiration,
     ndPacketToRLP,
+    pongSenderTcpPort,
     NodeDiscoveryPacket (..),
     Endpoint (..),
     Neighbor (..),
@@ -29,13 +32,14 @@ import           Blockchain.Strato.Model.Host
 import           Blockchain.Strato.Model.Keccak256
 import           Blockchain.Strato.Model.Secp256k1
 import           Control.Error                         (note)
-import           Control.Monad                         (forM_)
+import           Control.Monad                         (forM)
 import qualified Control.Monad.Change.Alter            as A
 import           Control.Monad.Composable.Vault
 import           Data.Binary
 import           Data.Bits
 import qualified Data.ByteString                       as B
 import qualified Data.ByteString.Char8                 as BC
+import           Data.IP                               (IP)
 import           Data.List.Split
 import           Data.Maybe
 import qualified Data.Text                             as T
@@ -48,9 +52,10 @@ import           Text.Format
 
 data NodeDiscoveryPacket
   = Ping Integer Endpoint Endpoint Integer
-  | -- | The last field is the sender's TCP port, which nodes from before it
-    -- was added neither send nor accept.
-    Pong Endpoint Integer Integer (Maybe TCPPort)
+  | -- | The second field is the hash of the Ping answered (see 'packetHash'),
+    -- where nodes from before it put 4. The last is the sender's TCP port,
+    -- which nodes from before it was added neither send nor accept.
+    Pong Endpoint B.ByteString Integer (Maybe TCPPort)
   | FindNeighbors NodeID Integer
   | Neighbors [Neighbor] Integer
   deriving (Show, Read, Eq)
@@ -217,11 +222,28 @@ dataToPacket msg = do
     typeToPacket :: Word8 -> RLPObject -> Either DiscoverException NodeDiscoveryPacket
     typeToPacket 1 (RLPArray [version, from, to, timestamp]) = Right $ Ping (rlpDecode version) (rlpDecode from) (rlpDecode to) (rlpDecode timestamp)
     typeToPacket 2 (RLPArray (to : echo : timestamp : rest)) =
-      Right $ Pong (rlpDecode to) (rlpDecode echo) (rlpDecode timestamp) (TCPPort . fromInteger . rlpDecode <$> listToMaybe rest)
+      Right $ Pong (rlpDecode to) (rlpDecode echo) (rlpDecode timestamp) (listToMaybe rest >>= pongSenderTcpPort)
     typeToPacket 3 (RLPArray [target, timestamp]) = Right $ FindNeighbors (rlpDecode target) (rlpDecode timestamp)
     typeToPacket 4 (RLPArray [RLPArray neighbors, timestamp]) = Right $ Neighbors (map rlpDecode neighbors) (rlpDecode timestamp)
     typeToPacket x y = Left $ MalformedUDPException $ "Unsupported case called in typeToPacket: " ++ show x ++ ", " ++ show y
 
+-- | A Pong's fourth field, when it is a TCP port. Other nodes put their ENR
+-- sequence number there (devp2p v4), often a timestamp or a small count, and
+-- taking that for the sender's port leaves the peer undialable.
+pongSenderTcpPort :: RLPObject -> Maybe TCPPort
+pongSenderTcpPort o
+  | p >= 1024 && p <= 65535 = Just (TCPPort (fromInteger p))
+  | otherwise = Nothing
+  where
+    p = rlpDecode o :: Integer
+
+-- | A received packet's hash, over everything after the hash it starts with:
+-- what a Pong echoes of the Ping it answers.
+packetHash :: B.ByteString -> B.ByteString
+packetHash = keccak256ToByteString . hash . B.drop 32
+
+-- | Sign the packet and send it to the peer. The address it went to and the
+-- packet's hash, when the peer's host resolved.
 sendPacket ::
   ( HasVault m
   , MonadLogger m
@@ -230,10 +252,10 @@ sendPacket ::
   , A.Selectable (Maybe Host, UDPPort) SockAddr m ) =>
   PPeer ->
   NodeDiscoveryPacket ->
-  m ()
+  m (Maybe (IP, B.ByteString))
 sendPacket thePeer packet = do
   mPeerAddr <- A.select (A.Proxy @SockAddr) (Just $ pPeerHost thePeer, UDPPort . fromIntegral $ pPeerUdpPort thePeer)
-  forM_ mPeerAddr $ \addr -> do
+  sent <- forM mPeerAddr $ \addr -> do
     let ip = addressIP addr
     updateIP thePeer ip
     $logInfoS "sendPacket" $ T.pack $ CL.green "sending to" ++ " (" ++ show addr ++ ") " ++ format packet
@@ -246,10 +268,19 @@ sendPacket thePeer packet = do
         theHash = keccak256ToByteString $ hash $ sigBS <> B.singleton theType' <> theData
 
     A.replace (A.Proxy @B.ByteString) addr $ theHash <> sigBS <> B.singleton theType' <> theData
+    pure (ip, theHash)
   updateLastMessage thePeer $
     case packet of
        Ping{}          -> "Ping"
        Pong{}          -> "Pong"
        FindNeighbors{} -> "FindNeighbors"
        Neighbors{}     -> "Neighbors"
+  pure sent
+
+-- | When the packet stops being valid, as its sender stamped it.
+packetExpiration :: NodeDiscoveryPacket -> Integer
+packetExpiration (Ping _ _ _ expiration) = expiration
+packetExpiration (Pong _ _ expiration _) = expiration
+packetExpiration (FindNeighbors _ expiration) = expiration
+packetExpiration (Neighbors _ expiration) = expiration
 

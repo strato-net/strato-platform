@@ -31,15 +31,24 @@ export async function initOpenIdConfig() {
 
 // Optional OAuth client credentials. When present, anonymous requests to the
 // node carry a client-credentials ("service") token, as they did when the
-// node's APIs required one; when absent they are sent unauthenticated. The
-// bridge deposit flow (onramp.service) also needs them for its password grant.
+// node's APIs required one; when absent they are sent unauthenticated.
 export const clientId = process.env.OAUTH_CLIENT_ID;
 export const clientSecret = process.env.OAUTH_CLIENT_SECRET;
 export const hasClientCredentials = Boolean(clientId && clientSecret);
 export const nodeUrl = process.env.NODE_URL;
 
+// Partner referrals service (app/services/partner-referrals): where a new
+// account that arrived through a partner ref link is recorded. Unset, ref
+// links are not recorded.
+export const partnerReferralsUrl = process.env.PARTNER_REFERRALS_URL?.replace(/\/$/, "");
+export const partnerReferralsKey = process.env.PARTNER_INTERNAL_KEY;
+
 // Direct Postgres access to cirrus DB (used instead of Cirrus/PostgREST for heavy queries)
 export const cirrusDbName = "cirrus";
+
+// Rows per page when a Cirrus read pages through every match (cirrusGetAll).
+// Below the 10,000-row PostgREST cap, so a short page is the last one.
+export const cirrusPageRows = 5000;
 
 // Smart contract addresses
 export const burnAddress = process.env.BURN_ADDRESS || "0000000000000000000000000000000000000000";
@@ -64,6 +73,9 @@ export const featuredEarnOpportunity = process.env.FEATURED_EARN_OPPORTUNITY || 
 // Hidden swap pools - these pools are filtered out from API responses
 export const hiddenSwapPools: Set<string> = new Set([
   "9c75280f9e2368005d2b7342f19c59f9176b5962", // sUSDST-USDST swap pool - This is a hot fix to hide the pool from the user
+  // STRATO-USDST V3 pools - hot fix to keep the pair off the Trade page until trading is opened
+  "50317b2b6cc99bbbca91358df8340947ef811250", // Upquark mainnet (fee 500)
+  "6df32c9b8012794dc7d02bca289d918bb4633165", // Helium testnet (fee 3000)
 ]);
 
 // Yield-bearing tokens. APY computed from on-chain exchange rate history mapping.
@@ -134,7 +146,8 @@ export const defaultVaultFactoryFor: Record<string, string> = {
 
 export const defaultPoolV3FactoryFor: Record<string, string> = {
   "114784819836269": "e6b6f05a88e649e4102a801aade9a6bae02f352d", // Helium testnet
-  "33056204878082667": "5d630126d908b46bcf8d00bc15e591a459375809" // Upquark mainnet
+  "33056204878082667": "5d630126d908b46bcf8d00bc15e591a459375809", // Upquark mainnet
+  "7381244120123405172": "ddf7c27f27ac43b25043e100c2076e515526b9ae" // Forktest rehearsal
 };
 
 // PositionManagerV3 (V3 position NFTs). Deployed once per network behind a Proxy; its
@@ -163,6 +176,7 @@ export const defaultStratoNativeCustodyVaultFor: Record<string, string> = {
 export const defaultStratoTokenFor: Record<string, string> = {
   "114784819836269": "8ee9a3391e38176feebf5d43cb2c1d6c4f728b04", // Helium testnet
   "33056204878082667": "2ca3e170e6714282da77815f7864b17f612f5f83", // Upquark mainnet
+  "7381244120123405172": "ac621a150f49198036f84ffe90b4f2286b623583", // Forktest rehearsal
 };
 
 export const defaultStratoStakingFor: Record<string, string> = {
@@ -225,6 +239,12 @@ export const defaultSilvstYieldVaultFor: Record<string, string> = {
   "33056204878082667": "f8884c44d7cfbfb7c6326c515f375f8572f03e2b", // Upquark mainnet
 };
 
+export const defaultVestingPoolFor: Record<string, string> = {
+  "114784819836269": "f412ebeba45bdd7426d2f417a9a97c3e92f4c444", // Helium testnet
+};
+
+export const defaultAirdropClaimFor: Record<string, string> = {};
+
 /*
    How far back the admin "Executed Issues" list looks. IssueExecuted grows with every
    whitelisted call, not just governance votes, so an unbounded sort/count is proportional
@@ -235,6 +255,11 @@ export const UNKNOWN_NETWORK_EXECUTED_ISSUES_LOOKBACK_DAYS = 3;
 export const defaultExecutedIssuesLookbackDaysFor: Record<string, number> = {
   "114784819836269": 3,  // Helium testnet
   "33056204878082667": 30, // Upquark mainnet
+};
+
+export const defaultMultisigFactoryFor: Record<string, string> = {
+  "114784819836269": "fbdabeb2595749164521478d3466960cf37c37e9", // Helium testnet
+  "33056204878082667": "cdbfa9d96267af33ad006b6e7cca19ece044ce3f", // Upquark mainnet
 };
 
 export let bridgeUrl: string | undefined;
@@ -264,7 +289,10 @@ export let validatorRegistry: string = '';
 export let usdcYieldVault: string = '';
 export let goldstYieldVault: string = '';
 export let silvstYieldVault: string = '';
+export let vestingPoolAddress: string = '';
+export let airdropClaimAddress: string = '';
 export let executedIssuesLookbackDays: number = UNKNOWN_NETWORK_EXECUTED_ISSUES_LOOKBACK_DAYS;
+export let multisigFactory: string = '';
 
 function setBridgeConfig(networkId: string) {
   if (process.env.BRIDGE_SERVICE_URL) {
@@ -416,9 +444,23 @@ export function setMetalYieldVaultConfig(networkId: string) {
   silvstYieldVault = process.env.SILVST_YIELD_VAULT || defaultSilvstYieldVaultFor[networkId] || "";
 }
 
+// Stored as 40-hex without 0x, like req.address and Cirrus rows.
+export function setVestingPoolConfig(networkId: string) {
+  vestingPoolAddress = (process.env.VESTING_POOL_ADDRESS || defaultVestingPoolFor[networkId] || "").replace(/^0x/i, "").toLowerCase();
+}
+
+export function setAirdropClaimConfig(networkId: string) {
+  airdropClaimAddress = (process.env.AIRDROP_CLAIM_ADDRESS || defaultAirdropClaimFor[networkId] || "").replace(/^0x/i, "").toLowerCase();
+}
+
 export function setExecutedIssuesLookbackConfig(networkId: string) {
   executedIssuesLookbackDays =
     defaultExecutedIssuesLookbackDaysFor[networkId] || UNKNOWN_NETWORK_EXECUTED_ISSUES_LOOKBACK_DAYS;
+}
+
+export function setMultisigConfig(networkId: string) {
+  const address = defaultMultisigFactoryFor[networkId] || process.env.MULTISIG_FACTORY_ADDRESS || "";
+  multisigFactory = /^(0x)?[0-9a-f]{40}$/i.test(address) ? address.replace(/^0x/i, "").toLowerCase() : "";
 }
 
 export async function initNetworkConfig() {
@@ -490,7 +532,10 @@ export async function initNetworkConfig() {
   }
   setUsdcYieldVaultConfig(networkId);
   setMetalYieldVaultConfig(networkId);
+  setVestingPoolConfig(networkId);
+  setAirdropClaimConfig(networkId);
   setExecutedIssuesLookbackConfig(networkId);
+  setMultisigConfig(networkId);
 }
 
 /**

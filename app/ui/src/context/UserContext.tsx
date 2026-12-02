@@ -3,17 +3,19 @@
 // context/UserContext.tsx
 import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useConnectModal } from "@rainbow-me/rainbowkit";
-import { useAccount, useDisconnect, useWalletClient } from "wagmi";
+import { useQuery } from "@tanstack/react-query";
+import { useAccount, useConnections, useDisconnect, useSignMessage, useWalletClient } from "wagmi";
 import { api, setAppAuthenticated, setConnectedWalletAddress, setWalletSigner } from "@/lib/axios";
 import { isAuthenticated, logout as authLogout, redirectToSignedOutLanding, WALLET_CONNECT_REQUEST_EVENT } from "@/lib/auth";
 import { ADMIN_VOTE_EXECUTED_ISSUES_PER_PAGE, ADMIN_VOTE_OPEN_ISSUES_PER_PAGE } from "@/lib/constants";
-import { readAttribution, clearAttribution } from "@/lib/attribution";
+import { readAttribution, clearAttribution, claimWalletReferral } from "@/lib/attribution";
 import { trackWalletConnected } from "@/lib/tracking";
 import { capture, identifyUser, resetUser } from "@/lib/analytics";
 import { ensureStratoChainInWallet } from "@/lib/stratoChain";
 import { clearExternalWalletActive } from "@/lib/stratoWallet";
 import { ensureHexPrefix } from "@/utils/numberUtils";
 import type { AdminGovernanceVoteResult } from "@strato/shared-types";
+import SignInChooser from "@/components/common/SignInChooser";
 
 interface UserContextType {
   userAddress: string | null;
@@ -26,6 +28,7 @@ interface UserContextType {
   isLoggedIn: boolean;
   isAppAuthenticated: boolean;
   isAdmin: boolean;
+  isAdminLoading: boolean;
   userName: string;
   logout: () => void;
   refreshAuth: () => void;
@@ -64,8 +67,11 @@ const isStratoConnector = (connector?: { id?: string; name?: string } | null) =>
 export const UserProvider = ({ children }: { children: React.ReactNode }) => {
   const account = useAccount();
   const { openConnectModal } = useConnectModal();
+  const [signInOpen, setSignInOpen] = useState(false);
   const { disconnect } = useDisconnect();
+  const connections = useConnections();
   const { data: walletClient } = useWalletClient();
+  const { signMessageAsync } = useSignMessage();
   const [stratoAddress, setStratoAddress] = useState<string | null>(null);
   const [isLoggedIn, setIsLoggedIn] = useState<boolean>(false);
   const [isAdmin, setIsAdmin] = useState<boolean>(false);
@@ -226,7 +232,7 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
 
   const castVoteOnIssueById = async (issueId: string) => {
     try {
-      await api.post('/user/admin/vote/by-id', { issueId }, { walletAuth: false } as any);
+      await api.post('/user/admin/vote/by-id', { issueId });
     } finally {
       await getOpenIssues();
       // Show the recently executed issue
@@ -299,17 +305,17 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
   };
 
   const addAdmin = async (userAddress: string) => {
-    await api.post('/user/admin', { userAddress }, { walletAuth: false } as any);
+    await api.post('/user/admin', { userAddress });
     await getOpenIssues();
   };
 
   const removeAdmin = async (userAddress: string) => {
-    await api.delete('/user/admin', { data: { userAddress }, walletAuth: false } as any);
+    await api.delete('/user/admin', { data: { userAddress } });
     await getOpenIssues();
   };
 
   const dismissIssue = async (issueId: string) => {
-    await api.post('/user/admin/dismiss', { issueId }, { walletAuth: false } as any);
+    await api.post('/user/admin/dismiss', { issueId });
     await getOpenIssues();
   };
 
@@ -317,7 +323,10 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
   const isExternalWalletConnected = !!externalWalletAddress;
   const externalEvmWalletAddress = !isStratoConnector(account.connector) ? externalWalletAddress : null;
   const isExternalEvmWalletConnected = !!externalEvmWalletAddress;
-  const shouldUseExternalWallet = !sessionExpiryLogoutStartedRef.current && !loading && !isLoggedIn && isExternalWalletConnected;
+  const shouldUseExternalWallet = !sessionExpiryLogoutStartedRef.current && !loading && !isLoggedIn && isExternalEvmWalletConnected;
+  // The STRATO connector is only valid with a vault session. Without one, wagmi stays
+  // connected and RainbowKit's openConnectModal becomes a no-op, wedging Connect Wallet.
+  const isStaleStratoConnection = !loading && !isLoggedIn && account.isConnected && isStratoConnector(account.connector);
   // The vault identity wins whenever a vault session exists: the backend suppresses the
   // X-Wallet-Address header and resolves data for the vault address, so the UI must not
   // display or filter by an external wallet connected on the Fund page. Guests fall back
@@ -326,8 +335,19 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
   const userAddress = isLoggedIn ? stratoAddressHex : externalWalletAddress ?? stratoAddressHex;
   const effectiveLoggedIn = isLoggedIn || shouldUseExternalWallet;
 
+  // A wallet-only session has no vault /me to say whether it is an admin, so ask with
+  // the wallet's address: the backend answers from the AdminRegistry for any address
+  const walletAdmin = useQuery({
+    queryKey: ["walletIsAdmin", externalEvmWalletAddress],
+    queryFn: async () => (await api.get("/user/me", { walletAuth: true } as never)).data?.isAdmin === true,
+    enabled: !loading && !isLoggedIn && !!externalEvmWalletAddress,
+  });
+  const effectiveIsAdmin = isLoggedIn ? isAdmin : walletAdmin.data === true;
+  // The admin page must not redirect a wallet admin while that answer is still on its way
+  const isAdminLoading = loading || walletAdmin.isLoading;
+
   // Layout effect, not a passive one: React runs children's passive effects
-  // before the parent's, so a consumer (e.g. the dashboard's member-benefit
+  // before the parent's, so a consumer (e.g. the dashboard's first-time popup
   // hook) that fires a request in the same commit that the wallet connects
   // would otherwise go out without X-Wallet-Address. For guest wallets that
   // silently drops the my_activity filter and returns everyone's history.
@@ -389,6 +409,21 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
     externalEvmConnectedRef.current = isExternalEvmWalletConnected;
   }, [isExternalEvmWalletConnected]);
 
+  useEffect(() => {
+    if (isStaleStratoConnection) disconnect();
+  }, [isStaleStratoConnection, disconnect]);
+
+  // A guest's external wallet confirms the partner ref link it arrived
+  // through, once (claimWalletReferral keeps track). Signed through wagmi's
+  // own action rather than walletClient, which is undefined while the wallet
+  // is on a chain the app does not list.
+  const referralWallet = shouldUseExternalWallet ? externalEvmWalletAddress : null;
+  useEffect(() => {
+    if (referralWallet) {
+      claimWalletReferral(referralWallet, (message) => signMessageAsync({ message, account: referralWallet as `0x${string}` }));
+    }
+  }, [referralWallet, signMessageAsync]);
+
   useLayoutEffect(() => {
     setAppAuthenticated(isLoggedIn);
   }, [isLoggedIn]);
@@ -397,13 +432,13 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
     const openWalletConnect = () => {
       if (!account.isConnected) {
         capture('wallet_connect_requested');
-        openConnectModal?.();
+        setSignInOpen(true);
       }
     };
 
     window.addEventListener(WALLET_CONNECT_REQUEST_EVENT, openWalletConnect);
     return () => window.removeEventListener(WALLET_CONNECT_REQUEST_EVENT, openWalletConnect);
-  }, [account.isConnected, openConnectModal]);
+  }, [account.isConnected]);
 
   useEffect(() => {
     const connected = account.isConnected && account.address;
@@ -463,7 +498,9 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
     // next login in this browser.
     clearExternalWalletActive();
     try {
-      disconnect();
+      // disconnect() alone only drops the active connector; a second one (e.g. STRATO
+      // behind MetaMask) would stay persisted and reconnect after logout.
+      connections.forEach(({ connector }) => disconnect({ connector }));
     } catch {
       // Continue STRATO logout even if wallet disconnect fails.
     }
@@ -479,7 +516,7 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
     if (gtag) gtag('set', { user_id: null });
     resetUser();
     authLogout();
-  }, [disconnect]);
+  }, [connections, disconnect]);
 
   useEffect(() => {
     checkAuthenticationStatus(true);
@@ -504,7 +541,8 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
     userName,
     isLoggedIn: effectiveLoggedIn,
     isAppAuthenticated: isLoggedIn,
-    isAdmin,
+    isAdmin: effectiveIsAdmin,
+    isAdminLoading,
     logout: handleLogout,
     refreshAuth,
     loading,
@@ -527,7 +565,7 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
     getContractDetails,
     contractDetailsResults,
     contractDetailsResultsLoading,
-  }), [userAddress, stratoAddress, externalWalletAddress, isExternalWalletConnected, externalEvmWalletAddress, isExternalEvmWalletConnected, effectiveLoggedIn, isLoggedIn, isAdmin, loading, userName,
+  }), [userAddress, stratoAddress, externalWalletAddress, isExternalWalletConnected, externalEvmWalletAddress, isExternalEvmWalletConnected, effectiveLoggedIn, isLoggedIn, effectiveIsAdmin, isAdminLoading, loading, userName,
     handleLogout,
     openIssues, openIssuesLoading, openIssuesUpdatedAt, getOpenIssues,
     executedIssues, executedIssuesLoading, executedIssuesUpdatedAt, getExecutedIssues,
@@ -539,6 +577,11 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
   return (
     <UserContext.Provider value={contextValue}>
       {children}
+      <SignInChooser
+        open={signInOpen}
+        onOpenChange={setSignInOpen}
+        onConnectWallet={() => { setSignInOpen(false); openConnectModal?.(); }}
+      />
     </UserContext.Provider>
   );
 };

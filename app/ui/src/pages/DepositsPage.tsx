@@ -10,19 +10,21 @@ import RecentTransactions from '@/components/bridge/RecentTransactions';
 import { useBridgeContext } from '@/context/BridgeContext';
 import GuestSignInBanner from '@/components/ui/GuestSignInBanner';
 import { normBridgeAddr } from '@/lib/bridgeLinks';
+import { metalPurchasesEnabled } from '@/lib/constants';
 
 const DepositsPage = () => {
   usePageTitle("Fund");
 
   const { isLoggedIn, loading, isAppAuthenticated, externalWalletAddress } = useUser();
-  const { loadNetworksAndTokens, selectTokenByStratoAddress } = useBridgeContext();
+  const { loadNetworksAndTokens, loadDepositActions, selectTokenByStratoAddress } = useBridgeContext();
   const [searchParams] = useSearchParams();
   const tab = searchParams.get('tab');
   const tokenParam = searchParams.get('token');
   const metalParam = searchParams.get('metal');
-  const [fundingMode, setFundingMode] = useState<"bridge" | "metals">(() =>
+  const [requestedFundingMode, setFundingMode] = useState<"bridge" | "metals">(() =>
     tokenParam ? 'bridge' : tab === 'metals' || metalParam ? 'metals' : 'bridge'
   );
+  const fundingMode = metalPurchasesEnabled ? requestedFundingMode : 'bridge';
 
   useEffect(() => {
     if (tokenParam) {
@@ -35,12 +37,14 @@ const DepositsPage = () => {
   const [metalRefreshKey, setMetalRefreshKey] = useState(0);
   const handleMetalPurchase = useCallback(() => setMetalRefreshKey(k => k + 1), []);
 
+  // Networks and tokens are public, so guests see them too; deposit actions need a session
   useEffect(() => {
-    if (loading || !isLoggedIn) return;
-    if (!isAppAuthenticated && !externalWalletAddress) return;
+    if (loading) return;
     loadNetworksAndTokens().catch((error) => {
       console.error('Failed to load networks and tokens:', error);
     });
+    if (!isLoggedIn || (!isAppAuthenticated && !externalWalletAddress)) return;
+    loadDepositActions();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loading, isLoggedIn, isAppAuthenticated, externalWalletAddress]);
 

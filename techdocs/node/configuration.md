@@ -55,7 +55,6 @@ These flags are handled by `strato-up` itself and are not passed to `strato-setu
 | `--connectionTimeout` | `120` | Seconds to tolerate a peer that isn't sending anything useful. |
 | `--maxTxsPerBlock` | `500` | Maximum transactions in a block. |
 | `--mempoolLivenessCutoff` | `60` | Maximum age, in seconds, of a transaction kept in the mempool. |
-| `--gasLimit` | `1000000` | Maximum gas a transaction can use. |
 | `--txSizeLimit` | `2097152` | Maximum length of an RLP-encoded transaction, in bytes (2 MiB). |
 
 ### Consensus and VM flags
@@ -64,6 +63,7 @@ These flags are handled by `strato-up` itself and are not passed to `strato-setu
 |---|---|---|
 | `--blockstanbul_block_period_ms` | `1000` | Minimum delay between block creations. |
 | `--blockstanbul_round_period_s` | `3600` | Seconds without progress before a forced PBFT round change. This is only a backstop, because a missed proposal is detected within seconds. |
+| `--blockstanbul_max_timestamp_drift_s` | `15` | Seconds a proposed block's timestamp may run ahead of this node's clock before the node refuses to vote for it. Local policy, not consensus; see [Consensus](../platform/consensus.md#block-timestamps). |
 | `--stakingActivationBlock` | `-1` | Block from which stake-weighted proposer selection applies. `-1` means the network default. Every node of a network must agree, so don't override it on a public network. |
 | `--svmTrace` | `false` | Verbose SolidVM logging. |
 | `--sqlDiff` | `true` | Write account state and storage to the SQL database. |
@@ -83,7 +83,7 @@ Main sections:
 
 | Section | Contains |
 |---|---|
-| `networkConfig` | `network`, `role` (what the directory was set up as, `node` unless `--role` was given), `networkID`, `chainId`, `httpPort`, `txSizeLimit`, `gasLimit`, `blockPeriodMs`, `roundPeriodS`, and the staking activation settings |
+| `networkConfig` | `network`, `role` (what the directory was set up as, `node` unless `--role` was given), `networkID`, `chainId`, `httpPort`, `txSizeLimit`, `blockPeriodMs`, `roundPeriodS`, `maxTimestampDriftS`, and the staking activation settings |
 | `urlConfig` | `nodeUrl` (from the host name), `vaultUrl`, `vaultTimeoutSec`, `cookieRealm` |
 | `p2pConfig`, `discoveryConfig` | Peer limits and timeouts |
 | `quarryConfig` | Block building: `maxTxsPerBlock`, `mempoolLivenessCutoff` |
@@ -121,11 +121,14 @@ All environment variables are optional.
 | `STRATO_SNAPSHOT_DOWNLOAD_DIR` | `strato-snapshot` | Download cache (default `./.snapshot-downloads`). |
 | `LOCAL_AUTH_ADMIN_USERNAME` | `strato-up`, `strato-user-add` | First admin username with `--localAuth` (default `admin`). |
 | `OAUTH_CLIENT_ID`, `OAUTH_CLIENT_SECRET` | `strato-setup` | With `--localAuth` only: fixed client credentials for the local identity provider. Random values are generated otherwise. |
+| `RPC_RATE_LIMIT_PER_IP` | `nginx` | Requests per second `/rpc` accepts from one client address (default `25`). Requests over the limit get HTTP 429. |
+| `RPC_RATE_LIMIT_TOTAL` | `nginx` | Requests per second `/rpc` accepts from all clients together (default `200`). |
 
 Where these variables take effect:
 
 - **`strato-setup` variables** matter only when a node directory is created.
 - **`strato-logrotate` variables** are read at runtime, so set them in the environment you run `strato-up` from. With `--dockerMode=all` they reach the `strato` container the way the app variables do below, so give them on every `strato-up`.
+- **`nginx` variables** reach the `nginx` container the same way, and the container reads them when it is created. To change a limit, run `strato-down`, then `strato-up` with the new values.
 - **App variables:** the generated `docker-compose.yml` also passes app settings through from your environment, such as the `RPC_URL_*` external-chain RPC endpoints. Docker Compose substitutes them each time the containers start, so pass the same variables on every `strato-up`.
 
 ## Host name
@@ -163,15 +166,15 @@ What runs:
 
 | Host processes | Containers |
 |---|---|
-| `ethereum-discover`, `strato-p2p`, `strato-sequencer`, `vm-runner`, `strato-indexer --sql=false`, `strato-network-monitor`, `strato-logrotate` | `postgres`, `redis`, `prometheus`, `apex` |
+| `ethereum-discover`, `strato-p2p`, `strato-sequencer`, `vm-runner`, `strato-indexer`, `strato-network-monitor`, `strato-logrotate` | `postgres`, `redis`, `prometheus`, `apex` |
 
-What doesn't: the app, SMD, nginx, PostgREST, Swagger docs, `slipstream` (so no `cirrus` database, which is most of a full node's disk), `strato-api` and `ethereum-jsonrpc`. The indexer keeps only the Redis block index that `strato-p2p` serves peers from, so the `eth` database holds nothing but the peer tables. `vm-runner` neither mirrors state into SQL nor publishes the `vmevents` stream: nothing would read it, and JLog only trims what a reader has passed.
+What doesn't: the app, SMD, nginx, PostgREST, Swagger docs, `slipstream` (so no `cirrus` database, which is most of a full node's disk), `strato-api` and `ethereum-jsonrpc`. The indexer keeps the SQL block index, the block and transaction tables of the `eth` database that `strato-p2p` serves peers from and `vm-runner` starts from, and no account state: `vm-runner` neither mirrors state into SQL nor publishes the balance and nonce updates that stand in for the mirror elsewhere (`--publishAddressState=false`), so `address_state_ref` stays empty. It does not publish the `vmevents` stream either: nothing would read it, and JLog only trims what a reader has passed.
 
 - **Identity.** The node key still comes from the Vault, so [store your OAuth credentials](install.md#4-store-your-oauth-credentials) first. `--localAuth` is refused.
-- **Snapshots.** `--snapshot` restores the chain state, Redis and JLog only; the eth and cirrus dumps are skipped (`strato-snapshot restore --skip-databases`).
+- **Snapshots.** `--snapshot` restores the chain state, Redis, JLog and the `eth` database; only the cirrus dump is skipped (`strato-snapshot restore --databases eth`).
 - **Monitoring.** apex serves `/health` and `/status` on port 80 over plain HTTP, so the network monitor can watch the validator: register it there as protocol `http` with host `<host>`. Port 80 is one of the few a CDN such as Cloudflare proxies, so the endpoint can sit behind one. There is no nginx and no TLS on a validator, and port 80 serves apex alone: `/health`, `/status`, `/_ping` and the Prometheus `/metrics`. apex registers neither its `/user` key endpoint nor the SMD socket rooms on a validator, and there is no `/rpc`. `/health` carries only public data (block, PBFT view, node address, health flags), but restrict the port to the monitor's address all the same. `strato-ps` shows the sync position locally.
 - **Ports.** 30303 (TCP and UDP) for peers, or `--p2pPort` and `--discoveryPort`, and 80 for the monitor.
-- **Resources.** The host still needs the validator minimum of 8 GB of RAM. What you save is Cirrus's disk and the app's memory.
+- **Resources.** The host still needs the validator minimum of 8 GB of RAM. What you save is Cirrus's disk and the app's memory; the `eth` block tables (a few GB) stay.
 - **Changing your mind.** The role is fixed when the directory is created, like every other flag. To turn a validator into a full node, create a new directory.
 
 ## API node
@@ -208,6 +211,7 @@ What answers:
 
 - **JSON-RPC server.** `--jsonrpc` (on by default) starts `ethereum-jsonrpc` and exposes it through nginx at `/rpc`.
 - **Guarded methods.** On that public route, nginx rejects every `strato_*` method with HTTP 403. These are the simulation, trace and proof extensions. Standard `eth_*` methods and `debug_traceBlockByHash` are allowed.
+- **Rate limits.** nginx accepts 25 requests per second from one client address on `/rpc` and 200 per second from all clients together, and answers HTTP 429 above that. Set `RPC_RATE_LIMIT_PER_IP` and `RPC_RATE_LIMIT_TOTAL` to change the limits (see [Environment variables](#environment-variables)).
 - **Opening them up.** Start the node with `--publicStratoRpc=true` to allow the `strato_*` methods on `/rpc`. Bloc's transaction simulation endpoint is not affected by this flag.
 - **Turning JSON-RPC off.** Start the node with `--jsonrpc=false` to remove the process and the `/rpc` route.
 
@@ -219,7 +223,7 @@ With `--sslDir`, `strato-setup` copies `server.pem` and `server.key` into `mynod
 
 nginx then does the following:
 
-- It listens on 443 with TLS 1.2 and 1.3.
+- It listens on 443 with TLS 1.2. TLS 1.3 is off until the image moves to nginx 1.31.9 (CVE-2026-118899).
 - It redirects requests on `--httpPort` to HTTPS.
 
 Docker publishes both the HTTP port and 443.

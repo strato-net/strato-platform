@@ -127,15 +127,16 @@ test("event ingestion attributes batched routes independently and fully paginate
   const pool = "9".repeat(40), alice = "5".repeat(40), bob = "6".repeat(40);
   t.mock.method(mapper, "loadAttributeMapping", () => ({ [pool]: { Deposit: { amount: "shares", user: "sender" } } }));
   const hashes = Array.from({ length: 22 }, (_, i) => i.toString(16).padStart(64, "a"));
-  const activities = hashes.flatMap((hash, i) => [1, 4, 7].map(event_index => ({ address: pool, event_name: "Deposit", attributes: { sender: route.tokenRouter, shares: "100" },
+  const activities = hashes.flatMap((hash, i) => [1, 4, 7].map(event_index => ({ id: i * 10 + event_index, address: pool, event_name: "Deposit", attributes: { sender: route.tokenRouter, shares: "100" },
     event_index, transaction_hash: hash, transaction_sender: alice, block_number: String(100 + i), block_timestamp: "2026-01-01T00:00:00Z" })));
   const completions = hashes.flatMap((hash, i) => [alice, i % 2 ? route.nativeBridge : route.externalAssetBridge, bob].map((caller, index) => ({ transaction_hash: hash, event_index: 2 + 3 * index, attributes: { caller } })));
-  activities.push({ ...activities[0], event_index: 10 }); // No following route: do not reuse the last caller.
-  activities.push({ ...activities[0], event_index: 11, attributes: { sender: alice, shares: "100" } });
+  activities.push({ ...activities[0], id: 1000, event_index: 10 }); // No following route: do not reuse the last caller.
+  activities.push({ ...activities[0], id: 1001, event_index: 11, attributes: { sender: alice, shares: "100" } });
   let unavailable = false;
   const calls: any[] = [];
   t.mock.method(cirrus, "get", async (_path: string, options: any) => {
     const params = options.params;
+    if (params.select === "id") return [{ id: 2000 }];
     if (params.event_name !== "eq.RouteExecuted") return activities;
     calls.push(params);
     assert.equal(params.address, `eq.${route.tokenRouter}`);

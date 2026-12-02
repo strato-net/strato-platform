@@ -268,6 +268,8 @@ slipstreamQueryText sqlTypeText CreateTable{..} = T.concat $
     _ -> [])
 slipstreamQueryText _ CreateView{..} =
   let baseColumnSet = Set.fromList $ sourceTableColumns ++ contractTableColumns ++ codeTableColumns
+      sqlName = wrapEscapeDouble
+      sqlLiteral = wrapEscapeSingleQ
       mappingKeyCount = length . concatMap fst $ filter ((== "key") . snd) viewColumns
       mappingKeyName i = if i == 1 then "key" else "key" <> T.pack (show (i :: Int))
       -- Array fields of struct values are stored as separate rows in the source
@@ -283,30 +285,30 @@ slipstreamQueryText _ CreateView{..} =
          in T.concat $
               [ "CASE WHEN jsonb_typeof(s."
               , wrapEscapeDouble dataColumn
-              , "->'"
-              , c
-              , "') = 'object' THEN jsonb_obj_to_array(s."
+              , "->"
+              , sqlLiteral c
+              , ") = 'object' THEN jsonb_obj_to_array(s."
               , wrapEscapeDouble dataColumn
-              , "->'"
-              , c
-              , "') ELSE COALESCE((SELECT jsonb_agg(e.\"value\" ORDER BY (e.\"key\"->>'"
-              , idxKey
-              , "')::numeric) FROM "
+              , "->"
+              , sqlLiteral c
+              , ") ELSE COALESCE((SELECT jsonb_agg(e.\"value\" ORDER BY (e.\"key\"->>"
+              , sqlLiteral idxKey
+              , ")::numeric) FROM "
               , tableNameToDoubleQuoteText sourceTableName
               , " e WHERE e.address = s.address AND e.collection_name = s.collection_name"
               ]
-           ++ [ T.concat [" AND e.\"key\"->>'", k, "_hex' = s.\"key\"->>'", k, "_hex'"]
+           ++ [ T.concat [" AND e.\"key\"->>", sqlLiteral (k <> "_hex"), " = s.\"key\"->>", sqlLiteral (k <> "_hex")]
               | k <- mappingKeyName <$> [1 .. mappingKeyCount]
               ]
-           ++ [ " AND e.\"key\"->>'"
-              , fieldKey
-              , "' = '"
-              , c
-              , "' AND jsonb_exists(e.\"key\", '"
-              , idxKey
-              , "') AND NOT jsonb_exists(e.\"key\", '"
-              , deeperKey
-              , "')), '[]'::jsonb) END"
+           ++ [ " AND e.\"key\"->>"
+              , sqlLiteral fieldKey
+              , " = "
+              , sqlLiteral c
+              , " AND jsonb_exists(e.\"key\", "
+              , sqlLiteral idxKey
+              , ") AND NOT jsonb_exists(e.\"key\", "
+              , sqlLiteral deeperKey
+              , ")), '[]'::jsonb) END"
               ]
       -- The view is handed to slipstream_upsert_view rather than dropped and
       -- recreated here: DROP VIEW ... CASCADE takes every fkey function touching
@@ -314,64 +316,64 @@ slipstreamQueryText _ CreateView{..} =
       -- this code collection and so would never be recreated (#5665).
       upsertView body = T.concat
         [ "CALL slipstream_upsert_view("
-        , wrapEscapeSingle $ tableNameToTextPostgres viewName
+        , sqlLiteral $ tableNameToTextPostgres viewName
         , ", "
-        , wrapEscapeSingle body
+        , dollarQuote body
         , ");\n"
         ]
    in upsertView . T.concat $
         [ "SELECT "
         , T.intercalate ", " $
-            (("s." <>) <$> sourceTableColumns)
-         ++ (("x." <>) <$> codeTableColumns)
-         ++ (("c." <>) <$> contractTableColumns)
+            (("s." <>) . sqlName <$> sourceTableColumns)
+         ++ (("x." <>) . sqlName <$> codeTableColumns)
+         ++ (("c." <>) . sqlName <$> contractTableColumns)
          ++ concatMap (\(cols', dataColumn) -> (\(c, t) -> T.concat
             [ "CASE WHEN jsonb_exists(s."
             , wrapEscapeDouble dataColumn
-            , ", '"
-            , c
-            , "') "
+            , ", "
+            , sqlLiteral c
+            , ") "
             , case t of
                 SqlDecimal -> T.concat
                   [ "AND (s."
                   , wrapEscapeDouble dataColumn
-                  , "->>'"
-                  , c
-                  , "') ~ '^\\s*-{0,1}\\d+(\\.\\d*){0,1}\\s*$' "
+                  , "->>"
+                  , sqlLiteral c
+                  , ") ~ '^\\s*-{0,1}\\d+(\\.\\d*){0,1}\\s*$' "
                   ]
                 SqlBool -> T.concat
                   [ "AND jsonb_typeof(s."
                   , wrapEscapeDouble dataColumn
-                  , "->'"
-                  , c
-                  , "') = 'string' "
+                  , "->"
+                  , sqlLiteral c
+                  , ") = 'string' "
                   ]
                 _ -> ""
             , case t of
                 SqlBytesKey -> T.concat
-                  [ "THEN s.", wrapEscapeDouble dataColumn, "->>'", c, "_hex' ELSE NULL::text" ]
+                  [ "THEN s.", wrapEscapeDouble dataColumn, "->>", sqlLiteral (c <> "_hex"), " ELSE NULL::text" ]
                 SqlJsonbArray -> T.concat
                   [ "THEN jsonb_obj_to_array(s."
                   , wrapEscapeDouble dataColumn
-                  , "->'"
-                  , c
-                  , "')"
+                  , "->"
+                  , sqlLiteral c
+                  , ")"
                   , " ELSE '[]'::jsonb"
                   ]
                 SqlJsonb -> T.concat
                   [ "THEN (s."
                   , wrapEscapeDouble dataColumn
-                  , "->'"
-                  , c
-                  , "')"
+                  , "->"
+                  , sqlLiteral c
+                  , ")"
                   , " ELSE to_jsonb(''::text)"
                   ]
                 _ -> T.concat
                   [ "THEN (s."
                   , wrapEscapeDouble dataColumn
-                  , "->>'"
-                  , c
-                  , "')"
+                  , "->>"
+                  , sqlLiteral c
+                  , ")"
                   , case t of
                       SqlDecimal -> "::numeric"
                       SqlBool -> " = 'true'"
@@ -391,29 +393,29 @@ slipstreamQueryText _ CreateView{..} =
             (<> T.concat [") AS ", wrapEscapeDouble dataColumn])
             . ("jsonb_build_object(" <>)
             . T.intercalate ", " $ concatMap (\(c, t) ->
-            [ wrapEscapeSingle $ if c `Set.member` baseColumnSet then "arg_" <> c else c
+            [ sqlLiteral $ if c `Set.member` baseColumnSet then "arg_" <> c else c
             , case t of
                 SqlJsonbArray -> arrayFieldColumn dataColumn c
                 _ -> T.concat
                   [ "to_jsonb(CASE WHEN jsonb_exists(s."
                   , wrapEscapeDouble dataColumn
-                  , ", '"
-                  , c
-                  , "') "
+                  , ", "
+                  , sqlLiteral c
+                  , ") "
                   , case t of
                       SqlJsonb -> T.concat
                         [ "THEN (s."
                         , wrapEscapeDouble dataColumn
-                        , "->'"
-                        , c
-                        , "')"
+                        , "->"
+                        , sqlLiteral c
+                        , ")"
                         ]
                       _ -> T.concat
                         [ "THEN (s."
                         , wrapEscapeDouble dataColumn
-                        , "->>'"
-                        , c
-                        , "')"
+                        , "->>"
+                        , sqlLiteral c
+                        , ")"
                         ]
                   , case t of
                       SqlBool -> "::text = 'true'"
@@ -433,23 +435,23 @@ slipstreamQueryText _ CreateView{..} =
         , " FROM "
         , tableNameToDoubleQuoteText sourceTableName
         , " s INNER JOIN "
-        , tableNameToText contractTableName
+        , tableNameToDoubleQuoteText contractTableName
         , " c ON s.address = c.address INNER JOIN "
-        , tableNameToText codeTableName
-        , " x ON c.code_hash = x.code_hash WHERE x.creator = '"
-        , tableNameCreator viewName
+        , tableNameToDoubleQuoteText codeTableName
+        , " x ON c.code_hash = x.code_hash WHERE x.creator = "
+        , sqlLiteral $ tableNameCreator viewName
         -- Derived contracts are looked up in the inheritance table rather than
         -- listed here, so that registering a code collection holding only some of
         -- a contract's children cannot shrink the view (#5665). The ARRAY subquery
         -- is an uncorrelated InitPlan, evaluated once per query.
-        , "' AND c.contract_name = ANY (ARRAY(SELECT i.child FROM "
+        , " AND c.contract_name = ANY (ARRAY(SELECT i.child FROM "
         , tableNameToDoubleQuoteText inheritanceTableName
         , " i WHERE i.creator = "
-        , wrapEscapeSingle $ tableNameCreator viewName
+        , sqlLiteral $ tableNameCreator viewName
         , " AND i.parent = "
-        , wrapEscapeSingle $ tableNameContractName viewName
+        , sqlLiteral $ tableNameContractName viewName
         , ") || "
-        , wrapEscapeSingle $ tableNameContractName viewName
+        , sqlLiteral $ tableNameContractName viewName
         , "::text)"
         , T.concat $ (\(cols, mOp, val) -> T.concat
             [ " AND "
@@ -503,55 +505,64 @@ slipstreamQueryText _ InsertTable{..} = T.concat $
         ";"
       ])
 slipstreamQueryText _ InsertDelegatecall{} = ""
+-- A field's contract type can change between code collections, and CREATE OR
+-- REPLACE cannot change a function's return type, so the old function is dropped.
 slipstreamQueryText _ (CreateFkeyFunction ForeignKeyInfo{..}) = T.concat
-  [ "CREATE OR REPLACE FUNCTION \""
-  , fkiFunctionName
-  , "\"(\n  lp "
+  [ "DROP FUNCTION IF EXISTS "
+  , textToDoubleQuoteText fkiFunctionName
+  , "("
+  , tableNameToDoubleQuoteText fkiSourceTableName
+  , ");\n\n"
+  , "CREATE FUNCTION "
+  , textToDoubleQuoteText fkiFunctionName
+  , "(\n  lp "
   , tableNameToDoubleQuoteText fkiSourceTableName
   , "\n) RETURNS SETOF "
   , tableNameToDoubleQuoteText fkiDestTableName
   , "\n"
   , if fkiOneToMany then "" else "ROWS 1\n"
-  , "LANGUAGE sql STABLE AS $$\n"
-  , "  SELECT v.*\n  FROM "
-  , tableNameToDoubleQuoteText fkiDestTableName
-  , " AS v\n"
-  , case fkiColumnType of
-      SqlJsonb -> T.concat
-        [ "  WHERE v.address = COALESCE(\n"
-        , "    (lp).\""
-        , fkiColumnName
-        , "\"->>'address',\n"
-        , "    CASE WHEN jsonb_typeof((lp).\""
-        , fkiColumnName
-        , "\") = 'string'\n"
-        , "         THEN btrim((lp).\""
-        , fkiColumnName
-        , "\"::text, '\"')\n"
-        , "    END\n"
-        , "  )\n"
-        ]
-      _ -> T.concat
-        [ "  WHERE v.address = COALESCE(\n"
-        , "    (lp).\""
-        , fkiColumnName
-        , "\"::text,\n"
-        , "    (lp).\""
-        , fkiColumnName
-        , "\"\n"
-        , "  )\n"
-        ]
-  , if fkiOneToMany then "" else "  LIMIT 1"
-  , ";\n"
-  , "$$;\n\n"
-  , "GRANT EXECUTE ON FUNCTION \""
-  , fkiFunctionName
-  , "\"(\n  "
+  , "LANGUAGE sql STABLE AS "
+  , dollarQuote $ T.concat
+      [ "\n  SELECT v.*\n  FROM "
+      , tableNameToDoubleQuoteText fkiDestTableName
+      , " AS v\n"
+      , case fkiColumnType of
+          SqlJsonb -> T.concat
+            [ "  WHERE v.address = COALESCE(\n"
+            , "    (lp)."
+            , textToDoubleQuoteText fkiColumnName
+            , "->>'address',\n"
+            , "    CASE WHEN jsonb_typeof((lp)."
+            , textToDoubleQuoteText fkiColumnName
+            , ") = 'string'\n"
+            , "         THEN btrim((lp)."
+            , textToDoubleQuoteText fkiColumnName
+            , "::text, '\"')\n"
+            , "    END\n"
+            , "  )\n"
+            ]
+          _ -> T.concat
+            [ "  WHERE v.address = COALESCE(\n"
+            , "    (lp)."
+            , textToDoubleQuoteText fkiColumnName
+            , "::text,\n"
+            , "    (lp)."
+            , textToDoubleQuoteText fkiColumnName
+            , "\n"
+            , "  )\n"
+            ]
+      , if fkiOneToMany then "" else "  LIMIT 1"
+      , ";\n"
+      ]
+  , ";\n\n"
+  , "GRANT EXECUTE ON FUNCTION "
+  , textToDoubleQuoteText fkiFunctionName
+  , "(\n  "
   , tableNameToDoubleQuoteText fkiSourceTableName
-  , "\n) TO postgres;\n\n"
+  , "\n) TO CURRENT_USER;\n\n"
   , "GRANT SELECT ON "
   , tableNameToDoubleQuoteText fkiDestTableName
-  , " TO postgres;"
+  , " TO CURRENT_USER;"
   ]
 slipstreamQueryText _ (RefreshMaterializedView _tableName) = T.concat []
   -- [ "REFRESH MATERIALIZED VIEW CONCURRENTLY "
@@ -603,7 +614,7 @@ tableUpsert :: [Text] -> Text
 tableUpsert = csv . map go
   where
     go x =
-      let y = wrapDoubleQuotes $ escapeQuotes x
+      let y = wrapEscapeDouble x
        in wrap1 y " = excluded."
 
 dedupC :: (MonadLogger m, Ord a) => ConduitM a a m ()
@@ -723,7 +734,7 @@ createCollectionTable (creator, n) c cc (collectionName, keyTypes, valueType) = 
     [(keyNames, "key")]
     (maybe [] (\s -> [(s, "value")]) mStructVal)
     (["address", "collection_name"] ++ (fst <$> keyNames))
-    [ ([Right "collection_name"], Nothing, wrapEscapeSingle $ tableNameCollectionName tableName)
+    [ ([Right "collection_name"], Nothing, wrapEscapeSingleQ $ tableNameCollectionName tableName)
     , ([Right "value"], Just "IS", "NOT NULL")
     , ([Right "value", Left "::text"], Just "NOT IN", "('\"\"', '0', 'false')")
     , ([Left "jsonb_typeof(", Right "value", Left ")"], Just "IS", "NOT NULL")
@@ -768,8 +779,8 @@ createEventArrayTable (creator, n, e) cc (arr, arrType) = do
     [(keyNames, "key")]
     []
     (["address", "block_hash", "event_index", "collection_name"] ++ (fst <$> keyNames))
-    [ ([Right "event_name"], Nothing, wrapEscapeSingle $ tableNameEventName tableName)
-    , ([Right "collection_name"], Nothing, wrapEscapeSingle $ tableNameCollectionName tableName)
+    [ ([Right "event_name"], Nothing, wrapEscapeSingleQ $ tableNameEventName tableName)
+    , ([Right "collection_name"], Nothing, wrapEscapeSingleQ $ tableNameCollectionName tableName)
     ]
     Nothing
   pure $ case getTableColumnAndType False cc [("value", arrType)] of
@@ -1039,7 +1050,7 @@ createEventTable ::
 createEventTable (creator, n) evName ev cc = do
   $logInfoS "createEventTable" . T.pack $ show ev
   let (crtr, cname) = constructTableNameParameters creator n
-      evNameText = escapeQuotes $ labelToText evName
+      evNameText = labelToText evName
       eventTable = EventTableName crtr cname evNameText
       isEvent = True
       evLogToPair (EventLog n' _ t') = (n', t')
@@ -1060,11 +1071,11 @@ createEventTable (creator, n) evName ev cc = do
             [(cols', "attributes")]
             []
             ["address", "block_hash", "event_index"]
-            [([Right "event_name"], Nothing, wrapEscapeSingle $ tableNameEventName tableName')]
+            [([Right "event_name"], Nothing, wrapEscapeSingleQ $ tableNameEventName tableName')]
             (Just $ ["s.address", "s.block_hash", "s.event_index", "x.creator", "c.contract_name"])
     ) <$> [False] -- , (True, tableNameToText tableName)]
   arrayFkeys <- forM arrayNamesAndTypes $
-    createEventArrayTable (crtr, cname, escapeQuotes $ labelToText evName) cc
+    createEventArrayTable (crtr, cname, evNameText) cc
   let addressFK = ForeignKeyInfo (tableNameToText $ indexTableName creator n) eventTable (indexTableName creator n) False "address" SqlText
   let o2mFK = ForeignKeyInfo (tableNameToText eventTable) (indexTableName creator n) eventTable True "address" SqlText
   pure . ([addressFK, o2mFK] ++) $ fcols ++ catMaybes arrayFkeys
@@ -1098,7 +1109,7 @@ aggEventToCollectionRow ae ev arrayName (index, value) =
 
 getArraysFromEvents :: [(Text, SVMValue.Value)] -> (Text, [(Value, Value)])
 getArraysFromEvents evArgs = do
-  let li = [(name, SVMValue.renderValue v) | (name, v@(SVMValue.SArray _)) <- evArgs]
+  let li = [(name, SVMValue.renderValue v) | (name, v@(SVMValue.SArray _ _)) <- evArgs]
   case li of
     [] -> ("", [])
     (arrayName, arrayStr):_ ->
@@ -1377,9 +1388,11 @@ initialSlipstreamQueries =
       []
   , RawSQL backfillInheritanceSQL
   , RawSQL genericBaseTableIndexesSQL
+  , RawSQL eventStatisticsAnalyzeSQL
   , RawSQL "DROP INDEX IF EXISTS mapping_idx, storage_status_address_idx;"
   , RawSQL jsonbMergeDeepSQL
   , RawSQL jsonbObjToArraySQL
+  , RawSQL postgrestPreRequestSQL
   , RawSQL upsertViewSQL
   , CreateFkeyFunction $ ForeignKeyInfo "storage" (indexTableName "" "event") (indexTableName "" "storage") False "address" SqlText
   , CreateFkeyFunction $ ForeignKeyInfo "event" (indexTableName "" "storage") (indexTableName "" "event") True "address" SqlText
@@ -1444,6 +1457,95 @@ genericBaseTableIndexesSQL = T.unlines
   , ""
   , "CREATE INDEX IF NOT EXISTS event_block_number_idx"
   , "  ON event ((block_number::numeric), event_index);"
+  , ""
+    -- Lookups by transaction hash and by an address in any of its roles
+    -- (sender, emitting contract, or the to/from/recipient/stratoRecipient
+    -- attribute). Without these each one scans the whole table; a crawler
+    -- fanning them out through the explorer filled the PostgREST pool and
+    -- took an RPC node down on 2026-11-01. The attribute indexes are hash,
+    -- not btree: an attribute holds whatever the contract emitted, and a
+    -- btree entry over about 2.7 kB fails the INSERT (SQLSTATE 54000), which
+    -- would stop ingestion; only equality is needed. They are partial to
+    -- skip the rows without the attribute. The planner cannot use a partial
+    -- index's statistics for the 6-way OR the explorer sends, so the
+    -- extended statistics on the same expressions are what let it estimate
+    -- that query and pick the bitmap plan over a walk of event_timestamp_idx.
+  , "CREATE INDEX IF NOT EXISTS event_transaction_hash_idx"
+  , "  ON event (transaction_hash);"
+  , ""
+  , "CREATE INDEX IF NOT EXISTS event_transaction_sender_idx"
+  , "  ON event (transaction_sender);"
+  , ""
+  , "CREATE INDEX IF NOT EXISTS event_attr_to_hash_idx"
+  , "  ON event USING hash ((attributes->>'to'))"
+  , "  WHERE (attributes->>'to') IS NOT NULL;"
+  , ""
+  , "CREATE INDEX IF NOT EXISTS event_attr_from_hash_idx"
+  , "  ON event USING hash ((attributes->>'from'))"
+  , "  WHERE (attributes->>'from') IS NOT NULL;"
+  , ""
+  , "CREATE INDEX IF NOT EXISTS event_attr_recipient_hash_idx"
+  , "  ON event USING hash ((attributes->>'recipient'))"
+  , "  WHERE (attributes->>'recipient') IS NOT NULL;"
+  , ""
+  , "CREATE INDEX IF NOT EXISTS event_attr_strato_recipient_hash_idx"
+  , "  ON event USING hash ((attributes->>'stratoRecipient'))"
+  , "  WHERE (attributes->>'stratoRecipient') IS NOT NULL;"
+  , ""
+    -- The btree versions of the four, created by hand on the mainnet rpc
+    -- nodes before this code existed.
+  , "DROP INDEX IF EXISTS event_attr_to_idx, event_attr_from_idx,"
+  , "  event_attr_recipient_idx, event_attr_strato_recipient_idx;"
+  , ""
+  , "CREATE STATISTICS IF NOT EXISTS event_attr_to_stats"
+  , "  ON (attributes->>'to') FROM event;"
+  , ""
+  , "CREATE STATISTICS IF NOT EXISTS event_attr_from_stats"
+  , "  ON (attributes->>'from') FROM event;"
+  , ""
+  , "CREATE STATISTICS IF NOT EXISTS event_attr_recipient_stats"
+  , "  ON (attributes->>'recipient') FROM event;"
+  , ""
+  , "CREATE STATISTICS IF NOT EXISTS event_attr_strato_recipient_stats"
+  , "  ON (attributes->>'stratoRecipient') FROM event;"
+  ]
+
+-- CREATE STATISTICS only defines the statistics above: they hold no data
+-- until event is analysed, and autoanalyze waits for a tenth of the table to
+-- change. Until then the planner assumes that an attribute value matches 0.5%
+-- of the rows and walks event_timestamp_idx instead of using the hash
+-- indexes. The check keeps later startups from sampling the table again; an
+-- empty table never fills them, and analysing it costs nothing. It must never
+-- stop slipstream from starting.
+eventStatisticsAnalyzeSQL :: Text
+eventStatisticsAnalyzeSQL = T.unlines
+  [ "DO $fn$"
+  , "BEGIN"
+  , "  IF EXISTS (SELECT 1 FROM pg_stats_ext_exprs"
+  , "              WHERE schemaname = current_schema() AND tablename = 'event' AND n_distinct IS NULL) THEN"
+  , "    ANALYZE event;"
+  , "  END IF;"
+  , "EXCEPTION WHEN OTHERS THEN"
+  , "  RAISE WARNING 'event statistics not collected: %', SQLERRM;"
+  , "END;"
+  , "$fn$;"
+  ]
+
+-- PostgREST runs this inside every request's transaction (db-pre-request in
+-- postgrest-packager) to cap the request's statements. It lives here rather
+-- than in the PostgREST image because slipstream always writes to the
+-- primary, while an API node's PostgREST may read a replica, where any DDL
+-- is refused. The limit comes from the strato.postgrest_statement_timeout
+-- setting PostgREST carries on its connections (POSTGREST_STATEMENT_TIMEOUT),
+-- so each PostgREST keeps its own value; set_config's third argument scopes
+-- it to the transaction, so the indexer's sessions are never affected.
+postgrestPreRequestSQL :: Text
+postgrestPreRequestSQL = T.unlines
+  [ "CREATE OR REPLACE FUNCTION postgrest_pre_request() RETURNS void AS $fn$"
+  , "  SELECT set_config('statement_timeout',"
+  , "    coalesce(nullif(current_setting('strato.postgrest_statement_timeout', true), ''), '60s'),"
+  , "    true);"
+  , "$fn$ LANGUAGE sql;"
   ]
 
 jsonbMergeDeepSQL :: Text

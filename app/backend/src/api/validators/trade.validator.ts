@@ -1,4 +1,4 @@
-import Joi from "@hapi/joi";
+import Joi from "joi";
 import { StratoError } from "../../errors";
 import {
   validateAddressField,

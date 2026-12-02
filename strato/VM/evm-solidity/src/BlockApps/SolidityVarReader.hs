@@ -117,7 +117,7 @@ svmValueToSolidityValues svmVal mReturnTypes =
       _ -> [svmToSol svmVal]
 
 svmToSol :: SVM.Value -> SolidityValue
-svmToSol (SVM.SInteger n) = SolidityValueAsString $ Text.pack $ show n
+svmToSol (SVM.SIntegral n) = SolidityValueAsString $ Text.pack $ show n
 svmToSol (SVM.SBool b) = SolidityBool b
 svmToSol (SVM.SString s) = SolidityValueAsString $ Text.pack s
 svmToSol (SVM.SAddress a _) = SolidityValueAsString $ Text.pack $ printf "%040x" (fromIntegral ((\(Address x) -> x) a) :: Integer)
@@ -125,7 +125,7 @@ svmToSol (SVM.SDecimal d) = SolidityValueAsString $ Text.pack $ show d
 svmToSol (SVM.SEnumVal _ _ vi) = SolidityValueAsString $ Text.pack $ show vi
 svmToSol (SVM.SContract _ a) = SolidityValueAsString $ Text.pack $ show a
 svmToSol (SVM.SBytes bs) = SolidityValueAsString $ Text.pack $ BC.unpack $ B16.encode bs
-svmToSol (SVM.SArray items) = SolidityArray $ map (svmToSol . SVM.getConst) (V.toList items)
+svmToSol (SVM.SArray _ items) = SolidityArray $ map (svmToSol . SVM.getConst) (V.toList items)
 svmToSol (SVM.STuple items) = SolidityArray $ map (svmToSol . SVM.getConst) (V.toList items)
 svmToSol (SVM.SStruct _ vs) = SolidityObject $ map (\(k,v) -> (labelToText k, svmToSol (SVM.getConst v))) (Map.toList vs)
 svmToSol SVM.SNULL = SolidityValueAsString "0"

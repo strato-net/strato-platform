@@ -38,6 +38,7 @@ import Blockchain.Stream.VMEvent
 import Control.Monad.Composable.StateDB (TrieNode)
 import qualified Data.DList as DL
 import Data.Map (Map)
+import Data.Time.Clock (UTCTime)
 
 type VmInEvent = VmTask
 
@@ -84,6 +85,8 @@ data BlockVerificationFailureDetails
   | UnclesMismatch           (BlockDelta Keccak256)
   | UnexpectedBlockNumber    (BlockDelta Integer)
   | ReceiptsRootMismatch     (BlockDelta StateRoot)
+  -- | The block's timestamp precedes its parent's (@_derived@ is the parent's)
+  | TimestampBeforeParent    (BlockDelta UTCTime)
   deriving (Eq, Show)
 
 data BlockVerificationFailure = BlockVerificationFailure
@@ -103,6 +106,8 @@ data VmOutEvent
   | OutGetMPNodes [StateRoot]
   | OutMPNodesResponse TXOrigin [TrieNode]
   | OutPreprepareResponse PreprepareDecision
+  -- | The pool holds work the block at this height can take.
+  | OutPoolHasWork Integer
 
 data VmOutEventBatch = OutBatch
   { outVMEvents :: DL.DList [VMEvent],
@@ -145,3 +150,5 @@ insertOutBatch e b = case e of
   OutGetMPNodes srs -> b {outGetMPNodes = outGetMPNodes b `DL.snoc` srs}
   OutMPNodesResponse o nds -> b {outMPNodesResponses = outMPNodesResponses b `DL.snoc` (o, nds)}
   OutPreprepareResponse p -> b {outPreprepareResponses = outPreprepareResponses b `DL.snoc` p}
+  -- emitted straight to the sequencer, never batched
+  OutPoolHasWork _ -> b

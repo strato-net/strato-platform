@@ -25,10 +25,12 @@ module Blockchain.BlockChain
   )
 where
 
+import Control.Exception (displayException)
 import BlockApps.Logging
 import BlockApps.Solidity.ABI (decodeABIArgs, valueToArgText, funcArgTypes)
 import qualified Blockchain.Bagger as Bagger
 import Blockchain.Bagger.Transactions
+import Blockchain.DB.SolidStorageDB (HasSolidStorageDB)
 import qualified Blockchain.DB.AddressStateDB as NoCache
 import qualified Blockchain.DB.BlockSummaryDB as BSDB
 import Blockchain.DB.CodeDB ()
@@ -51,7 +53,8 @@ import Blockchain.Data.TransactionResultStatus
 import qualified Control.Monad.Composable.StateDB as MP
 import Blockchain.DB.StateDB
 import Blockchain.Event
-import Blockchain.Forks (isReceiptsRootForkActive, isReplayProtectionForkActive)
+import Blockchain.Forks (isFeeConsensusDeltaForkActive, isReceiptsRootForkActive, isReplayProtectionForkActive, isStratoGasForkActive)
+import Blockchain.HistoricalOutOfGas (isHistoricalOutOfGasTx)
 import qualified Blockchain.Verification as V
 import Blockchain.JsonRpcCommand (resolveFunction)
 import Blockchain.Model.WrappedBlock
@@ -71,7 +74,7 @@ import qualified Blockchain.Stream.Action as Action
 import Blockchain.Stream.VMEvent
 import Blockchain.TheDAOFork
 import Blockchain.Timing
-import Blockchain.VM.SolidException (SolidException(MissingCodeCollection, RevertError))
+import Blockchain.VM.SolidException (SolidException(MissingCodeCollection, RevertError, TooMuchGas))
 import Blockchain.VMContext
 import Blockchain.VMOut
 import Blockchain.Wiring ()
@@ -79,7 +82,7 @@ import Control.Monad.Composable.StateDB (tickNodeDB)
 import Blockchain.VMMetrics
 import Blockchain.Blockstanbul.Model.Authentication
 import Blockchain.VMOptions
-import Blockchain.EthConf (ethConf, networkConfig, contractsConfig, nativeTokenAddress, vmConfig)
+import Blockchain.EthConf (ethConf, networkConfig, nativeTokenAt, vmConfig)
 import qualified Blockchain.EthConf.Model as Conf
 import Blockchain.Verifier
 import Control.Monad.IO.Class (MonadIO, liftIO)
@@ -255,16 +258,19 @@ addBlock b@OutputBlock {obBlockData = bd, obReceiptTransactions = otxs} =
 
 -- TODO: If we add more verifications, refactor tuple into a proper data type
 verifyBlock ::
-  (HasStateDB m, MonadIO m) =>
+  (HasStateDB m, HasSolidStorageDB m, MonadLogger m, MonadIO m) =>
   Block ->
   ([TxRunResult], Maybe MP.StateRoot) ->
   BlockSummary ->
   m [BlockVerificationFailureDetails]
 verifyBlock b@Block{blockBlockData = bh} (trrs, derivedSR) parentBSum = do
   validity <- checkValidity parentBSum b
-  let vDelt = getDeltasFromResults trrs
-      sDelt = getStakeDeltasFromResults trrs
-      blockSR = Just $ stateRoot bh
+  -- The same derivation the proposer used: from the fork, what governance's storage
+  -- holds once the block's transactions have run (the state this node is on now),
+  -- against the set and weights the header says were in force for the block.
+  (vDelt, sDelt) <-
+    blockConsensusDeltas (number bh) (S.fromList $ getBlockValidators bh) (M.fromList $ getBlockStakes bh) trrs
+  let blockSR = Just $ stateRoot bh
       bVd = toDelta (getBlockNewValidators bh) (getBlockRemovedValidators bh)
       bSd = M.fromList $ getBlockStakeUpdates bh
       srCheck =  if derivedSR == blockSR
@@ -431,18 +437,22 @@ addTransaction b remainingBlockGas t@OutputTx {otSigner = tAddr} proposer = do
   let bt = otBaseTx t
   let maxGas = fromIntegral (maxBound :: Int)
   acctNonce <- addressStateNonce <$> A.lookupWithDefault (Proxy @AddressState) tAddr
+  -- This block's quote: payBlockRewards froze it before any transaction ran.
+  quote <- if isStratoGasForkActive (number b) then quotedStratoFee else return 0
 
   let txSize = toInteger $ B.length $ BL.toStrict $ Bin.encode $ otBaseTx t
       sizeLimit = toInteger (Conf.txSizeLimit (networkConfig ethConf))
       expectedChainId = Conf.chainId $ networkConfig ethConf
       precheck
-        | isReplayProtectionForkActive (number b) && not (transactionChainIdValid expectedChainId bt) = Left $ TFIncorrectChainId expectedChainId t
+        | chainIdRequired (isReplayProtectionForkActive (number b)) bt && not (transactionChainIdValid expectedChainId bt) = Left $ TFIncorrectChainId expectedChainId t
+        | Just why <- envelopeRejection (isStratoGasForkActive (number b)) bt = Left $ TFInvalidEnvelope why t
+        | Just (q, bound) <- feeBoundRejection quote bt = Left $ TFFeeBoundExceeded q bound t
         | TD.gasLimit bt > min remainingBlockGas maxGas = Left $ TFBlockGasLimitExceeded (TD.gasLimit bt) remainingBlockGas t
         | not nonceValid = Left $ TFNonceMismatch (TD.nonce bt) acctNonce t
         | txSize >= sizeLimit = Left $ TFTXSizeLimitExceeded txSize sizeLimit t
         | otherwise = Right ()
 
-  let availableGas = 400_000
+  let availableGas = transactionGas
 
   case precheck of
     Left failure -> pure (Left failure)
@@ -450,10 +460,17 @@ addTransaction b remainingBlockGas t@OutputTx {otSigner = tAddr} proposer = do
       Left failure -> pure (Left failure)
       Right feeResult -> do
         let combineA f x y = liftA2 f x y <|> x <|> y
-            attachFeeResult er = er
+            -- the fee payment's validator and stake changes are this transaction's too
+            attachFeeDeltas
+              | isFeeConsensusDeltaForkActive (number b) = prependConsensusDeltas feeResult
+              | otherwise = id
+            attachFeeResult er = attachFeeDeltas er
               { erAction = combineA (\era ->
                     (actionData %~ (O.unionWithL (const $ flip mergeActionDataStorageDiffs) $ _actionData era))
                   . (events %~ (_events era Seq.><))
+                  -- The fee DELEGATECALL's record too, or Cirrus never learns the
+                  -- router's code ran at the payer and receipts cannot resolve FeePaid.
+                  . (delegatecalls %~ (_delegatecalls era Seq.><))
                 ) (erAction feeResult) $ erAction er
               , erTrace = erTrace feeResult ++ erTrace er
               , erLogs = erLogs feeResult ++ erLogs er
@@ -478,7 +495,13 @@ addTransaction b remainingBlockGas t@OutputTx {otSigner = tAddr} proposer = do
               P.incCounter txTypeCounter
 
               started <- liftIO Tr.nowNanos
-              execResults <- runCodeForTransaction b availableGas tAddr t proposer
+              -- ONE-OFF BACKWARDS-COMPATIBILITY HACK: a transaction that ran out of
+              -- gas under the original gas schedule is failed the same way here
+              -- without being executed. See Blockchain.HistoricalOutOfGas.
+              execResults <-
+                if isHistoricalOutOfGasTx (otHash t)
+                  then pure . solidvmErrorResults $ TooMuchGas 400_000 400_001
+                  else runCodeForTransaction b availableGas tAddr t proposer
               P.incCounter vmTxsProcessed
               liftIO $ recordExecuteSpan started b t (fromIntegral availableGas) execResults
 
@@ -513,7 +536,7 @@ recordExecuteSpan started b t availableGas er = do
           ++ maybe [] (\a -> [Tr.attrText "strato.contract_created" (T.pack (format a))]) (erNewContractAddress er)
       )
       []
-      (T.pack . show <$> erException er)
+      (T.pack . either displayException displayException <$> erException er)
 
 runCodeForTransaction ::
   (VMBase m) =>
@@ -528,7 +551,7 @@ runCodeForTransaction b availableGas tAddr t proposer =
    in case ut of
         TD.EthereumTX {TD.ethTo = Just toAddr, TD.value = val, TD.txData = callData}
           | B.null callData && val > 0 -> do
-            let nativeAddr = nativeTokenAddress (contractsConfig ethConf)
+            let nativeAddr = nativeTokenAt ethConf (number b)
                 recipientArg = T.pack $ "0x" ++ formatAddressWithoutColor toAddr
                 amountArg = T.pack $ show val
             $logInfoS "runCodeForTransaction" $ T.pack $
@@ -746,8 +769,8 @@ outputTransactionResult b hashFunction (TxRunResult ot@OutputTx {otHash = theHas
           Right r -> case erException r of
             Nothing -> (Success, "Success!", erRemainingTxGas r)
             Just ex ->
-              let fmt = either show show ex
-               in (Failure "Execution" Nothing (ExecutionFailure $ show ex) Nothing Nothing (Just fmt), fmt, 0)
+              let fmt = either displayException displayException ex
+               in (Failure "Execution" Nothing (ExecutionFailure fmt) Nothing Nothing (Just fmt), fmt, 0)
       gasUsed = fromInteger $ TD.gasLimit t - gasRemaining
       etherUsed = gasUsed
 

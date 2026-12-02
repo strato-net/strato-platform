@@ -35,6 +35,12 @@ local verify_opts = {
 local theme = ngx.var.arg_theme
 local auth_params = (theme == "dark" or theme == "light") and { theme = theme } or nil
 
+-- /login?signup=1 opens Keycloak's registration page instead of sign-in
+if ngx.var.arg_signup == "1" then
+  auth_params = auth_params or {}
+  auth_params.prompt = "create"
+end
+
 -- Honor a same-origin returnTo for the post-logout landing page. Lets the SMD
 -- return to /smd/ (logged-out/guest mode) instead of the app root. Validated to
 -- prevent open redirects / header injection. Falls back to the node root.
@@ -89,6 +95,7 @@ local wallet_auth_routes = {
 }
 
 local wallet_auth_route_prefixes = {
+  "/api/airdrop/",
   "/api/cdp/",
   "/api/earn/",
   "/api/lend/",
@@ -102,7 +109,8 @@ local wallet_auth_route_prefixes = {
   "/api/swap-pools/",
   "/api/tokens/",
   "/api/trade/",
-  "/api/user/admin/"
+  "/api/user/admin/",
+  "/api/vesting/"
 }
 
 local wallet_auth_methods = {
@@ -165,7 +173,7 @@ if ngx.req.get_headers()["Authorization"] then
 else
   -- Else - use the openidc authenticate flow
 
-  local authenticate_res, authenticate_err, authenticate_session
+  local authenticate_res, authenticate_err, _, authenticate_session
   -- Allow anonymous access:
   --   "true" -> only safe/read-only methods (GET/HEAD/OPTIONS)
   --   "all"  -> any method (for permissionless endpoints that don't sign server-side,

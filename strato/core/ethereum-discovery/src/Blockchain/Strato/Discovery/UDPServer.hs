@@ -11,6 +11,8 @@
 module Blockchain.Strato.Discovery.UDPServer
   ( runEthUDPServer,
     connectMe,
+    keepsHeldKey,
+    pongAnswers,
   )
 where
 
@@ -22,8 +24,11 @@ import           Blockchain.Strato.Discovery.P2PUtil
 import           Blockchain.Strato.Discovery.UDP
 import           Blockchain.Strato.Model.Address
 import           Blockchain.Strato.Model.Host
+import qualified Blockchain.Strato.Model.Secp256k1          as Secp256k1
+import           Blockchain.Strato.Model.Validator          (Validator (..))
 import           Control.Concurrent                       (threadDelay)
-import           Control.Monad                           (forM_, when, unless)
+import           Control.Exception                       (evaluate)
+import           Control.Monad                           (filterM, forM_, void, when, unless)
 import           Control.Monad.Catch
 import qualified Control.Monad.Change.Alter              as A
 import qualified Control.Monad.Change.Modify             as Mod
@@ -36,7 +41,8 @@ import qualified Data.ByteString.Char8                   as BC
 import           Data.Default                            (def)
 import           Data.Either.Combinators
 import           Data.Foldable                           (for_)
-import           Data.Maybe                              (catMaybes, fromMaybe)
+import           Data.IP                                 (IP)
+import           Data.Maybe                              (catMaybes, fromMaybe, isJust)
 import qualified Data.Text                               as T
 import           Data.Time.Clock.POSIX
 import           Network.Socket
@@ -110,36 +116,71 @@ addPeersIfNeeded minPeers = do
         let thePeer = bondedPeers !! peerNumber
         time <- liftIO $ round `fmap` getPOSIXTime
         randomBytes <- liftIO $ getEntropy 64
-        sendPacket thePeer $ FindNeighbors (NodeID randomBytes) (time + 50)
+        asked <- sendPacket thePeer $ FindNeighbors (NodeID randomBytes) (time + 50)
+        for_ asked $ \(ip, _) -> for_ (pPeerPubkey thePeer) $ noteAsked AskNeighbors ip . pointToBytes
         eErr <- disableUDPPeerForSeconds thePeer 10
         whenLeft eErr $ \err -> $logErrorS "addPeersIfNeeded" . T.pack $ "Unable to disable peer: " ++ show err
 
 attemptBond :: MonadDiscovery m => m ()
 attemptBond = do
+  -- This runs for every packet received, so a peer is pinged again only once
+  -- its last Ping has gone unanswered for the answer window.
+  unbondedPeers <- filterM (fmap not . maybe (pure False) (wasAsked AskPing) . pPeerIp) =<< getUnbondedPeers
+  forM_ unbondedPeers $ \p -> do
+    when (pPeerLastMsg p == T.pack "Ping") $ do
+      -- if we've pinged before w/o a response, wait longer before next ping
+      eErr <- lengthenPeerDisable' p
+      whenLeft eErr $ \err -> $logErrorS "handleValidPacket/attemptBond" . T.pack $ "Unable to disable peer: " ++ show err
+    pingPeer p
+
+-- | Ping the peer and note that its address was asked: only a Pong from that
+-- address answering this Ping bonds it (see 'pongAnswers').
+pingPeer :: MonadDiscovery m => PPeer -> m ()
+pingPeer p = do
   udpPort <- Mod.access (Mod.Proxy @UDPPort)
   tcpPort <- Mod.access (Mod.Proxy @TCPPort)
-  unbondedPeers <- getUnbondedPeers
-  unless (null unbondedPeers) . forM_ unbondedPeers $ \p -> do
-    time <- liftIO $ round `fmap` getPOSIXTime
-    mServerAddr <- A.select (A.Proxy @SockAddr) (Nothing :: Maybe Host, udpPort)
-    forM_ mServerAddr \serverAddr ->
-      case getHostAddress serverAddr of
-        Left err -> $logErrorS "attemptBond" $ T.pack . show $ err
-        Right hostAddress -> do
-          when (pPeerLastMsg p == T.pack "Ping") $ do
-            -- if we've pinged before w/o a response, wait longer before next ping
-            eErr <- lengthenPeerDisable' p
-            whenLeft eErr $ \err -> $logErrorS "handleValidPacket/attemptBond" . T.pack $ "Unable to disable peer: " ++ show err
-          sendPacket p $
-            Ping
-              4
-              (Endpoint hostAddress udpPort tcpPort)
-              ( Endpoint
-                  (stringToIAddr $ hostToString $ pPeerHost p)
-                  (UDPPort . fromIntegral $ pPeerUdpPort p)
-                  (TCPPort . fromIntegral $ pPeerTcpPort p)
-              )
-              (time + 50)
+  time <- liftIO $ round `fmap` getPOSIXTime
+  mServerAddr <- A.select (A.Proxy @SockAddr) (Nothing :: Maybe Host, udpPort)
+  forM_ mServerAddr \serverAddr ->
+    case getHostAddress serverAddr of
+      Left err -> $logErrorS "pingPeer" $ T.pack . show $ err
+      Right hostAddress -> do
+        pinged <- sendPacket p $
+          Ping
+            4
+            (Endpoint hostAddress udpPort tcpPort)
+            ( Endpoint
+                (stringToIAddr $ hostToString $ pPeerHost p)
+                (UDPPort . fromIntegral $ pPeerUdpPort p)
+                (TCPPort . fromIntegral $ pPeerTcpPort p)
+            )
+            (time + 50)
+        for_ pinged $ uncurry (noteAsked AskPing)
+
+-- | Whether a packet, signed with @key@, is taken at all. It must not have
+-- expired, which stops old packets being replayed, and a Pong or a Neighbors
+-- must answer a request this node sent that address: their source address can
+-- be forged, so unasked they would let anyone bond any address or fill the
+-- peer table. A Pong must answer the Ping ('pongAnswers'), and a Neighbors
+-- must be signed by the peer that was asked.
+acceptsPacket :: MonadDiscovery m => IP -> ECC.Point -> NodeDiscoveryPacket -> m Bool
+acceptsPacket ip key packet = do
+  now <- liftIO $ round `fmap` getPOSIXTime
+  if packetExpiration packet < now
+    then pure False
+    else case packet of
+      Pong _ echo _ _ -> (`pongAnswers` echo) <$> askedFor AskPing ip
+      Neighbors {} -> (== Just (pointToBytes key)) <$> askedFor AskNeighbors ip
+      _ -> pure True
+
+-- | Whether a Pong carrying @echo@ answers this node's last Ping to its
+-- address, whose hash is @pinged@ ('Nothing' when none went there within the
+-- answer window). It must echo that hash, which only a node that got the Ping
+-- knows, or carry the 4 that nodes from before the echo put in its place.
+-- Taking the 4 is what lets this node bond nodes not yet upgraded, and a
+-- forged Pong can carry it too: it is to go once every node echoes the hash.
+pongAnswers :: Maybe B.ByteString -> B.ByteString -> Bool
+pongAnswers pinged echo = isJust pinged && (pinged == Just echo || echo == B.singleton 4)
 
 udpHandshakeServer :: MonadDiscovery m => Int -> m ()
 udpHandshakeServer minPeers = do
@@ -157,7 +198,10 @@ udpHandshakeServer minPeers = do
       Left msgErr -> $logInfoS "udpHandshakeServer/handler" $ T.pack $ "Invalid message: " ++ show msgErr ++ " -- " ++ show msg
       Right (packet, otherPubKey, otherPort) -> do
         _ <- $logInfoS "udpHandshakeServer/handler" $ T.pack $ CL.cyan "receiving " ++ " (" ++ show addr ++ " " ++ BC.unpack (B.take 10 $ B16.encode $ pointToBytes otherPubKey) ++ "....) " ++ format packet
-        handleValidPacket addr otherPort packet otherPubKey
+        accepted <- acceptsPacket (addressIP addr) otherPubKey packet
+        if accepted
+          then handleValidPacket addr otherPort packet otherPubKey (packetHash msg)
+          else $logInfoS "udpHandshakeServer/handler" $ T.pack $ "Dropping an expired or unrequested packet from " ++ show addr
     argValidator :: B.ByteString -> SockAddr -> Either DiscoverException (NodeDiscoveryPacket, ECC.Point, UDPPort)
     argValidator msg sockAddr = do
       (packet, otherPubkey) <- dataToPacket msg
@@ -171,8 +215,9 @@ handleValidPacket ::
   UDPPort ->
   NodeDiscoveryPacket ->
   ECC.Point ->
+  B.ByteString ->
   m ()
-handleValidPacket addr otherUdpPort packet otherPubKey = case packet of
+handleValidPacket addr otherUdpPort packet otherPubKey receivedHash = case packet of
   Ping _ ep@(Endpoint _ _ otherTcpPort) _ _ -> do
     time <- liftIO $ round `fmap` getPOSIXTime
     mPeer <- getPeerByIP' ip
@@ -182,20 +227,25 @@ handleValidPacket addr otherUdpPort packet otherPubKey = case packet of
           addPeer' otherUdpPort otherTcpPort
           getPeerByIP' ip
         Just p' -> do
-          setPeerPubkey p' otherPubKey
-          updateUdpPort p' otherUdpPort
-          updateTcpPort p' otherTcpPort
-          return $ Just p'
+          -- A packet whose key the row refuses is not that peer's: nothing in it
+          -- (ports, bonding) is taken, and it gets no Pong.
+          adopted <- adoptPeerKey p' otherPubKey
+          if adopted
+            then do
+              updateUdpPort p' otherUdpPort
+              updateTcpPort p' otherTcpPort
+              return $ Just p'
+            else return Nothing
     case mPeer' of
       Nothing -> pure ()
       Just peer -> do
         let (UDPPort up') = otherUdpPort
         ownTcpPort <- Mod.access (Mod.Proxy @TCPPort)
-        sendPacket peer{pPeerUdpPort = up'} $ Pong ep 4 (time + 50) (Just ownTcpPort)
-        eErr' <- setPeerBondingState (pPeerHost peer) otherPubKey 2
-        whenLeft eErr' $ \err -> do
-          $logErrorS "handleValidPacket" . T.pack $ "Unable to set peer bonding state: " ++ show err
-          throwM err
+        void . sendPacket peer{pPeerUdpPort = up'} $ Pong ep receivedHash (time + 50) (Just ownTcpPort)
+        -- A Ping's source address can be forged, so a Ping alone does not bond
+        -- its sender: it is pinged back, and its Pong bonds it.
+        pinged <- wasAsked AskPing ip
+        unless (pPeerBondState peer == 2 || pinged) $ pingPeer peer{pPeerUdpPort = up'}
   Pong _ _ _ mOtherTcpPort -> do
     mPeer <- getPeerByIP' ip
     mPeer' <-
@@ -204,11 +254,13 @@ handleValidPacket addr otherUdpPort packet otherPubKey = case packet of
           addPeer' otherUdpPort (fromMaybe (TCPPort 30303) mOtherTcpPort)
           getPeerByIP' ip
         Just p' -> do
-          setPeerPubkey p' otherPubKey
-          for_ mOtherTcpPort $ updateTcpPort p'
-          return $ Just p'
+          adopted <- adoptPeerKey p' otherPubKey
+          if adopted
+            then do
+              for_ mOtherTcpPort $ updateTcpPort p'
+              return $ Just p'
+            else return Nothing
     for_ mPeer' $ \peer -> do
-      setPeerPubkey peer otherPubKey
       eErr <- resetPeerUdp peer
       whenLeft eErr $ \err -> $logErrorS "handleValidPacket/Pong" . T.pack $ "Unable to reset peer disable: " ++ show err
       eErr' <- setPeerBondingState (pPeerHost peer) otherPubKey 2
@@ -221,15 +273,19 @@ handleValidPacket addr otherUdpPort packet otherPubKey = case packet of
     peers <- getPeersClosestTo (20 :: Natural) targetPubkey otherPubKey
     let theNeighbors = catMaybes $ (\p -> Neighbor (mkEndpoint p) <$> mkNodeId p) <$> peers
         UDPPort udpPort' = otherUdpPort
-    sendPacket def{pPeerHost = host, pPeerIp = Just ip, pPeerUdpPort = udpPort'} $ Neighbors theNeighbors nextTime
+    void . sendPacket def{pPeerHost = host, pPeerIp = Just ip, pPeerUdpPort = udpPort'} $ Neighbors theNeighbors nextTime
     where
       mkEndpoint PPeer {..} = Endpoint (stringToIAddr $ hostToString pPeerHost) (UDPPort pPeerUdpPort) (TCPPort pPeerTcpPort)
       mkNodeId = fmap pointToNodeID . pPeerPubkey
   Neighbors neighbors _ -> do
-    let neighborIPs = (\(Neighbor (Endpoint addr' _ _) _) -> format addr') <$> neighbors
     thePeer <- getPeerByIP' ip
-    neighborsExist <- doPeersExist $ map read neighborIPs
-    if neighborsExist
+    -- Neighbors only ever adds peers this node has not heard of. Anyone can send
+    -- the packet, unasked, naming any IP with any node ID: if it could update a
+    -- known peer, one packet would swap a validator's key for a made-up one, and
+    -- the node would dial that validator with the wrong key until a restart.
+    -- A node ID that is no public key is skipped too: dialing it can only fail.
+    new <- filterM (\(Neighbor (Endpoint addr' _ _) nodeID) -> (isJust (nodeIdKey nodeID) &&) . not <$> doPeersExist [read $ format addr']) neighbors
+    if null new
       then do
         $logInfoS "handleValidPacket/Neighbors" . T.pack $ "Got duplicate neighbors from " ++ show addr ++ ", lengthening peer UDP disable." ++ "\n"
         case thePeer of
@@ -240,8 +296,8 @@ handleValidPacket addr otherUdpPort packet otherPubKey = case packet of
             eErr <- lengthenPeerDisable' thePeer'
             whenLeft eErr $ \err -> $logErrorS "handleValidPacket/Neighbors" . T.pack $ "Unable to disable peer: " ++ show err
       else do
-        forM_ neighbors $ \(Neighbor (Endpoint addr' (UDPPort udpPort) (TCPPort tcpPort)) nodeID) -> do
-          $logDebugS "handleValidPacket/Neighbors" . T.pack $ "Got new neighbors: " ++ show neighbors
+        forM_ new $ \(Neighbor (Endpoint addr' (UDPPort udpPort) (TCPPort tcpPort)) nodeID) -> do
+          $logDebugS "handleValidPacket/Neighbors" . T.pack $ "Got new neighbors: " ++ show new
           peer <- mkPeer (Just $ nodeIDToPoint nodeID) (Host $ T.pack $ format addr') Nothing (UDPPort udpPort) (TCPPort tcpPort)
           addPeer peer
         case thePeer of
@@ -255,6 +311,51 @@ handleValidPacket addr otherUdpPort packet otherPubKey = case packet of
     addPeer' udpPort tcpPort = do
       peer <- mkPeer (Just otherPubKey) host (Just ip) udpPort tcpPort
       addPeer peer
+
+-- | Store the key a peer signed a discovery packet with, unless the row holds a
+-- current validator's key and this one differs. A validator's key is its
+-- identity in the set, and a discovery packet proves only that its sender holds
+-- the key it signed with, not that it is the validator at that address: the
+-- source IP of a UDP packet can be forged.
+-- Whether the row now holds @key@: False when it kept the one it had.
+adoptPeerKey :: MonadDiscovery m => PPeer -> ECC.Point -> m Bool
+adoptPeerKey peer key
+  | pPeerPubkey peer == Just key = pure True
+  | otherwise = do
+      validators <- knownValidators
+      if keepsHeldKey validators (pPeerPubkey peer) key
+        then do
+          $logWarnS "adoptPeerKey" . T.pack $ "Keeping the key held for " ++ show (pPeerHost peer) ++ "; a packet signed with another key claimed it"
+          pure False
+        else True <$ setPeerPubkey peer key
+
+-- | Whether a peer row keeps the key it holds when a packet arrives signed with
+-- @key@: when the held key differs and is a current validator's, or the
+-- validator set could not be read (which is not an empty set). A row without a
+-- key, or holding one that is no public key, takes the new one.
+keepsHeldKey :: Maybe [Validator] -> Maybe ECC.Point -> ECC.Point -> Bool
+keepsHeldKey validators held key = case held of
+  Just h | h /= key, Just pub <- validKey h -> maybe True (Validator (fromPublicKey pub) `elem`) validators
+  _ -> False
+
+-- | The public key a point names, if it names one: discovery takes any 64 bytes
+-- as a node ID, and converting one that is off the curve throws.
+validKey :: ECC.Point -> Maybe Secp256k1.PublicKey
+validKey p@(ECC.Point _ _) = Secp256k1.importPublicKey $ B.cons 0x04 (pointToBytes p)
+validKey ECC.PointO = Nothing
+
+-- | The key a node ID names, if it names a valid one.
+nodeIdKey :: NodeID -> Maybe ECC.Point
+nodeIdKey nodeID@(NodeID bs)
+  | B.length bs == 64, Just _ <- validKey (nodeIDToPoint nodeID) = Just (nodeIDToPoint nodeID)
+  | otherwise = Nothing
+
+-- | The validators in force, or Nothing when they cannot be read (Redis down, or
+-- no best sequenced block yet).
+knownValidators :: MonadDiscovery m => m (Maybe [Validator])
+knownValidators =
+  (Mod.access (Mod.Proxy @[Validator]) >>= \vs -> liftIO (evaluate (length vs)) >> pure (Just vs))
+    `catch` \(_ :: SomeException) -> pure Nothing
 
 getAddrPort :: SockAddr -> Either DiscoverException PortNumber
 getAddrPort (SockAddrInet portNumber _) = Right portNumber

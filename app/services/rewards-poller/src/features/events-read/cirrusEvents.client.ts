@@ -10,10 +10,13 @@ import {
 } from "../../shared/types";
 import { logDebug, logInfo } from "../../infra/observability/logger";
 import { config } from "../../infra/config/runtimeConfig";
+import { CIRRUS_PAGE_SIZE } from "../../infra/config/constants";
 import { blockTrackingService } from "../../infra/state/blockTracking.repo";
 import {
   buildFilter,
   parseJson,
+  parseLastEventId,
+  readAllPages,
   sortEventsByBlock,
   ZERO_ADDRESS,
 } from "./eventRecord.mapper";
@@ -43,12 +46,37 @@ import { ROUTE_EVENT_PAGE_SIZE, ROUTE_EVENT_TRANSACTION_BATCH_SIZE } from "../..
 
 const STRATO_PREFIX = "BlockApps-";
 
+const getAllRows = <T = any>(
+  path: string,
+  params: Record<string, any>,
+  lastEventId: number
+): Promise<T[]> =>
+  readAllPages<T>(
+    (paging) => cirrus.get(path, { params: { ...params, ...paging } }),
+    CIRRUS_PAGE_SIZE,
+    lastEventId
+  );
+
+// The id of the newest event, where every event read of a cycle stops. The
+// event tables of single contracts are views of `event` and carry its ids.
+const getLastEventId = async (): Promise<number | undefined> => {
+  const data = await cirrus.get("/event", {
+    params: {
+      select: "id",
+      order: "block_timestamp.desc,id.desc",
+      limit: 1,
+    },
+  });
+  return parseLastEventId(data);
+};
+
 const queryRegularEvents = async (
   eventAddresses: string[],
   eventEventNames: string[],
   cursor: EventCursor,
   mapping: AttributeMapping,
-  validPairs: ValidEventPairs
+  validPairs: ValidEventPairs,
+  lastEventId: number
 ): Promise<ProtocolEvent[]> => {
   if (eventAddresses.length === 0 || eventEventNames.length === 0) {
     return [];
@@ -58,13 +86,12 @@ const queryRegularEvents = async (
     address: buildFilter(eventAddresses),
     event_name: buildFilter(eventEventNames),
     block_timestamp: `gte.${cursor.block_timestamp}`,
-    order: "id.asc",
     select:
-      "address,block_number,event_name,attributes,event_index,transaction_hash,transaction_sender,block_timestamp",
+      "id,address,block_number,event_name,attributes,event_index,transaction_hash,transaction_sender,block_timestamp",
   };
 
-  const data = await cirrus.get("/event", { params });
-  if (!Array.isArray(data) || !data.length) {
+  const data = await getAllRows<CirrusEvent>("/event", params, lastEventId);
+  if (!data.length) {
     return [];
   }
   const events = data as CirrusEvent[];
@@ -244,7 +271,8 @@ export const getEventQueryParams = async (): Promise<{
 export const getLPTokenTransferEvents = async (
   lpTokenAddresses: string[],
   lpEventNames: string[],
-  cursor: EventCursor
+  cursor: EventCursor,
+  lastEventId: number
 ): Promise<ProtocolEvent[]> => {
   if (lpTokenAddresses.length === 0 || lpEventNames.length === 0) {
     return [];
@@ -254,15 +282,16 @@ export const getLPTokenTransferEvents = async (
     address: buildFilter(lpTokenAddresses),
     or: `(from.eq.${ZERO_ADDRESS},to.eq.${ZERO_ADDRESS})`,
     block_timestamp: `gte.${cursor.block_timestamp}`,
-    order: "id.asc",
-    select: "address,block_number,value::text,event_index,transaction_sender,from,to,block_timestamp",
+    select: "id,address,block_number,value::text,event_index,transaction_sender,from,to,block_timestamp",
   };
 
-  const data = await cirrus.get(`/${STRATO_PREFIX}Token-Transfer`, {
+  const data = await getAllRows(
+    `/${STRATO_PREFIX}Token-Transfer`,
     params,
-  });
+    lastEventId
+  );
 
-  if (!Array.isArray(data) || !data.length) {
+  if (!data.length) {
     return [];
   }
 
@@ -303,7 +332,8 @@ export const getLPTokenTransferEvents = async (
 export const getPositionSourceEvents = async (
   sources: PositionEventSource[],
   cursor: EventCursor,
-  activityRoutes: PositionActivityRoutes
+  activityRoutes: PositionActivityRoutes,
+  lastEventId: number
 ): Promise<ProtocolEvent[]> => {
   if (!sources.length) return [];
 
@@ -317,20 +347,16 @@ export const getPositionSourceEvents = async (
       .map(([sourceContract]) => sourceContract);
     if (!targetActivitySources.length) continue;
 
-    const data = await cirrus.get("/event", {
-      params: {
-        address: `eq.${source.sourceContract}`,
-        event_name: buildFilter(Object.keys(source.events)),
-        [`attributes->>${source.targetActivitySourceAttribute}`]: buildFilter(targetActivitySources),
-        block_timestamp: `gte.${cursor.block_timestamp}`,
-        order: "id.asc",
-        select:
-          "address,block_number,event_name,attributes,event_index,transaction_sender,block_timestamp",
-      },
-    });
-    if (!Array.isArray(data)) continue;
+    const data = await getAllRows<CirrusEvent>("/event", {
+      address: `eq.${source.sourceContract}`,
+      event_name: buildFilter(Object.keys(source.events)),
+      [`attributes->>${source.targetActivitySourceAttribute}`]: buildFilter(targetActivitySources),
+      block_timestamp: `gte.${cursor.block_timestamp}`,
+      select:
+        "id,address,block_number,event_name,attributes,event_index,transaction_sender,block_timestamp",
+    }, lastEventId);
 
-    for (const item of data as CirrusEvent[]) {
+    for (const item of data) {
       const blockNumber = Number(item.block_number);
       const eventIndex = Number(item.event_index || 0);
       if (
@@ -350,25 +376,22 @@ export const getPositionSourceEvents = async (
 export const getShareTransferEvents = async (
   activityRoutes: PositionActivityRoutes,
   cursor: EventCursor,
-  custodyAddresses: Set<string>
+  custodyAddresses: Set<string>,
+  lastEventId: number
 ): Promise<ProtocolEvent[]> => {
   const sources = [...activityRoutes.entries()].filter(([, routes]) => routes.Transfer);
   if (!sources.length) return [];
 
-  const data = await cirrus.get("/event", {
-    params: {
-      address: buildFilter(sources.map(([sourceContract]) => sourceContract)),
-      event_name: buildFilter([...new Set(sources.map(([, routes]) => routes.Transfer!))]),
-      block_timestamp: `gte.${cursor.block_timestamp}`,
-      order: "id.asc",
-      select:
-        "address,block_number,event_name,attributes,event_index,transaction_sender,block_timestamp",
-    },
-  });
-  if (!Array.isArray(data)) return [];
+  const data = await getAllRows<CirrusEvent>("/event", {
+    address: buildFilter(sources.map(([sourceContract]) => sourceContract)),
+    event_name: buildFilter([...new Set(sources.map(([, routes]) => routes.Transfer!))]),
+    block_timestamp: `gte.${cursor.block_timestamp}`,
+    select:
+      "id,address,block_number,event_name,attributes,event_index,transaction_sender,block_timestamp",
+  }, lastEventId);
 
   const events: ProtocolEvent[] = [];
-  for (const item of data as CirrusEvent[]) {
+  for (const item of data) {
     const blockNumber = Number(item.block_number);
     const eventIndex = Number(item.event_index || 0);
     if (
@@ -396,6 +419,11 @@ export const getEventsBatch = async (
     return [];
   }
 
+  const lastEventId = await getLastEventId();
+  if (lastEventId === undefined) {
+    return [];
+  }
+
   const mapping = loadAttributeMapping();
   const { eventAddresses, lpTokenAddresses, eventEventNames, lpEventNames } =
     splitAddressesAndEvents(contractAddresses, eventNames, mapping);
@@ -406,14 +434,16 @@ export const getEventsBatch = async (
       eventEventNames,
       cursor,
       mapping,
-      validPairs
+      validPairs,
+      lastEventId
     ),
-    getLPTokenTransferEvents(lpTokenAddresses, lpEventNames, cursor),
-    getPositionSourceEvents(positionEventSources, cursor, positionActivityRoutes),
+    getLPTokenTransferEvents(lpTokenAddresses, lpEventNames, cursor, lastEventId),
+    getPositionSourceEvents(positionEventSources, cursor, positionActivityRoutes, lastEventId),
     getShareTransferEvents(
       positionActivityRoutes,
       cursor,
-      new Set(positionEventSources.map((source) => source.sourceContract))
+      new Set(positionEventSources.map((source) => source.sourceContract)),
+      lastEventId
     ),
   ]);
 

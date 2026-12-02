@@ -43,8 +43,9 @@ import { Link } from "react-router-dom";
 import type { RouteConfirmation, RoutePickerToken } from "@/interface/swap";
 import { assertRouteConfirmation, getRouteValueWarning, normalizeRouteAddress, resolveRouteSelection } from "@/lib/route";
 import { useTokenContext } from "@/context/TokenContext";
-import { LOW_USDST_THRESHOLD, SWAP_FEE, usdstAddress } from "@/lib/constants";
-import { handleAmountInputChange } from "@/utils/transferValidation";
+import { SWAP_CALLS } from "@/lib/constants";
+import { computeMaxTransferable, handleAmountInputChange } from "@/utils/transferValidation";
+import { feeBalanceLow, feeCurrencySpend, feeShortfall } from "@/utils/feeUtils";
 import BridgeWalletStatus from "@/components/bridge/BridgeWalletStatus";
 import PercentageButtons from "@/components/ui/PercentageButtons";
 import { RewardsWidget } from "@/components/rewards/RewardsWidget";
@@ -70,7 +71,7 @@ const RouterWidget = ({
 }) => {
   const { toast } = useToast();
   const { isLoggedIn, isAppAuthenticated, stratoAddress, userAddress, externalEvmWalletAddress, isExternalEvmWalletConnected } = useUser();
-  const { usdstBalance, voucherBalance, usdstBalanceError, fetchUsdstBalance, getEarningAssets } =
+  const { feeQuote, usdstBalanceError, fetchUsdstBalance, getEarningAssets } =
     useTokenContext();
   const { fetchTokens } = useUserTokens();
   const { prices } = useOracleContext();
@@ -240,30 +241,17 @@ const RouterWidget = ({
     price: !route.rebaseFactor ? priceMap.get(normalizeRouteAddress(route.stratoToken)) : undefined,
     detail: `Deposits as ${route.stratoTokenSymbol}${route.stratoTokenName && route.stratoTokenName !== route.stratoTokenSymbol ? ` (${route.stratoTokenName})` : ""}`,
   }));
-  const routeFeeWei = safeParseUnits(SWAP_FEE);
   const externalBalanceError = sourceMode === "external" && externalBalance !== undefined &&
     (BigInt(amountWei) > externalBalance || (isNativeInput && BigInt(amountWei) > 0n && BigInt(amountWei) === externalBalance))
       ? isNativeInput ? "Leave enough native currency to cover gas fees" : "Insufficient external token balance" : "";
-  const availableFees = BigInt(usdstBalance || "0") + BigInt(voucherBalance || "0");
+  const feeSpend = feeQuote ? feeCurrencySpend(feeQuote, tokenIn?.address, BigInt(amountWei)) : undefined;
   const feeError =
     !guestMode &&
     sourceMode === "strato"
-      ? usdstBalanceError || (feeBalancesReady && availableFees < routeFeeWei
-        ? `You need ${SWAP_FEE} USDST for fees; you have ${formatUnits(availableFees)} including vouchers.`
-        : "")
+      ? usdstBalanceError || (feeBalancesReady && feeQuote ? feeShortfall(feeQuote, SWAP_CALLS, feeSpend) : "")
       : "";
-  const lowFeeBalance = !guestMode && sourceMode === "strato" && feeBalancesReady && availableFees <= safeParseUnits(LOW_USDST_THRESHOLD);
-  const inputBalance = BigInt(tokenIn?.balance || "0");
-  const usdFeePortion =
-    routeFeeWei > BigInt(voucherBalance || "0")
-      ? routeFeeWei - BigInt(voucherBalance || "0")
-      : 0n;
-  const maxSpendableWei =
-    tokenIn?.address.toLowerCase() === usdstAddress.toLowerCase()
-      ? inputBalance > usdFeePortion
-        ? (inputBalance - usdFeePortion).toString()
-        : "0"
-      : inputBalance.toString();
+  const lowFeeBalance = !guestMode && sourceMode === "strato" && feeBalancesReady && !!feeQuote && feeBalanceLow(feeQuote, SWAP_CALLS, feeSpend);
+  const maxSpendableWei = computeMaxTransferable(tokenIn?.balance || "0", tokenIn?.address, SWAP_CALLS, feeQuote, () => {});
 
   const routeQuote = useRouteQuote({
     tokenIn: sourceMode === "strato" ? tokenIn?.address : undefined,
@@ -618,7 +606,7 @@ const RouterWidget = ({
       </div>
       {routeValueWarning && <p className="rounded-md border-2 border-amber-500/60 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300" role="alert">{routeValueWarning}</p>}
       <div className="text-xs" aria-live="polite">
-        {feeError ? <p className="text-destructive">{feeError}</p> : lowFeeBalance ? <p className="text-amber-700 dark:text-amber-400">Your fee balance is running low ({formatUnits(availableFees)} USDST including vouchers). Add funds for future trades.</p> : poolLinkError ? <p className="text-muted-foreground">{poolLinkError}</p> : null}
+        {feeError ? <p className="text-destructive">{feeError}</p> : lowFeeBalance ? <p className="text-amber-700 dark:text-amber-400">Your {feeQuote?.currency} balance is running low. Add funds for future trades.</p> : poolLinkError ? <p className="text-muted-foreground">{poolLinkError}</p> : null}
       </div>
 
       {rewardedRouteSteps.map(({ activity, inputAmount, tokenIn }) => (

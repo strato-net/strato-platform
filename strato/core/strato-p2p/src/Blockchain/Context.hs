@@ -28,12 +28,23 @@ module Blockchain.Context
     , RunsServer(..)
     , ActionTimestamp(..)
     , emptyActionTimestamp
+    , PbftWindow(..)
+    , admitPbftMessage
+    , MPNodesWindow(..)
+    , admitMPNodes
+    , maxPbftMessagesPerSecond
+    , Admission(..)
+    , HasConsensusAdmission(..)
+    , maxPbftMessagesPerSigner
+    , HasInboundSlots(..)
+    , maxInboundPerHost
     , PeerAddress(..)
     , GenesisBlockHash(..)
     , PeerRunner
     , RemainingBlockHeaders(..)
     , LastResync(..)
     , HasResyncGate(..)
+    , HasPeerClaims(..)
     , initConfig
     , initContext
     , runContextM
@@ -54,6 +65,7 @@ module Blockchain.Context
     , withActivePeer
     ) where
 
+import           Blockchain.EventException               (EventException (PeerNonResponsive))
 import           Conduit
 import           Control.Applicative
 import           Control.Exception                       hiding (bracket, catch, throwIO)
@@ -69,12 +81,15 @@ import qualified Data.ByteString.Char8                   as BC
 import           Data.Conduit.Network
 import           Data.Foldable                           (toList)
 import qualified Data.Kind                               as DK
+import qualified Data.Map.Strict                         as M
 import           Data.Maybe
 import           Data.Proxy
 import qualified Data.Set.Ordered                        as S
 import           Data.String
 import qualified Data.Text                               as T
 import           Data.Time.Clock
+import           Data.Time.Clock.POSIX                   (getPOSIXTime)
+import           Data.Unique                             (Unique, newUnique)
 import           GHC.Exts                                (Constraint)
 
 import           BlockApps.Logging
@@ -90,6 +105,7 @@ import qualified Blockchain.EthConf.Model as Conf
 import           Blockchain.Model.SyncState
 import qualified Blockchain.Model.SyncTask               as SYNCTASK
 import           Blockchain.P2PUtil
+import           Blockchain.PeerClaims
 import           Blockchain.Sequencer.Event
 import qualified Blockchain.Sequencer.Kafka              as SK
 
@@ -105,7 +121,7 @@ import           Blockchain.Strato.Model.Keccak256
 
 import qualified Blockchain.Strato.RedisBlockDB          as RBDB
 import           Blockchain.SyncDB
-import           Control.Monad                           (unless, void)
+import           Control.Monad                           (forM_, unless, void, when)
 import           Control.Monad.Composable.Base
 import           Control.Monad.Composable.BlockDB (BlockDBEnv, HasBlockDB, runBlockDB)
 import qualified Database.Persist.Sql                    as SQL
@@ -153,13 +169,103 @@ data Config = Config
     -- shared: when it was per-connection, a single gap made EVERY connection
     -- fetch the same 500-block range (measured: one range pulled 113 times by
     -- 113 different peer threads, 8.7x total duplication).
-    configLastResync               :: IORef LastResync
+    configLastResync               :: IORef LastResync,
+    -- Process-wide: what every connection's peer says its best block is. Held
+    -- while the world best derived from it is written to Redis, so those writes
+    -- land in the order the claims changed.
+    configPeerClaims               :: MVar (PeerClaims Unique),
+    -- Process-wide: each validator's consensus messages taken in during the
+    -- current second, over all connections: signer -> (second, count).
+    configSignerWindows            :: IORef (M.Map Address (Integer, Int)),
+    -- Process-wide: inbound connections each host holds open, including
+    -- those still in their handshake.
+    configInboundSlots             :: IORef (M.Map Host Int),
+    -- This connection's key in configPeerClaims; swapped in by the peer runner.
+    configConnectionId             :: Unique
   }
 
 newtype ActionTimestamp = ActionTimestamp {unActionTimestamp :: Maybe UTCTime}
 
 emptyActionTimestamp :: ActionTimestamp
 emptyActionTimestamp = ActionTimestamp Nothing
+
+-- | This connection's consensus messages in the current second: (second, count).
+newtype PbftWindow = PbftWindow (Integer, Int)
+
+-- | The most consensus messages one connection may hand this node in a second:
+-- far above what a validator set sends in a round, and a bound on a peer that
+-- floods.
+maxPbftMessagesPerSecond :: Int
+maxPbftMessagesPerSecond = 500
+
+-- | Count a consensus message against this connection's second; False once
+-- the second is full.
+admitPbftMessage :: (MonadIO m, Mod.Modifiable PbftWindow m) => m Bool
+admitPbftMessage = do
+  now <- liftIO $ floor <$> getPOSIXTime
+  PbftWindow (second, n) <- Mod.get (Proxy @PbftWindow)
+  let n' = if second == now then n + 1 else 1
+  Mod.put (Proxy @PbftWindow) $ PbftWindow (now, n')
+  pure $ n' <= maxPbftMessagesPerSecond
+
+-- | The most consensus messages this node takes in from one validator in a
+-- second, over all its connections. With at most a block a second
+-- (blockPeriodMs), a validator signs about four messages a height plus its
+-- round changes; this leaves several times that, and a third of a large set
+-- flooding at once still stays well under what one link takes
+-- (maxPbftMessagesPerSecond).
+maxPbftMessagesPerSigner :: Int
+maxPbftMessagesPerSigner = 20
+
+-- | What became of a consensus message offered to this node.
+data Admission = Duplicate | OverBudget | Admitted
+  deriving (Eq, Show)
+
+-- | Node-wide admission of consensus messages, over all connections. Like
+-- 'HasResyncGate', the seen check and the insert are a single atomic step:
+-- copies of one message arriving together on several connections would
+-- otherwise all pass as new and each be charged to its validator.
+class HasConsensusAdmission m where
+  -- | Claim the message's hash in the seen set, then, given its signer, count
+  -- it against that validator's second. One over the budget gives its claim
+  -- back, so a later copy can still be taken.
+  admitConsensusMessage :: Keccak256 -> Maybe Address -> m Admission
+
+-- | The most connections one address may hold open to this node at once,
+-- including those still in their handshake. Above 1 because several of an
+-- operator's nodes can share an address behind NAT; low enough that one host
+-- cannot take a node's connection slots or tie up its handshakes.
+maxInboundPerHost :: Int
+maxInboundPerHost = 5
+
+-- | Node-wide count of each host's inbound connections. Taking a slot is a
+-- single atomic step, so accepts arriving together from one host cannot all
+-- pass the cap before any of them is counted.
+class HasInboundSlots m where
+  -- | Take one of the host's 'maxInboundPerHost' slots; False when all are held.
+  reserveInboundSlot :: Host -> m Bool
+  -- | Give back a slot 'reserveInboundSlot' took.
+  releaseInboundSlot :: Host -> m ()
+
+-- | Trie nodes this connection has asked this node for in the current second:
+-- (second, count). Each one is a lookup in the VM's main loop.
+newtype MPNodesWindow = MPNodesWindow (Integer, Int)
+
+-- | The most trie nodes one connection may ask this node for in a second. The
+-- only asker, a node diagnosing a state-root mismatch (fetchMPNode), asks for
+-- one at a time; unbounded, a peer could keep the VM busy with lookups.
+maxMPNodesPerSecond :: Int
+maxMPNodesPerSecond = 16
+
+-- | The part of a GetMPNodes request that fits in this connection's second.
+admitMPNodes :: (MonadIO m, Mod.Modifiable MPNodesWindow m) => [a] -> m [a]
+admitMPNodes srs = do
+  now <- liftIO $ floor <$> getPOSIXTime
+  MPNodesWindow (second, n) <- Mod.get (Proxy @MPNodesWindow)
+  let used = if second == now then n else 0
+      admitted = take (maxMPNodesPerSecond - used) srs
+  Mod.put (Proxy @MPNodesWindow) $ MPNodesWindow (now, used + length admitted)
+  pure admitted
 
 newtype RemainingBlockHeaders = RemainingBlockHeaders {unRemainingBlockHeaders :: [BlockHeader]}
 
@@ -175,6 +281,8 @@ data Context = Context
   { blockHeaders          :: ([BlockHeader], UTCTime) -- keep track when last updated global headers cache
   , remainingBlockHeaders :: (RemainingBlockHeaders, UTCTime) -- keep track when last updated global headers cache
   , actionTimestamp       :: ActionTimestamp
+  , pbftWindow            :: PbftWindow
+  , mpNodesWindow         :: MPNodesWindow
   , _blockstanbulPeerAddr :: PeerAddress
   , _outboundWireMessages :: S.OSet (Host, Keccak256)
   }
@@ -213,7 +321,7 @@ instance RunsClient ContextM where
     let peerAddress = BC.pack $ hostToString host'
     runGeneralTCPClient (clientSettings p peerAddress) $ \app -> do
       let pSource = appSource app
-          pSink = appSink app
+          pSink = timedPeerSink app
           conduits = P2pConduits pSource pSink sSource
       -- Logged here, where the address is known, and rethrown so the client
       -- loop's handler can disable the peer: swallowed, every failure was
@@ -229,7 +337,7 @@ instance RunsServer ContextM where
     let settings = setAfterBind setSocketCloseOnExec $ serverSettings listenPort' "*"
     runGeneralTCPServer settings $ \app -> runner $ \sSource -> do
       let pSource = appSource app
-          pSink = appSink app
+          pSink = timedPeerSink app
           conduits = P2pConduits pSource pSink sSource
           ip = fromString . sockAddrToIP $ appSockAddr app
           pn = TCPPort . fromMaybe 30303 . sockAddrToPort $ appSockAddr app
@@ -237,16 +345,47 @@ instance RunsServer ContextM where
         (handler conduits ip pn)
         (\(e :: SomeException) -> $logErrorS "runServer/Exception" . T.pack $ show e)
 
-instance Mod.Modifiable WorldBestBlock ContextM where
-  get _ =
-    RBDB.withRedisBlockDB getWorldBestBlockInfo <&> \case
-      Nothing -> WorldBestBlock $ BestBlock (unsafeCreateKeccak256FromWord256 0) (-1)
-      Just (BestBlock s n) -> WorldBestBlock $ BestBlock s n
-  put _ (WorldBestBlock (BestBlock s n)) =
-    RBDB.withRedisBlockDB (updateWorldBestBlockInfo s n) >>= \case
-      Left _ -> $logInfoS "ContextM.put WorldBestBlock" $ T.pack "Failed to update WorldBestBlockInfo"
-      Right False -> $logInfoS "ContextM.put WorldBestBlock" $ T.pack "NewBlock is not better than existing WorldBestBlock"
-      Right True -> return ()
+-- | Writes to the peer, giving up once one write has waited connectionTimeout
+-- seconds. A peer that stops reading would otherwise block the connection's loop
+-- on its socket: the sequencer events it has not been sent pile up unread, and
+-- the idle timer, which runs in that same loop, cannot fire.
+timedPeerSink :: MonadIO m => AppData -> ConduitM B.ByteString Void m ()
+timedPeerSink app = awaitForever $ \bs -> liftIO $
+  timeout (Conf.connectionTimeout (p2pConfig ethConf) * 1000000) (runConduit $ yield bs .| appSink app)
+    >>= maybe (throwIO PeerNonResponsive) pure
+
+-- | What peers say the chain's height is (see "Blockchain.PeerClaims"). A height
+-- is -1 while nobody has claimed one.
+class HasPeerClaims m where
+  -- | This connection's peer, at the given host, says this is its best block.
+  claimPeerBest :: Host -> BestBlock -> m ()
+  -- | This connection is over.
+  withdrawPeerClaim :: m ()
+  -- | What this connection's peer claims: how far it can be asked for blocks.
+  peerBestNumber :: m Integer
+  -- | What the connected peers agree on: what "caught up" is measured against.
+  worldBestNumber :: m Integer
+
+instance HasPeerClaims ContextM where
+  claimPeerBest host' best = do
+    conn <- asks configConnectionId
+    updatePeerClaims $ claim conn host' best
+  withdrawPeerClaim = updatePeerClaims . withdraw =<< asks configConnectionId
+  peerBestNumber = do
+    conn <- asks configConnectionId
+    maybe (-1) bestBlockNumber . claimOf conn <$> (readMVar =<< asks configPeerClaims)
+  worldBestNumber = maybe (-1) bestBlockNumber . worldBest <$> (readMVar =<< asks configPeerClaims)
+
+-- | Change the claims and, when that moves the world best, publish it to Redis
+-- for the API. Nothing is published while no peer has claimed anything.
+updatePeerClaims :: (PeerClaims Unique -> PeerClaims Unique) -> ContextM ()
+updatePeerClaims f = do
+  claims <- asks configPeerClaims
+  modifyMVar_ claims $ \old -> do
+    let new = f old
+    forM_ (worldBest new) $ \best ->
+      when (worldBest old /= Just best) . RBDB.withRedisBlockDB $ putWorldBestBlockInfo best
+    pure new
 
 instance Mod.Modifiable BestBlock ContextM where
   get _ =
@@ -277,18 +416,7 @@ instance (Keccak256 `A.Alters` Proxy (Inbound WireMessage)) ContextM where
     pure $ if b then Just (Proxy @(Inbound WireMessage)) else Nothing
   insert _ k _ =
     asks configBlockstanbulWireMessages
-      >>= flip
-        atomicModifyIORef'
-        ( \wms ->
-            let s = S.size wms
-                wms' = if s >= 2000
-                         then case toList wms of
-                                (x:_) -> S.delete x wms
-                                _ -> wms
-                         else wms
-                !wms'' = wms' S.>| k
-             in (wms'', ())
-        )
+      >>= flip atomicModifyIORef' (\wms -> (rememberWireMessage k wms, ()))
   delete _ k =
     asks configBlockstanbulWireMessages
       >>= flip
@@ -340,6 +468,14 @@ instance Mod.Modifiable ActionTimestamp ContextM where
   get _ = actionTimestamp <$> Mod.get (Proxy @Context)
   put _ k = asks configContext >>= flip atomicModifyIORef' (\c -> (c {actionTimestamp = k}, ()))
 
+instance Mod.Modifiable PbftWindow ContextM where
+  get _ = pbftWindow <$> Mod.get (Proxy @Context)
+  put _ k = asks configContext >>= flip atomicModifyIORef' (\c -> (c {pbftWindow = k}, ()))
+
+instance Mod.Modifiable MPNodesWindow ContextM where
+  get _ = mpNodesWindow <$> Mod.get (Proxy @Context)
+  put _ k = asks configContext >>= flip atomicModifyIORef' (\c -> (c {mpNodesWindow = k}, ()))
+
 instance Mod.Accessible ActionTimestamp ContextM where
   access _ = Mod.get (Proxy @ActionTimestamp)
 
@@ -372,6 +508,51 @@ instance HasResyncGate ContextM where
        in if stillFresh
             then (old, False)
             else (LastResync (Just (n, now)), True)
+
+-- | Add a wire message's hash to the seen set, which keeps the latest 2000.
+rememberWireMessage :: Keccak256 -> S.OSet Keccak256 -> S.OSet Keccak256
+rememberWireMessage k wms =
+  let wms' = if S.size wms >= 2000
+               then case toList wms of
+                      (x:_) -> S.delete x wms
+                      _ -> wms
+               else wms
+      !wms'' = wms' S.>| k
+   in wms''
+
+instance HasConsensusAdmission ContextM where
+  admitConsensusMessage msgHash mSigner = do
+    seenRef <- asks configBlockstanbulWireMessages
+    windowsRef <- asks configSignerWindows
+    now <- liftIO $ floor <$> getPOSIXTime
+    liftIO $ do
+      claimed <- atomicModifyIORef' seenRef $ \wms ->
+        if S.member msgHash wms then (wms, False) else (rememberWireMessage msgHash wms, True)
+      case (claimed, mSigner) of
+        (False, _) -> pure Duplicate
+        (True, Nothing) -> pure Admitted
+        (True, Just signer) -> do
+          fits <- atomicModifyIORef' windowsRef $ \windows ->
+            let n = case M.lookup signer windows of
+                  Just (second, k) | second == now -> k + 1
+                  _ -> 1
+             in (M.insert signer (now, n) windows, n <= maxPbftMessagesPerSigner)
+          if fits
+            then pure Admitted
+            else OverBudget <$ atomicModifyIORef' seenRef (\wms -> (S.delete msgHash wms, ()))
+
+instance HasInboundSlots ContextM where
+  reserveInboundSlot h = do
+    ref <- asks configInboundSlots
+    liftIO . atomicModifyIORef' ref $ \slots ->
+      let held = M.findWithDefault 0 h slots
+       in if held >= maxInboundPerHost
+            then (slots, False)
+            else (M.insert h (held + 1) slots, True)
+  releaseInboundSlot h = do
+    ref <- asks configInboundSlots
+    liftIO . atomicModifyIORef' ref $ \slots ->
+      (M.update (\held -> if held > 1 then Just (held - 1) else Nothing) h slots, ())
 
 instance Mod.Modifiable [BlockHeader] ContextM where
   get _ = do
@@ -462,6 +643,9 @@ type MonadP2P m =
   ( MonadIO m,
     MonadLogger m,
     HasResyncGate m,
+    HasConsensusAdmission m,
+    HasInboundSlots m,
+    HasPeerClaims m,
     MonadResource m,
     MonadUnliftIO m,
     HasVault m,
@@ -486,7 +670,8 @@ type MonadP2P m =
       '[Mod.Modifiable]
       '[ BestBlock,
          BestSequencedBlock,
-         WorldBestBlock
+         PbftWindow,
+         MPNodesWindow
        ]
       m,
     All2
@@ -528,8 +713,11 @@ getActionTimestamp = Mod.access (Proxy @ActionTimestamp)
 clearActionTimestamp :: Mod.Modifiable ActionTimestamp m => m ()
 clearActionTimestamp = Mod.put (Proxy @ActionTimestamp) emptyActionTimestamp
 
+-- | A connection's claim about the chain's height ends with the connection.
 runContextM :: Config -> ContextM a -> Eff '[VaultData, Logger] ()
-runContextM r (ContextM m) = void . withResources $ withReaderEnv r $ runBlockDB (configSQLDB r) m
+runContextM r m =
+  void . withResources . withReaderEnv r . runBlockDB (configSQLDB r) . unContextM $
+    m `UnliftIO.finally` withdrawPeerClaim
 
 initConfig :: (MonadLogger m, MonadUnliftIO m) => IORef (S.OSet Keccak256) -> m Config
 initConfig wireMessagesRef = do
@@ -582,6 +770,10 @@ initConfig wireMessagesRef = do
   streamEnv <- createStreamEnv "strato-p2p" (Conf.streamingHost k, Conf.streamingPort k)
   streamEnvVar <- newMVar streamEnv
   lastResyncRef <- newIORef $ LastResync Nothing
+  peerClaimsVar <- newMVar noClaims
+  signerWindowsRef <- newIORef M.empty
+  inboundSlotsRef <- newIORef M.empty
+  connectionId <- liftIO newUnique
   return $ Config
     { configSQLDB = sqlDB' dbs
     , configPeerDB = peerDB' dbs
@@ -590,12 +782,18 @@ initConfig wireMessagesRef = do
     , configBlockstanbulWireMessages = wireMessagesRef
     , configStreamEnv = streamEnvVar
     , configLastResync = lastResyncRef
+    , configPeerClaims = peerClaimsVar
+    , configSignerWindows = signerWindowsRef
+    , configInboundSlots = inboundSlotsRef
+    , configConnectionId = connectionId
     }
 
 initContext :: MonadIO m => m Context
 initContext =
   return $
     Context { actionTimestamp = emptyActionTimestamp
+            , pbftWindow = PbftWindow (0, 0)
+            , mpNodesWindow = MPNodesWindow (0, 0)
             , blockHeaders = ([], jamshidBirth)
             , remainingBlockHeaders = (RemainingBlockHeaders [], jamshidBirth)
             , _blockstanbulPeerAddr = PeerAddress Nothing

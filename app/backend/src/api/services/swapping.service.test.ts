@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { RawGetPool } from "@strato/shared-types";
+import { filterRegisteredPools } from "../helpers/swapping.helper";
 import { cirrus } from "../../utils/appApiHelper";
 import * as config from "../../config/config";
 import { constants } from "../../config/constants";
@@ -61,6 +63,7 @@ test("personal pair history includes user-signed router swaps with correct count
     if (table === `/${constants.Token}`) return { data: [{ address: a, _symbol: "A" }, { address: b, _symbol: "B" }] };
     if (table === `/${POOL_V3_CONTRACTS.PoolV3}`) return { data: [{ address: pool, fee: 3000,
       token0: { address: a, _symbol: "A" }, token1: { address: b, _symbol: "B" } }] };
+    if (table === `/${POOL_V3_CONTRACTS.PoolV3Factory}-allPools`) return { data: [{ value: pool }] };
     assert.ok([`/${constants.PoolSwap}`, `/${POOL_V3_CONTRACTS.PoolV3SwapEvent}`].includes(table), table);
     queries.push({ table, params });
     const rows = (table === `/${constants.PoolSwap}` ? v2 : v3).filter(row =>
@@ -101,4 +104,34 @@ test("personal pair history includes user-signed router swaps with correct count
   const legacy = await getPairSwapHistory("token", a, b, 1, 20, user);
   assert.equal(legacy.totalCount, 2);
   assert.deepEqual(legacy.data.map(row => row.id), [2, 1]);
+});
+
+const TOKEN_A = "a".repeat(40);
+const TOKEN_B = "b".repeat(40);
+const REGISTERED_POOL = "c".repeat(40);
+const LOOKALIKE_POOL = "d".repeat(40);
+
+const rawPool = (address: string): RawGetPool => ({
+  address,
+  tokenA: { address: TOKEN_A },
+  tokenB: { address: TOKEN_B },
+} as RawGetPool);
+
+test("only pools listed in PoolFactory allPools are accepted", () => {
+  const rows = [{ value: `0x${REGISTERED_POOL.toUpperCase()}` }];
+
+  assert.deepEqual(
+    filterRegisteredPools([rawPool(REGISTERED_POOL), rawPool(LOOKALIKE_POOL)], rows),
+    [rawPool(REGISTERED_POOL)]
+  );
+});
+
+test("allPools membership validates multi-token pools without pair entries", () => {
+  const registered = { address: REGISTERED_POOL, coins: [TOKEN_A, TOKEN_B, "e".repeat(40)] };
+  const lookalike = { address: LOOKALIKE_POOL, coins: [TOKEN_A, TOKEN_B, "f".repeat(40)] };
+
+  assert.deepEqual(
+    filterRegisteredPools([registered, lookalike], [{ value: REGISTERED_POOL }]),
+    [registered]
+  );
 });

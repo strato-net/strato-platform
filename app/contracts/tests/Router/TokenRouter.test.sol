@@ -1,4 +1,4 @@
-import "../../abstract/ERC20/access/Authorizable.sol";
+import "../../concrete/Proxy/Proxy.sol";
 import "../../concrete/Admin/AdminRegistry.sol";
 import "../../concrete/Admin/FeeCollector.sol";
 import "../../concrete/Lending/PriceOracle.sol";
@@ -52,7 +52,7 @@ contract ReentrantRescueToken {
     }
 }
 
-contract Describe_TokenRouter is Authorizable {
+contract Describe_TokenRouter {
     using RouterTypes for *;
 
     uint256 constant BIG = 1000000e18;
@@ -82,13 +82,10 @@ contract Describe_TokenRouter is Authorizable {
     Token v3A;
     Token v3B;
 
-    function beforeAll() {
-        bypassAuthorizations = true;
-    }
-
     function beforeEach() {
-        adminRegistry = new AdminRegistry();
+        adminRegistry = AdminRegistry(address(new Proxy(address(new AdminRegistry()), address(this))));
         adminRegistry.initialize([address(this)]);
+        Ownable(address(adminRegistry)).transferOwnership(address(adminRegistry));
         tokenFactory = new TokenFactory(address(adminRegistry));
         feeCollector = new FeeCollector(address(this));
         poolFactory = new OneWayPoolFactory(address(this));
@@ -182,20 +179,21 @@ contract Describe_TokenRouter is Authorizable {
         string name,
         string symbol
     ) internal returns (Token token) {
-        token = Token(
-            tokenFactory.createToken(
-                name,
-                name,
-                [],
-                [],
-                [],
-                symbol,
-                0,
-                18
-            )
+        (bool executed, variadic ret) = adminRegistry.castVoteOnIssue(
+            address(tokenFactory),
+            "createToken",
+            name,
+            name,
+            [],
+            [],
+            [],
+            symbol,
+            0,
+            18
         );
-        token.setStatus(2);
-        token.mint(address(this), BIG);
+        token = Token(address(ret));
+        adminRegistry.castVoteOnIssue(address(token), "setStatus", 2);
+        adminRegistry.castVoteOnIssue(address(token), "mint", address(this), BIG);
     }
 
     function _step(

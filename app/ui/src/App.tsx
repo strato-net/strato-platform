@@ -34,6 +34,7 @@ import SyncingPage from "./pages/SyncingPage";
 import StratoStats from "./pages/StratoStats";
 import Explore from "./pages/Explore";
 import Rewards from "./pages/Rewards";
+import Vesting from "./pages/Vesting";
 import Claim from "./pages/Claim";
 import ProductLanding from "./pages/ProductLanding";
 import CommunityRewardsOnePager from "./pages/CommunityRewardsOnePager";
@@ -44,7 +45,6 @@ import EarnLending from "./pages/EarnLending";
 import EarnPools from "./pages/EarnPools";
 import EarnYieldVault from "./pages/EarnYieldVault";
 import EarnStaking from "./pages/EarnStaking";
-import OnrampPage from "./pages/OnrampPage";
 
 // Import dashboard components
 
@@ -484,21 +484,20 @@ const App = () => {
                                                     </GuestAccessibleRoute>
                                                   }
                                                 />
+                                                <Route
+                                                  path="/dashboard/vesting"
+                                                  element={
+                                                    <GuestAccessibleRoute>
+                                                      <Vesting />
+                                                    </GuestAccessibleRoute>
+                                                  }
+                                                />
       
                                                 <Route
                                                   path="/dashboard/trading-desk"
                                                   element={
                                                     <ProtectedRoute>
                                                       <PriceTracking />
-                                                    </ProtectedRoute>
-                                                  }
-                                                />
-      
-                                                <Route
-                                                  path="/dashboard/onramp"
-                                                  element={
-                                                    <ProtectedRoute>
-                                                      <OnrampPage />
                                                     </ProtectedRoute>
                                                   }
                                                 />

@@ -25,7 +25,7 @@
         "bridge:ops": "node deploy/bridge-usdc-route-migration.js",
         "bridge:ops:testnet": "node deploy/bridge-usdc-route-migration.js --env testnet",
         "bridge:ops:prod": "node deploy/bridge-usdc-route-migration.js --env prod",
-        "test": "echo \"Error: no test specified\" && exit 1",
+        "test": "node --test test/*.test.js",
         "test:external-withdrawal-refund": "node --test deploy/refund-external-withdrawal.test.js",
         "test:external-bridge-config": "node --test deploy/configure-external-bridge.test.js",
         "test:native-route-config": "node --test deploy/configure-native-route.test.js"
@@ -33,7 +33,7 @@
     "dependencies": {
         "@openzeppelin/contracts": "^5.4.0",
         "@openzeppelin/contracts-upgradeable": "^5.4.0",
-        "blockapps-rest": "^8.4.0",
+        "axios": "^1.13.6",
         "dotenv": "^10.0.0",
         "ethers": "^6.15.0",
         "fs-extra": "^10.0.0",

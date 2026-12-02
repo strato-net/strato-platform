@@ -24,6 +24,7 @@ module Blockchain.DB.SQLDB
     setGlobalSQLPool,
     guardPeerStore,
     peerStoreIsSqlite,
+    openPeerSqlite,
     createPeerStorePool,
     withPeerStoreConn,
     runPeerStoreMigration,
@@ -37,12 +38,12 @@ import BlockApps.Logging (runNoLoggingT)
 import Blockchain.EthConf (ethConf, peerConnStr, peerSqlitePath)
 import Control.DeepSeq
 import Control.Lens ((&), (.~))
-import Control.Monad (forM_, when)
+import Control.Monad (forM_, void, when)
 import Control.Monad.Composable.Base
 import Control.Monad.IO.Class
 import Control.Monad.IO.Unlift
-import UnliftIO.Exception (catch, throwIO)
-import Control.Monad.Logger (MonadLoggerIO)
+import UnliftIO.Exception (catch, finally, onException, throwIO)
+import Control.Monad.Logger (MonadLoggerIO, runLoggingT)
 import Control.Monad.Trans.Reader
 import Control.Monad.Trans.Resource
 import Data.IORef
@@ -203,8 +204,8 @@ notePeerStoreBusy = do
 peerStoreIsSqlite :: Bool
 peerStoreIsSqlite = maybe False (const True) (peerSqlitePath ethConf)
 
--- | Connection settings for the SQLite peer store. WAL mode (persistent's
--- default) lets ethereum-discover and strato-p2p, two processes on the
+-- | Connection settings for the SQLite peer store. WAL mode (set in
+-- 'openPeerSqlite') lets ethereum-discover and strato-p2p, two processes on the
 -- same host, read and write the file concurrently; the busy timeout makes
 -- a writer wait for the other process's transaction instead of failing.
 -- Five seconds is generous for writes that take under a millisecond: a
@@ -213,19 +214,36 @@ peerStoreIsSqlite = maybe False (const True) (peerSqlitePath ethConf)
 peerSqliteInfo :: FilePath -> SQLITE.SqliteConnectionInfo
 peerSqliteInfo path =
   SQLITE.mkSqliteConnectionInfo (T.pack path)
+    & SQLITE.walEnabled .~ False
     & SQLITE.extraPragmas .~ ["PRAGMA busy_timeout = 5000"]
+
+-- | One connection to the SQLite peer store at this path. The journal mode
+-- is set here and not by persistent: on a new file the switch to WAL fails
+-- at once while the other process is making it too, and persistent retries
+-- it without finalizing the statement that failed, after which the
+-- connection cannot be closed ("unable to close due to unfinalized
+-- statements"). ethereum-discover closes its setup connection as soon as
+-- setup is done, and an exception there ends the process.
+openPeerSqlite :: FilePath -> SQL.LogFunc -> IO SQL.SqlBackend
+openPeerSqlite path logFunc = do
+  conn <- SQLITE3.open (T.pack path)
+  (`onException` SQLITE3.close conn) $ do
+    flip runLoggingT logFunc . SQLITE.retryOnBusy . liftIO $ do
+      stmt <- SQLITE3.prepare conn "PRAGMA journal_mode=WAL"
+      void (SQLITE3.stepConn conn stmt) `finally` (SQLITE3.reset conn stmt >> SQLITE3.finalize stmt)
+    SQLITE.wrapConnectionInfo (peerSqliteInfo path) conn logFunc
 
 -- | Opens the peer store: the SQLite file when 'peerSqlitePath' is set,
 -- else Postgres at 'peerConnStr' exactly as before.
 createPeerStorePool :: (MonadUnliftIO m, MonadLoggerIO m) => Int -> m SQLDB
 createPeerStorePool n = case peerSqlitePath ethConf of
-  Just path -> sqlDB <$> SQLITE.createSqlitePoolFromInfo (peerSqliteInfo path) n
+  Just path -> sqlDB <$> SQL.createSqlPool (openPeerSqlite path) n
   Nothing -> createPostgresqlPool peerConnStr n
 
 -- | One connection to the peer store, for setup steps.
 withPeerStoreConn :: (MonadUnliftIO m, MonadLoggerIO m) => (SQL.SqlBackend -> m a) -> m a
 withPeerStoreConn act = case peerSqlitePath ethConf of
-  Just path -> SQLITE.withSqliteConnInfo (peerSqliteInfo path) act
+  Just path -> SQL.withSqlConn (openPeerSqlite path) act
   Nothing -> PSQL.withPostgresqlConn peerConnStr act
 
 -- | Runs a peer-store migration. On Postgres this is persistent's
@@ -233,7 +251,8 @@ withPeerStoreConn act = case peerSqlitePath ethConf of
 -- are taken from the migration, made idempotent, and given SQLite-legal
 -- defaults where the models carry Postgres ones (sync_task's
 -- @nextval('chiliad')@ and @now()@; inserts always supply those columns,
--- see "Blockchain.SyncDB"). Nothing else is applied: persistent's SQLite
+-- see "Blockchain.SyncDB"), and a table that already exists is given the
+-- columns it lacks. Nothing else is applied: persistent's SQLite
 -- migration rebuilds a table whose stored DDL differs from its own, and
 -- it would do so on every start once the defaults differ.
 runPeerStoreMigration :: MonadUnliftIO m => SQL.Migration -> SQL.SqlPersistT m ()
@@ -242,15 +261,57 @@ runPeerStoreMigration migration = do
   if rdbms /= "sqlite"
     then SQL.runMigration migration
     else do
+      -- ethereum-discover and strato-p2p both run this when a node starts.
+      -- persistent begins a deferred transaction and the steps below read
+      -- before they write; SQLite fails such a write at once, whatever the
+      -- busy timeout, when the other process holds the write lock or has
+      -- committed since the read: on 2026-11-17 strato-p2p exited with
+      -- "database is locked" 0.4 s into a new node's first start, and on
+      -- 2026-11-23 at six starts in a row, each one stopping the node
+      -- before either table was kept. An immediate transaction takes the
+      -- write lock before it reads, and waits for it under the busy
+      -- timeout. Nothing precedes a migration in its transaction, so
+      -- ending the deferred one loses nothing.
+      SQL.rawExecute "COMMIT" []
+      SQL.rawExecute "BEGIN IMMEDIATE" []
       statements <- SQL.getMigration migration
       forM_ statements $ \statement ->
-        when ("CREATE TABLE" `T.isPrefixOf` statement) $
+        when ("CREATE TABLE" `T.isPrefixOf` statement) $ do
           SQL.rawExecute (sqliteCompatible statement) []
+          addMissingColumns statement
   where
     sqliteCompatible =
       T.replace "CREATE TABLE " "CREATE TABLE IF NOT EXISTS "
         . T.replace "DEFAULT nextval('chiliad')" "DEFAULT 0"
         . T.replace "DEFAULT now()" "DEFAULT CURRENT_TIMESTAMP"
+    -- CREATE TABLE IF NOT EXISTS leaves a table made by an earlier version
+    -- as it was, so a column added to the model since (sync_task's
+    -- connection_id) was missing and every statement naming it failed: on
+    -- 2026-11-06 both testnet app cells stopped following the chain.
+    -- SQLite parses the wanted definition into a temporary table of the
+    -- same name, and each column the stored table lacks is added. SQLite
+    -- adds only a column that is nullable or has a constant default; any
+    -- other fails here, at startup, not at every write.
+    addMissingColumns statement = do
+      let table = T.takeWhile (/= '(') (T.drop (T.length "CREATE TABLE ") statement)
+          columns schema =
+            SQL.rawSql
+              "SELECT name, type, \"notnull\", dflt_value FROM pragma_table_info(?, ?)"
+              [SQL.PersistText (T.dropAround (== '"') table), SQL.PersistText schema]
+      SQL.rawExecute (T.replace "CREATE TABLE IF NOT EXISTS " "CREATE TEMP TABLE " (sqliteCompatible statement)) []
+      wanted <- columns "temp"
+      SQL.rawExecute ("DROP TABLE temp." <> table) []
+      present <- map (\(SQL.Single name, _, _, _) -> name) <$> columns "main"
+      forM_ wanted $ \(SQL.Single name, SQL.Single sqlType, SQL.Single notNull, SQL.Single dflt) ->
+        when (name `notElem` present) $
+          SQL.rawExecute
+            ( T.concat
+                [ "ALTER TABLE ", table, " ADD COLUMN \"", name, "\" ", sqlType,
+                  if notNull then " NOT NULL" else " NULL",
+                  maybe "" (" DEFAULT " <>) dflt
+                ]
+            )
+            []
 
 withGlobalSQLPool :: (MonadUnliftIO m) => (SQLDB -> m a) -> m a
 withGlobalSQLPool m = liftIO (readIORef globalSQLPool) >>= guardPeerStore . m

@@ -3,7 +3,9 @@
  */
 
 import { strato, cirrus } from "../../utils/appApiHelper";
+import { isMissingRelationError } from "../../utils/cirrusErrors";
 import { buildFunctionTx } from "../../utils/txBuilder";
+import { governedInput } from "./user.service";
 import { FunctionInput } from "../../types/types";
 import { postAndWaitForTx } from "../../utils/txHelper";
 import { extractContractName } from "../../utils/utils";
@@ -154,6 +156,9 @@ export const getCDPRegistry = async (
 
     return registryData;
   } catch (error: any) {
+    // A table, column or embedded table that does not exist yet keeps its code, so a caller
+    // can tell it from a failure.
+    if (isMissingRelationError(error)) throw error;
     console.error("Error in getCDPRegistry:", {
       cdpRegistry,
       params,
@@ -168,10 +173,11 @@ export const getCDPRegistry = async (
  */
 export const getUserVaults = async (
   accessToken: string,
-  userAddress: string
+  userAddress: string,
+  knownRegistry?: Record<string, any>
 ): Promise<any[]> => {
   try {
-    const registry = await getCDPRegistry(accessToken, userAddress, {}, "getUserVaults");
+    const registry = knownRegistry ?? (await getCDPRegistry(accessToken, userAddress, {}, "getUserVaults"));
     
     if (!registry?.cdpEngine) {
       return [];
@@ -195,7 +201,7 @@ export const getUserVaults = async (
 
     return userVaults || [];
   } catch (error) {
-    console.warn(`❌ [CDP] Failed to fetch user vaults for ${userAddress}:`, error);
+    console.warn("❌ [CDP] Failed to fetch user vaults for %s:", userAddress, error);
     return [];
   }
 };
@@ -205,25 +211,34 @@ const calculateHealthFactor = (cr: number, liquidationRatio: number): number => 
   return cr / liquidationRatio;
 };
 
+// Helper function to get token info for several tokens in one query
+const getTokenInfos = async (
+  accessToken: string,
+  tokenAddresses: string[]
+): Promise<Record<string, { symbol: string; decimals: number }>> => {
+  const { data } = await cirrus.get(accessToken, `/${Token}`, {
+    params: {
+      address: `in.(${tokenAddresses.join(",")})`,
+      select: "address,_symbol,customDecimals",
+    }
+  });
+
+  const tokens = new Map<string, any>((data || []).map((t: any) => [t.address, t]));
+  return Object.fromEntries(
+    tokenAddresses.map((address) => {
+      const token = tokens.get(address);
+      return [address, { symbol: token?._symbol || "UNKNOWN", decimals: token?.customDecimals || 18 }];
+    })
+  );
+};
+
 // Helper function to get health status
 // Helper function to get token info
 const getTokenInfo = async (
   accessToken: string,
   tokenAddress: string
-): Promise<{ symbol: string; decimals: number }> => {
-  const { data } = await cirrus.get(accessToken, `/${Token}`, {
-    params: {
-      address: "eq." + tokenAddress,
-      select: "_symbol,customDecimals",
-    }
-  });
-  
-  const token = data?.[0];
-  return {
-    symbol: token?._symbol || "UNKNOWN",
-    decimals: token?.customDecimals || 18,
-  };
-};
+): Promise<{ symbol: string; decimals: number }> =>
+  (await getTokenInfos(accessToken, [tokenAddress]))[tokenAddress];
 
 // Helper function to check if a single token is active (status === 2 and in factory)
 const isTokenActive = async (
@@ -300,6 +315,7 @@ interface VaultData {
 interface AssetConfig {
   asset: string;
   symbol: string;
+  decimals?: number;
   liquidationRatio: number;
   minCR: number;
   liquidationPenaltyBps: number;
@@ -346,18 +362,20 @@ export const getVaults = async (
   }
 
   // Use efficient user-specific vault query
-  const userVaults = await getUserVaults(accessToken, userAddress);
+  const userVaults = await getUserVaults(accessToken, userAddress, registry);
 
   if (userVaults.length === 0) {
     return [];
   }
+
+  const tokenInfos = await getTokenInfos(accessToken, userVaults.map((v: any) => v.asset));
 
   const vaultPromises = userVaults.map(async (vaultEntry: any) => {
     const asset = vaultEntry.asset;
     const vault = vaultEntry.Vault;
     
     // Get token info
-    const tokenInfo = await getTokenInfo(accessToken, asset);
+    const tokenInfo = tokenInfos[asset];
     
     // Get asset config and global state
     const config = registry.cdpEngine.collateralConfigs?.find(
@@ -1338,21 +1356,25 @@ export const getSupportedAssets = async (
 
   const { data: symbols } = await cirrus.get(accessToken, `/${Token}`, {
     params: {
-      select: "address,_symbol",
+      select: "address,_symbol,customDecimals",
       "status": "eq.2",
       address: `in.(${supportedAssetAddresses.join(",")})`,
     },
   });
 
-  const symbolMap = new Map(symbols.map((s: any) => [s.address, s._symbol]));
+  const tokenMap = new Map<string, { _symbol?: string; customDecimals?: number | null }>(
+    symbols.map((token: any) => [token.address, token])
+  );
 
   return registryData.cdpEngine.collateralConfigs
-    .filter((config: any) => symbolMap.has(config.asset))
+    .filter((config: any) => tokenMap.has(config.asset))
     .map((config: any) => {
       const cfg = config.CollateralConfig;
+      const token = tokenMap.get(config.asset);
       return {
         asset: config.asset,
-        symbol: symbolMap.get(config.asset),
+        symbol: token?._symbol,
+        decimals: Number(token?.customDecimals ?? 18),
         liquidationRatio: Number(cfg.liquidationRatio) / Number(WAD) * 100,
         minCR: Number(cfg.minCR) / Number(WAD) * 100,
         liquidationPenaltyBps: parseInt(cfg.liquidationPenaltyBps),
@@ -1365,6 +1387,27 @@ export const getSupportedAssets = async (
         isSupported: true,
       };
     });
+};
+
+/** Read-only deployment metadata consumed by SMD's multisig proposal builder. */
+export const getCDPMetadata = async (accessToken: string) => {
+  const [registry, assets] = await Promise.all([
+    getCDPRegistry(accessToken, undefined, {
+      select: "address,cdpEngine,cdpVault,usdst",
+    }, "getCDPMetadata"),
+    getSupportedAssets(accessToken),
+  ]);
+  const usdstAddress = String(registry.usdst || "").replace(/^0x/i, "").toLowerCase();
+  return {
+    registryAddress: registry.address,
+    engineAddress: registry.cdpEngine?.address || registry.cdpEngine,
+    vaultAddress: registry.cdpVault?.address || registry.cdpVault,
+    usdstAddress: registry.usdst,
+    // USDST may be enabled in the engine for protocol bookkeeping, but it cannot be
+    // selected as collateral. Keep it out of governance-aware client pickers.
+    assets: assets.filter((asset) =>
+      String(asset.asset || "").replace(/^0x/i, "").toLowerCase() !== usdstAddress),
+  };
 };
 
 export const getMaxLiquidatable = async (
@@ -1494,7 +1537,7 @@ export const setCollateralConfig = async (
     },
   };
 
-  const builtTx = await buildFunctionTx(tx, userAddress, accessToken);
+  const builtTx = await buildFunctionTx(await governedInput(accessToken, tx), userAddress, accessToken);
   return await postAndWaitForTx(accessToken, () =>
     strato.post(accessToken, StratoPaths.transactionParallel, builtTx)
   );
@@ -1521,7 +1564,7 @@ export const setAssetPaused = async (
     },
   };
 
-  const builtTx = await buildFunctionTx(tx, userAddress, accessToken);
+  const builtTx = await buildFunctionTx(await governedInput(accessToken, tx), userAddress, accessToken);
   return await postAndWaitForTx(accessToken, () =>
     strato.post(accessToken, StratoPaths.transactionParallel, builtTx)
   );
@@ -1547,7 +1590,7 @@ export const setGlobalPaused = async (
     },
   };
 
-  const builtTx = await buildFunctionTx(tx, userAddress, accessToken);
+  const builtTx = await buildFunctionTx(await governedInput(accessToken, tx), userAddress, accessToken);
   return await postAndWaitForTx(accessToken, () =>
     strato.post(accessToken, StratoPaths.transactionParallel, builtTx)
   );
@@ -1574,7 +1617,7 @@ export const setAssetSupported = async (
     },
   };
 
-  const builtTx = await buildFunctionTx(tx, userAddress, accessToken);
+  const builtTx = await buildFunctionTx(await governedInput(accessToken, tx), userAddress, accessToken);
   return await postAndWaitForTx(accessToken, () =>
     strato.post(accessToken, StratoPaths.transactionParallel, builtTx)
   );

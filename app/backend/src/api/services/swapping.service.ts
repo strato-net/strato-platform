@@ -1,5 +1,6 @@
 import { cirrus } from "../../utils/appApiHelper";
 import { buildFunctionTx } from "../../utils/txBuilder";
+import { governedInput } from "./user.service";
 import { executeTransaction } from "../../utils/txHelper";
 import { extractContractName } from "../../utils/utils";
 import { constants } from "../../config/constants";
@@ -25,6 +26,7 @@ import {
   resolveCoinIndex,
   calculateLPFees24h,
   calculatePoolAPY,
+  filterRegisteredPools,
   fetchMultiTokenStablePools,
   fetchStablePoolFees,
   MultiTokenStablePool,
@@ -84,16 +86,23 @@ export const getPools = async (
 ): Promise<PoolList> => {
   const params = buildPoolParams(rawParams, userAddress);
 
-  const [{data: poolData}, { data: factoryData }] = await Promise.all([
+  const [{data: poolData}, { data: factoryData }, { data: registeredPoolRows }] = await Promise.all([
     cirrus.get(accessToken, `/${PoolTable}`, { params }),
     cirrus.get(accessToken, `/${PoolFactory}`, {
       params: { address: "eq." + config.poolFactory, select: "swapFeeRate,lpSharePercent" }
-    })
+    }),
+    cirrus.get(accessToken, `/${PoolFactory}-allPools`, {
+      params: { address: "eq." + config.poolFactory, select: "value" }
+    }),
   ]);
 
-  // Filter out hidden pools and pools with deactivated tokens (status !== 2 = ACTIVE)
+  const rawPools = poolData as RawGetPool[];
+  // Keep only pools registered by the canonical factory, then apply display and token-status filters.
   const ACTIVE_TOKEN_STATUS = "2";
-  const validatedPools = (poolData as RawGetPool[]).filter(
+  const validatedPools = filterRegisteredPools(
+    rawPools,
+    Array.isArray(registeredPoolRows) ? registeredPoolRows : []
+  ).filter(
     pool => !config.hiddenSwapPools.has(pool.address)
       && pool.tokenA.status === ACTIVE_TOKEN_STATUS
       && pool.tokenB.status === ACTIVE_TOKEN_STATUS
@@ -127,7 +136,10 @@ export const getPools = async (
   // Replace or add multi-token stable pools. These pools also appear in the BlockApps-Pool table
   // (from Pool(pool).setFeeParameters()) but with invalid tokenA/tokenB. Replace those entries
   // with properly built multi-token pool entries.
-  const multiTokenStablePools = await fetchMultiTokenStablePools(accessToken);
+  const multiTokenStablePools = filterRegisteredPools(
+    await fetchMultiTokenStablePools(accessToken),
+    Array.isArray(registeredPoolRows) ? registeredPoolRows : []
+  );
   await Promise.all(multiTokenStablePools.map(async (stablePool) => {
     try {
       const poolEntry = await buildMultiTokenPoolEntry(
@@ -900,12 +912,12 @@ export const createPool = async (
   userAddress: string
 ): Promise<TransactionResponse> => {
   const { isStable, ...restBody } = body;
-  const tx = await buildFunctionTx({
+  const tx = await buildFunctionTx(await governedInput(accessToken, {
     contractName: extractContractName(PoolFactory),
     contractAddress: constants.poolFactory,
     method: isStable ? "createStablePool" : "createPool",
     args: restBody,
-  }, userAddress, accessToken);
+  }), userAddress, accessToken);
 
   return executeTransaction(accessToken, tx);
 };
@@ -1154,7 +1166,7 @@ export const setPoolRates = async (
   const { poolAddress, swapFeeRate, lpSharePercent } = setPoolRatesParams;
 
   // Call setPoolFeeParameters on PoolFactory instead of calling Pool directly
-  const tx = await buildFunctionTx({
+  const tx = await buildFunctionTx(await governedInput(accessToken, {
     contractName: extractContractName(PoolFactory),
     contractAddress: config.poolFactory,
     method: "setPoolFeeParameters",
@@ -1163,7 +1175,7 @@ export const setPoolRates = async (
       newSwapFeeRate: swapFeeRate.toString(),
       newLpSharePercent: lpSharePercent.toString(),
     },
-  }, userAddress, accessToken);
+  }), userAddress, accessToken);
 
   return executeTransaction(accessToken, tx);
 };
@@ -1173,14 +1185,14 @@ export const pausePool = async (
   poolAddress: string,
   userAddress: string
 ): Promise<TransactionResponse> => {
-  const tx = await buildFunctionTx({
+  const tx = await buildFunctionTx(await governedInput(accessToken, {
     contractName: extractContractName(PoolTable),
     contractAddress: poolAddress,
     method: "setPaused",
     args: {
       _isPaused: true,
     },
-  }, userAddress, accessToken);
+  }), userAddress, accessToken);
 
   return executeTransaction(accessToken, tx);
 };
@@ -1190,14 +1202,14 @@ export const unpausePool = async (
   poolAddress: string,
   userAddress: string
 ): Promise<TransactionResponse> => {
-  const tx = await buildFunctionTx({
+  const tx = await buildFunctionTx(await governedInput(accessToken, {
     contractName: extractContractName(PoolTable),
     contractAddress: poolAddress,
     method: "setPaused",
     args: {
       _isPaused: false,
     },
-  }, userAddress, accessToken);
+  }), userAddress, accessToken);
 
   return executeTransaction(accessToken, tx);
 };
@@ -1207,14 +1219,14 @@ export const disablePool = async (
   poolAddress: string,
   userAddress: string
 ): Promise<TransactionResponse> => {
-  const tx = await buildFunctionTx({
+  const tx = await buildFunctionTx(await governedInput(accessToken, {
     contractName: extractContractName(PoolTable),
     contractAddress: poolAddress,
     method: "setDisabled",
     args: {
       _isDisabled: true,
     },
-  }, userAddress, accessToken);
+  }), userAddress, accessToken);
 
   return executeTransaction(accessToken, tx);
 };
@@ -1224,14 +1236,14 @@ export const enablePool = async (
   poolAddress: string,
   userAddress: string
 ): Promise<TransactionResponse> => {
-  const tx = await buildFunctionTx({
+  const tx = await buildFunctionTx(await governedInput(accessToken, {
     contractName: extractContractName(PoolTable),
     contractAddress: poolAddress,
     method: "setDisabled",
     args: {
       _isDisabled: false,
     },
-  }, userAddress, accessToken);
+  }), userAddress, accessToken);
 
   return executeTransaction(accessToken, tx);
 };

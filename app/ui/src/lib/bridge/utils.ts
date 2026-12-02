@@ -3,7 +3,8 @@ import { message } from "antd";
 import { WAD } from "@/lib/constants";
 import { ExternalBridgeStatus, BRIDGE_SCOPES, BRIDGE_NETWORK_NAMES, DEPOSIT_ROUTER_ABI, SUPPORTED_CHAINS, EXTERNAL_BRIDGE_STATUS_LABELS, EXTERNAL_DEPOSIT_REVIEW_STATUS_LABELS, LEGACY_BRIDGE_STATUS_LABELS, UNKNOWN_BRIDGE_STATUS, LEGACY_DEPOSIT_ON_HOLD } from "./constants";
 import type { BridgeToken, CompositeRouteQuoteResponse, BridgeTransaction, BridgeReviewItem } from "@strato/shared-types";
-import { AutoRouteQuoteBinding, BridgeError, WithdrawalPreview } from "./types";
+import { AutoRouteQuoteBinding, BridgeError, PendingDeposit, WithdrawalPreview } from "./types";
+import { ensureHexPrefix } from "@/utils/numberUtils";
 
 export { ExternalBridgeStatus } from "./constants";
 
@@ -66,7 +67,7 @@ export const getBridgeReviewNextStep = (item: BridgeReviewItem, votePending = fa
 /**
  * Normalizes errors from various sources into a consistent BridgeError format
  */
-export function normalizeError(error: any): BridgeError {
+export function normalizeError(error: any, gasSymbol = "ETH"): BridgeError {
   // Handle user rejections first (before other error processing)
   const errorMessage = error?.message || error?.shortMessage || "";
   const errorName = error?.name || "";
@@ -81,6 +82,16 @@ export function normalizeError(error: any): BridgeError {
       code: "USER_REJECTED",
       message: error.message || errorMessage,
       userMessage: "Transaction cancelled. You can try again when ready.",
+    };
+  }
+
+  // Checked before the viem branch: viem's shortMessage for this case is a
+  // sentence getFriendlyMessage does not recognise.
+  if (/insufficient funds|exceeds the balance of the account/i.test(errorMessage)) {
+    return {
+      code: "GAS_ERROR",
+      message: errorMessage,
+      userMessage: `Not enough ${gasSymbol} for this transaction and its network fee. Add ${gasSymbol} to your wallet and try again.`,
     };
   }
 
@@ -107,25 +118,12 @@ export function normalizeError(error: any): BridgeError {
     };
   }
 
-  // Handle network-specific errors
-  if (error?.message?.includes("network")) {
+  // Handle network-specific errors (not our own "reverted on X network" messages)
+  if (/network ?error|failed to fetch|network request failed/i.test(errorMessage)) {
     return {
       code: "NETWORK_ERROR",
       message: error.message,
       userMessage: "Network error. Please check your connection and try again.",
-    };
-  }
-
-  // Handle gas estimation errors
-  if (
-    error?.message?.includes("gas") ||
-    error?.message?.includes("insufficient funds")
-  ) {
-    return {
-      code: "GAS_ERROR",
-      message: error.message,
-      userMessage:
-        "Insufficient funds for gas fees. Please add more ETH to your wallet.",
     };
   }
 
@@ -227,8 +225,6 @@ export function getFriendlyMessage(errorName: string, data?: `0x${string}`): str
     case "execution reverted":
     case "External bridge transaction reverted":
       return "Transaction reverted. Please check your inputs and try again.";
-    case "insufficient funds":
-      return "Insufficient funds for gas fees. Please add more ETH to your wallet.";
     case "network error":
       return "Network error. Please check your connection and try again.";
     case "timeout":
@@ -379,7 +375,29 @@ export const handleCopyToClipboard = async (text: string): Promise<void> => {
   }
 };
 
-export function mergePendingDeposits(apiDeposits: any[], storageKey: string = BRIDGE_SCOPES.fund.pendingDepositsKey): {
+const readPendingDeposits = (): PendingDeposit[] => JSON.parse(localStorage.getItem(BRIDGE_SCOPES.fund.pendingDepositsKey) || '[]');
+
+export function addPendingDeposit(entry: PendingDeposit): void {
+  localStorage.setItem(BRIDGE_SCOPES.fund.pendingDepositsKey, JSON.stringify([...readPendingDeposits(), entry]));
+}
+
+export function removePendingDeposit(txHash: string): void {
+  localStorage.setItem(BRIDGE_SCOPES.fund.pendingDepositsKey, JSON.stringify(readPendingDeposits().filter((p) => p?.externalTxHash !== txHash)));
+}
+
+/** A deposit of the same token to the same recipient sent in the last 10 minutes and not yet seen by the API. */
+export function findRecentPendingDeposit(stratoRecipient: string, stratoToken: string, externalChainId: string): PendingDeposit | undefined {
+  const recipient = ensureHexPrefix(stratoRecipient)?.toLowerCase();
+  const token = ensureHexPrefix(stratoToken)?.toLowerCase();
+  return readPendingDeposits().find((p) =>
+    String(p?.externalChainId) === externalChainId &&
+    ensureHexPrefix(p?.DepositInfo?.stratoRecipient)?.toLowerCase() === recipient &&
+    ensureHexPrefix(p?.DepositInfo?.stratoToken)?.toLowerCase() === token &&
+    Date.now() - Date.parse(p?.block_timestamp) < 10 * 60 * 1000
+  );
+}
+
+export function mergePendingDeposits(apiDeposits: any[], userAddress: string | null, storageKey: string = BRIDGE_SCOPES.fund.pendingDepositsKey): {
   remaining: any[];
 } {
   // Move pending Trade-New submissions recorded before the storage split.
@@ -396,9 +414,11 @@ export function mergePendingDeposits(apiDeposits: any[], storageKey: string = BR
   }
   const pendingRaw = JSON.parse(localStorage.getItem(storageKey) || '[]');
   const apiTxHashes = new Set(apiDeposits.map((tx: any) => tx?.externalTxHash));
-  const remaining = pendingRaw.filter((p: any) => !apiTxHashes.has(p?.externalTxHash));
-  localStorage.setItem(storageKey, JSON.stringify(remaining));
-  return { remaining };
+  const user = ensureHexPrefix(userAddress)?.toLowerCase();
+  const isOwn = (p: any) => !!user && ensureHexPrefix(p?.DepositInfo?.stratoRecipient)?.toLowerCase() === user;
+  const kept = pendingRaw.filter((p: any) => !(isOwn(p) && apiTxHashes.has(p?.externalTxHash)));
+  localStorage.setItem(storageKey, JSON.stringify(kept));
+  return { remaining: kept.filter(isOwn) };
 }
 
 export function assertAutoRouteQuote(

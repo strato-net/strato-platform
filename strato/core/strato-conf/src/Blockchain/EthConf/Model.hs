@@ -224,7 +224,9 @@ data QuarryConf = QuarryConf
 
 data ContractsConf = ContractsConf
   { railgunProxy :: Maybe Address  -- ^ RailgunSmartWallet proxy contract address
-  , nativeTokenAddress :: Address  -- ^ ERC20 treated as native token (e.g. USDST)
+  , nativeTokenAddress :: Address
+    -- ^ ERC20 treated as native token (USDST on the live networks) until the
+    -- STRATO-gas fork; see 'nativeTokenAt'.
   , nativeTokenBalancesField :: Maybe String
     -- ^ Name of the native token's balances mapping in SolidVM storage, so
     -- eth_getBalance can be answered from the SQL state mirror instead of a
@@ -271,9 +273,24 @@ data NetworkConf = NetworkConf
   , chainId :: Integer
   , httpPort :: Int
   , txSizeLimit :: Int
-  , gasLimit :: Integer
   , blockPeriodMs :: Int
   , roundPeriodS :: Int
+  -- | Seconds a non-proposing validator waits for the current proposer to
+  -- propose a block before driving a round change to rotate past it. Local
+  -- policy, not consensus: it only governs when this node initiates a round
+  -- change, so nodes with different values do not fork, they only differ on
+  -- how quickly they abandon a slow or dead proposer. Must be positive.
+  , proposalTimeoutS :: Int
+  -- | Seconds a proposed block's header timestamp may run ahead of this node's
+  -- clock before the node refuses to vote for it (a rejected proposal triggers
+  -- a round change). Local policy, not consensus: it is consulted only while
+  -- voting, never when replaying or syncing committed blocks, so nodes with
+  -- different values do not fork, they only differ on which proposals they
+  -- vote for. Must be positive: stamps are rounded to the nearest second, so
+  -- an honest proposer can legitimately run up to half a second ahead, plus
+  -- whatever clock skew separates the validators. The default matches the
+  -- tolerance common Ethereum clients use.
+  , maxTimestampDriftS :: Int
   -- | Block number from which stake-weighted proposer selection (BlockHeaderV3)
   -- is in force. 'Nothing' means "from genesis". Every node of a network must
   -- agree on this value.
@@ -300,24 +317,39 @@ instance FromJSON NetworkConf where
       <*> v .:? "chainId" .!= computeChainId net
       <*> v .:? "httpPort" .!= 8081
       <*> v .:? "txSizeLimit" .!= 2097152
-      <*> v .:? "gasLimit" .!= 1000000
       <*> v .:? "blockPeriodMs" .!= 1000
       <*> v .:? "roundPeriodS" .!= 3600
-      <*> v .:? "stakingActivationBlock" .!= defaultStakingActivationBlock net
+      <*> v .:? "proposalTimeoutS" .!= 10
+      <*> v .:? "maxTimestampDriftS" .!= defaultMaxTimestampDriftS
+      <*> (fixedHeight net (defaultStakingActivationBlock net) <$> v .:? "stakingActivationBlock" .!= defaultStakingActivationBlock net)
       <*> v .:? "stakingContractAddress" .!= defaultStakingContractAddress net
-      <*> v .:? "stakingEventsFromGovernanceBlock" .!= defaultStakingEventsFromGovernanceBlock net
+      <*> (fixedHeight net (defaultStakingEventsFromGovernanceBlock net) <$> v .:? "stakingEventsFromGovernanceBlock" .!= defaultStakingEventsFromGovernanceBlock net)
+
+-- | The staking heights of upquark and helium are the network's, not a node's:
+-- a node that kept an earlier height in its ethconf.yaml would switch rules at
+-- a different block from the rest. On those networks the height in the file is
+-- ignored and the one defined here is used.
+fixedHeight :: String -> Maybe Integer -> Maybe Integer -> Maybe Integer
+fixedHeight net height configured
+  | net == "upquark" || take 6 net == "helium" = height
+  | otherwise = configured
 
 -- | Sentinel meaning "staking activation has not been scheduled yet" — used as
 -- the default for networks that already exist so that a node upgrade never
--- switches consensus rules on its own. Set an explicit height in ethconf.yaml.
+-- switches consensus rules on its own. Set an explicit height in ethconf.yaml
+-- (upquark and helium take theirs from here instead, see 'fixedHeight').
 stakingNotScheduled :: Integer
 stakingNotScheduled = 2 ^ (62 :: Int)
+
+-- | Default for 'maxTimestampDriftS'.
+defaultMaxTimestampDriftS :: Int
+defaultMaxTimestampDriftS = 15
 
 -- | Existing live networks default to "not scheduled"; anything else (fresh
 -- dev/test networks) activates from genesis.
 defaultStakingActivationBlock :: String -> Maybe Integer
 defaultStakingActivationBlock net
-  | net == "upquark" = Just 1000000
+  | net == "upquark" = Just 1010000
   | net `elem` ["lithium", "mercata", "mercata-hydrogen", "uranium"] = Just stakingNotScheduled
   | take 6 net == "helium" = Just 250000
   | otherwise = Nothing
@@ -357,6 +389,40 @@ stakeEventSourceAt :: NetworkConf -> Integer -> Maybe Address
 stakeEventSourceAt conf height
   | maybe False (height >=) (stakingEventsFromGovernanceBlock conf) = Just governanceAddress
   | otherwise = stakingContractAddress conf
+
+-- | The STRATO token on the networks whose native currency migrates to it.
+stratoTokenAddress :: String -> Maybe Address
+stratoTokenAddress net
+  | take 6 net == "helium" = Just 0x8ee9a3391e38176feebf5d43cb2c1d6c4f728b04
+  | net == "upquark" = Just 0x2ca3e170e6714282da77815f7864b17f612f5f83
+  | net == "forktest" = Just 0xac621a150f49198036f84ffe90b4f2286b623583
+  | otherwise = Nothing
+
+-- | Block from which STRATO is the native currency: what eth_getBalance
+-- reports and what a native-value transfer moves. Fees already burn STRATO
+-- wherever DeciderState points at a FeeRouter; the native-token switch is
+-- consensus-visible, so a live network keeps the configured token until its
+-- flag day (helium: 2026-10-19 tip 804099 + 50000, rounded up to 900000;
+-- upquark: 1000000, ahead of its staking activation at 1010000;
+-- forktest: the mainnet-activation rehearsal, far enough past its idle tip
+-- that the lazy-block network only reaches it when driven there).
+-- A network without a STRATO token never leaves it.
+stratoGasForkBlock :: String -> Integer
+stratoGasForkBlock net
+  | take 6 net == "helium" = 900000
+  | net == "upquark" = 1000000
+  | net == "forktest" = 1000
+  | otherwise = 0
+
+-- | The token native balances and native-value transfers refer to at this
+-- height. Proposer, verifier and the RPC all go through this, so every side
+-- switches at the same block.
+nativeTokenAt :: EthConf -> Integer -> Address
+nativeTokenAt conf height
+  | height >= stratoGasForkBlock net, Just strato <- stratoTokenAddress net = strato
+  | otherwise = nativeTokenAddress (contractsConfig conf)
+  where
+    net = network (networkConfig conf)
 
 -- EIP-155 chain ID: keccak256(networkName), first 6 bytes (48 bits).
 -- Fits in JS Number.MAX_SAFE_INTEGER with room for v = chainId * 2 + 35.
@@ -510,9 +576,10 @@ instance Default NetworkConf where
     , chainId = computeChainId "upquark"
     , httpPort = 8081
     , txSizeLimit = 2097152  -- 2 MiB
-    , gasLimit = 1000000
     , blockPeriodMs = 1000   -- minimum delay between blocks
     , roundPeriodS = 3600    -- backstop: seconds without progress before a forced round change
+    , proposalTimeoutS = 10  -- seconds to wait for the current proposer before rotating past it
+    , maxTimestampDriftS = defaultMaxTimestampDriftS
     , stakingActivationBlock = defaultStakingActivationBlock "upquark"
     , stakingContractAddress = defaultStakingContractAddress "upquark"
     , stakingEventsFromGovernanceBlock = defaultStakingEventsFromGovernanceBlock "upquark"

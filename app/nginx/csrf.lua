@@ -140,7 +140,7 @@ function _M.is_browser_request()
         "curl/", "Wget/", "python%-requests/", "python%-urllib", "Go%-http%-client",
         "PostmanRuntime/", "insomnia/", "HTTPie/", "node%-fetch", "axios/",
         "okhttp/", "Java/", "Apache%-HttpClient", "Dart/", "Ruby", "PHP/", "RestSharp/",
-        "restish", "Stripe/"
+        "restish"
     }
 
     for _, pattern in ipairs(api_client_patterns) do
@@ -336,6 +336,7 @@ local wallet_auth_routes = {
 }
 
 local wallet_auth_route_prefixes = {
+    "/api/airdrop/",
     "/api/cdp/",
     "/api/earn/",
     "/api/lend/",
@@ -350,7 +351,7 @@ local wallet_auth_route_prefixes = {
     "/api/tokens/",
     "/api/trade/",
     "/api/user/admin/",
-    "/api/vault/"
+    "/api/vesting/"
 }
 
 -- STRATO node endpoints used by self-custody (external wallet) signing flows,

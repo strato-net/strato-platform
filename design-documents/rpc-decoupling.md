@@ -14,8 +14,10 @@ strato-api's Postgres-backed endpoints (`/eth/v1.2/account`, `/eth/v1.2/storage`
 which on an API-role node read the Aurora reader endpoint:
 
 - **`eth_getBalance`**: the native token's balances mapping row
-  `_balances[<40 lowercase hex digits>]` on `nativeTokenAddress`
-  (`storage` table, joined to `address_state_ref`). A missing row is a zero
+  `_balances[<40 lowercase hex digits>]` on the native token at the latest
+  block (`nativeTokenAt`: `nativeTokenAddress` until the STRATO-gas fork,
+  the network's STRATO token after it; `storage` table, joined to
+  `address_state_ref`). A missing row is a zero
   balance. The mapping name is configurable as
   `contracts.nativeTokenBalancesField` in ethconf (default `_balances`,
   the OpenZeppelin layout the Mercata token uses). With no native token
@@ -398,7 +400,7 @@ trips with promotion after 32 slots and 67 without, and the next call
 none.
 
 **Live follower mirror (2026-09-11).** The run happened on a core cell
-deployed with the ha-infra repo's `core-cell` into a personal AWS account against an
+deployed with `infra/core-cell` into a personal AWS account against an
 Aurora cluster from its `data-plane`: a full node (`--role=node`) that
 synced Mercata **mainnet** from genesis (194.8k blocks in about eight hours,
 bound by the p2p block fetch) and then followed the live tip, its indexer

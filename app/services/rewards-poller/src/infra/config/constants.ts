@@ -2,6 +2,10 @@ export const ERROR_FILE_NAME = "rewards-poller-error.flag";
 export const BLOCK_TRACKING_FILE = "lastProcessedBlock.json";
 export const BONUS_TRACKING_FILE = "lastBonusRun.json";
 
+// Rows per Cirrus request when a read is paged. Cirrus cuts a response at its
+// own row limit (POSTGREST_MAX_ROWS) without an error
+export const CIRRUS_PAGE_SIZE = 1000;
+
 export const REQUIRED_ENV_VARS = [
   "BA_USERNAME",
   "BA_PASSWORD",
@@ -17,6 +21,7 @@ export const REQUIRED_ENV_VARS = [
 export const DEFAULTS = {
   usdstAddress: "937efa7e3a77e20bbdbd7c0d32b6514f368c1010",
   voucherAddress: "000000000000000000000000000000000000100e",
+  adminRegistryAddress: "000000000000000000000000000000000000100c",
   pollingIntervalMs: 10 * 60 * 1000,
   maxBatchSize: 50,
   bonusCronSchedule: "0 3,9,15,21 * * *",

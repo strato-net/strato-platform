@@ -13,6 +13,7 @@ import BlockApps.Crossmon (recordMaxBlockNumber)
 import BlockApps.Logging
 import Blockchain.Context
 import Blockchain.Data.Block
+import Blockchain.Data.RLP
 import Blockchain.Data.BlockHeader (BlockHeader)
 import qualified Blockchain.Data.BlockHeader as BlockHeader
 import Blockchain.Data.Transaction
@@ -22,6 +23,7 @@ import Blockchain.Strato.Model.Class
 import Blockchain.Strato.Model.Keccak256
 import Blockchain.Verification
 import Control.Monad
+import qualified Data.ByteString as B
 import Blockchain.Model.SyncState (BestSequencedBlock, bestSequencedBlockNumber)
 import qualified Control.Monad.Change.Modify as Mod
 import Data.List hiding (insert, lookup)
@@ -30,6 +32,33 @@ import qualified Data.Set as Set
 import qualified Data.Text as T
 import Text.Tools
 import Prelude hiding (lookup)
+
+-- | The most headers one connection keeps waiting for their bodies: two
+-- GetBlockHeaders answers' worth. A peer may send headers it was not asked for
+-- (P2pPushBlocks does, to help a lagging node catch up), so without a bound a
+-- peer streaming made-up headers above our tip grew the cache until the
+-- process ran out of memory. The oldest waiting headers are kept: they are the
+-- ones sync needs next.
+remainingHeadersCap :: Int
+remainingHeadersCap = 2 * Conf.maxReturnedHeaders (p2pConfig ethConf)
+
+-- | The most bytes of headers one connection keeps waiting, besides the count.
+-- Real headers are around a kilobyte, so a full cache of them stays far below
+-- this.
+remainingHeadersBytesCap :: Int
+remainingHeadersBytesCap = 8 * 1024 * 1024
+
+-- | The longest prefix whose encoded headers fit in the given number of bytes,
+-- and always the first header: one too big for the cap on its own would
+-- otherwise never be fetched, and sync would stop at it. A single header is
+-- already bounded by the message size.
+takeWithinBytes :: Int -> [BlockHeader] -> [BlockHeader]
+takeWithinBytes _ [] = []
+takeWithinBytes budget (first : rest) = first : go (budget - size first) rest
+  where
+    size = B.length . rlpSerialize . rlpEncode
+    go left (h : hs) | size h <= left = h : go (left - size h) hs
+    go _ _ = []
 
 class HasHeaderCache m where
   isBodyRequestActive :: m Bool
@@ -53,9 +82,11 @@ instance MonadP2P m => HasHeaderCache m where
     -- wipe. Stale sub-tip entries similarly accumulated forever.
     let inFlightHashes = Set.fromList $ blockHeaderHash <$> inFlight
         !combined =
-          filter ((`Set.notMember` inFlightHashes) . blockHeaderHash)
+          takeWithinBytes remainingHeadersBytesCap
+            . take remainingHeadersCap
+            . filter ((`Set.notMember` inFlightHashes) . blockHeaderHash)
             . pruneAndDedupHeaders myBest
-            $ alreadyRequestedRemainingHeaders ++ headers
+            $ alreadyRequestedRemainingHeaders ++ take remainingHeadersCap headers
     length combined `seq` putRemainingBHeaders combined
 
   getBodiesToFetch = do

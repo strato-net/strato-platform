@@ -8,12 +8,13 @@ import { useBridgeContext } from "@/context/BridgeContext";
 import { useToast } from "@/hooks/use-toast";
 import { useWithdrawalExecute } from "@/hooks/trade/useRouteExecute";
 import { api } from "@/lib/axios";
-import { BRIDGE_OUT_FEE, WAD, usdstAddress } from "@/lib/constants";
+import { BRIDGE_OUT_CALLS, WAD } from "@/lib/constants";
 import { BRIDGE_MODE_LABELS } from "@/lib/bridge/constants";
 import { normalizeRouteAddress } from "@/lib/route";
 import { getWithdrawalPreview, isWithdrawalRouteAvailable } from "@/lib/bridge/utils";
 import type { WithdrawalConfirmation, WithdrawalPreview, WithdrawalWidgetProps } from "@/lib/bridge/types";
 import { computeMaxTransferable, handleAmountInputChange } from "@/utils/transferValidation";
+import { feeShortfall } from "@/utils/feeUtils";
 import { formatBalance, formatUnits, safeParseUnits } from "@/utils/numberUtils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -28,7 +29,7 @@ import RouteProgressDialog from "./RouteProgressDialog";
 
 export default function WithdrawalWidget({ catalog, active, feeBalancesReady, onPendingChange, onSubmitted }: WithdrawalWidgetProps) {
   const { isLoggedIn, userAddress, isAppAuthenticated, externalEvmWalletAddress } = useUser();
-  const { usdstBalance, voucherBalance, usdstBalanceError, fetchUsdstBalance } = useTokenContext();
+  const { feeQuote, usdstBalanceError, fetchUsdstBalance } = useTokenContext();
   const { fetchTokens } = useUserTokens();
   const { triggerWithdrawalRefresh } = useBridgeContext();
   const { toast } = useToast();
@@ -56,13 +57,8 @@ export default function WithdrawalWidget({ catalog, active, feeBalancesReady, on
     enabled: active && isLoggedIn && !!userAddress && !!route,
     refetchInterval: active ? 15_000 : false,
   });
-  const fee = safeParseUnits(BRIDGE_OUT_FEE);
-  let feeError = usdstBalanceError || "";
-  let maximum = BigInt(computeMaxTransferable(balance.data ?? "0", normalizeRouteAddress(route?.stratoToken ?? "") === normalizeRouteAddress(usdstAddress),
-    voucherBalance, usdstBalance, fee.toString(), () => {}));
-  if (!feeError && BigInt(usdstBalance || "0") + BigInt(voucherBalance || "0") < fee) {
-    feeError = `You need ${BRIDGE_OUT_FEE} USDST for fees; you have ${formatUnits(BigInt(usdstBalance || "0") + BigInt(voucherBalance || "0"))} including vouchers.`;
-  }
+  const feeError = usdstBalanceError || (feeQuote ? feeShortfall(feeQuote, BRIDGE_OUT_CALLS) : "");
+  let maximum = BigInt(computeMaxTransferable(balance.data ?? "0", route?.stratoToken, BRIDGE_OUT_CALLS, feeQuote, () => {}));
   const available = maximum;
   const factor = BigInt(route?.rebaseFactor || "0");
   const cap = BigInt(route?.maxPerWithdrawal || "0");

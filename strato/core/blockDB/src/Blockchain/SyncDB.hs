@@ -18,7 +18,7 @@ module Blockchain.SyncDB
     forceBestBlockInfo,
     commonAncestorHelper,
     getWorldBestBlockInfo,
-    updateWorldBestBlockInfo,
+    putWorldBestBlockInfo,
     getSyncStatus,
     getSyncStatusNow,
     getCirrusBestBlockNumber,
@@ -46,11 +46,11 @@ import qualified Data.UUID                             as UUID
 import qualified Data.UUID.V4                          as UUID
 import           System.IO.Unsafe                      (unsafePerformIO)
 import           Database.Esqueleto.Legacy
+import           Data.Int                              (Int64)
 import qualified Database.Persist.Sql                  as SQL
 import           Database.Persist.SqlBackend           (getRDBMS)
 import           Database.Redis                        (Redis, RedisCtx)
 import qualified Database.Redis                        as REDIS
-import           System.Random                         (randomIO)
 import qualified Text.Colors                           as CL
 import           Text.Format
 import           Text.RawString.QQ
@@ -140,49 +140,6 @@ getBestBlockInfo' key =
         where
           BestBlock sha num = fromValue bs
 
-releaseRedlockScript :: S8.ByteString
-releaseRedlockScript =
-  S8.pack . unlines $
-    [ "if redis.call(\"get\",KEYS[1]) == ARGV[1] then",
-      "    return redis.call(\"del\",KEYS[1])",
-      "else",
-      "    return 0",
-      "end "
-    ]
-
-worldBestBlockRedlockKey :: S8.ByteString
-worldBestBlockRedlockKey = "<worldbest_redlock>"
-{-# INLINE worldBestBlockRedlockKey #-}
-
-defaultRedlockTTL :: Int -- in milliseconds
-defaultRedlockTTL = 3000
-
-defaultRedlockBackoff :: Int -- in microseconds
-defaultRedlockBackoff = 100 {- ms -} * 1000 {- us/ms -}
-
-redisSetNXPX :: (RedisCtx m f) => S8.ByteString -> S8.ByteString -> Int -> m (f REDIS.Status)
-redisSetNXPX key value lockTTL = REDIS.sendRequest ["SET", key, value, "NX", "PX", S8.pack (show lockTTL)]
-
-acquireRedlock :: S8.ByteString -> Int -> Redis (Either REDIS.Reply S8.ByteString)
-acquireRedlock key lockTTL = do
-  random <- S8.pack . (show :: Integer -> String) <$> liftIO randomIO
-  reply <- redisSetNXPX key random lockTTL
-  return $ case reply of
-    Right REDIS.Ok -> Right random
-    Right (REDIS.Status "") -> Left $ REDIS.SingleLine "could not acquire the lock due to NX condition unmet"
-    Right (REDIS.Status s) -> Left . REDIS.SingleLine $ "Somehow got a nonempty status, which makes no fucking sense: " `S8.append` s
-    Right REDIS.Pong -> Left $ REDIS.SingleLine "Somehow got a \"PONG\", which makes no fucking sense."
-    Left err -> Left err
-
-releaseRedlock :: S8.ByteString -> S8.ByteString -> Redis (Either REDIS.Reply Bool)
-releaseRedlock key lock = REDIS.eval releaseRedlockScript [key] [lock]
-
-acquireWorldBestBlockRedlock :: Int -> Redis (Either REDIS.Reply S8.ByteString)
-acquireWorldBestBlockRedlock = acquireRedlock worldBestBlockRedlockKey
-
-releaseWorldBestBlockRedlock :: S8.ByteString -> Redis (Either REDIS.Reply Bool)
-releaseWorldBestBlockRedlock = releaseRedlock worldBestBlockRedlockKey
-
 worldBestBlockKey :: S8.ByteString
 worldBestBlockKey = "<worldbest>"
 {-# INLINE worldBestBlockKey #-}
@@ -190,48 +147,16 @@ worldBestBlockKey = "<worldbest>"
 getWorldBestBlockInfo :: Redis (Maybe BestBlock)
 getWorldBestBlockInfo = getBestBlockInfo' worldBestBlockKey
 
-updateWorldBestBlockInfo :: Keccak256 -> Integer -> Redis (Either REDIS.Reply Bool)
-updateWorldBestBlockInfo sha num = withRetryCount 0
-  where
-    withRetryCount :: Int -> Redis (Either REDIS.Reply Bool)
-    withRetryCount theRetryCount = do
-      maybeLockID <- acquireWorldBestBlockRedlock defaultRedlockTTL
-      case maybeLockID of
-        Left err -> do
-          when (theRetryCount /= 0 && theRetryCount `mod` 5 == 0) $ do
-            liftLog $ $logWarnS "updateWorldBestBlockInfo" . T.pack $ "Could not acquire redlock after " ++ show theRetryCount ++ " attempts, will retry; " ++ show err
-            liftIO $ threadDelay defaultRedlockBackoff -- todo make backoff a factor instead of a fixed backoff
-          withRetryCount $ theRetryCount + 1
-        Right lockID -> do
-          liftLog $ $logDebugS "updateWorldBestBlockInfo" "Acquired lock"
-          maybeExistingWBBI <- getWorldBestBlockInfo
-          case maybeExistingWBBI of
-            Nothing -> do
-              liftLog $ $logWarnS "updateWorldBestBlockInfo" "No WorldBestBlock in Redis, will force"
-              forceBestBlockInfo' worldBestBlockKey (BestBlock sha num) >>= \case
-                Right _ -> pure ()
-                Left err -> error $ "Failed to force world best block in Redis: " ++ show err
-              checkAndUpdateSyncStatus
-              releaseAndFinalize lockID True
-            Just (BestBlock _ oldNumber) -> do
-              liftLog $ $logDebugS "updateWorldBestBlockInfo" $ T.pack ("oldNumber = " ++ show oldNumber ++ "; newNumber = " ++ show num)
-              let willUpdate = oldNumber <= num
-              if willUpdate
-                then do
-                  liftLog $ $logDebugS "updateWorldBestBlockInfo" . T.pack $ "Updating best block: " ++ show num
-                  forceBestBlockInfo' worldBestBlockKey (BestBlock sha num) >>= \case
-                    Right _ -> pure ()
-                    Left err -> error $ "Failed to update world best block in Redis: " ++ show err
-                  checkAndUpdateSyncStatus
-                else liftLog $ $logDebugS "updateWorldBestBlockInfo" "Not updating"
-              releaseAndFinalize lockID willUpdate
-      where
-        releaseAndFinalize lockID didUpdate = do
-          didRelease <- releaseWorldBestBlockRedlock lockID
-          return $ case didRelease of
-            Right True -> Right didUpdate
-            Right False -> Left $ REDIS.SingleLine "Couldn't release redlock, it either expired or we had the wrong key"
-            err -> err
+-- | Record the best block the connected peers agree on. Unlike the node's own best
+-- block this is not a high-water mark: p2p recomputes it from the peers' current
+-- claims, so it also comes down when a peer that overstated its height is outvoted
+-- or disconnects.
+putWorldBestBlockInfo :: BestBlock -> Redis ()
+putWorldBestBlockInfo best = do
+  forceBestBlockInfo' worldBestBlockKey best >>= \case
+    Right _ -> pure ()
+    Left err -> error $ "Failed to update world best block in Redis: " ++ show err
+  checkAndUpdateSyncStatus
 
 -- Put this after any "best block" or "world best block" update.
 -- We can't put this in the update functions themselves since multiExec fudges things up
@@ -310,6 +235,7 @@ class HasSyncDB m where
   getNewSyncTask :: Host -> Integer -> m (Maybe SyncTask)
   setSyncTaskFinished :: SyncTask -> m ()
   setSyncTaskNotReady :: m ()
+  reopenSyncTask :: Integer -> m ()
 
 -- Each handler has its own thread; the process namespace prevents ID reuse
 -- after a restart, without passing a connection ID through the P2P monad.
@@ -360,6 +286,10 @@ instance HasPeerStore m => HasSyncDB m where
     connectionId <- liftIO syncConnectionId
     now <- liftIO getCurrentTime
     let oneMinuteAgo = addUTCTime (-60) now
+        -- An integer: Integer persists as text, and SQLite orders every
+        -- integer below every text value, so the bound never held there.
+        -- Clamped to 0..maxBound first, so the conversion cannot wrap.
+        chiliadLimit = SQL.PersistInt64 . fromInteger . max 0 . min (toInteger (maxBound :: Int64)) $ 1 + highestBlockNum `div` 1000
     rdbms <- getRDBMS <$> ask
 
     -- The SQLite peer store has no row locks (a writer holds the whole file
@@ -416,14 +346,14 @@ instance HasPeerStore m => HasSyncDB m where
               SELECT (SELECT COALESCE(MAX("chiliad") + 1, 0) FROM "sync_task"), ?, ?, 'Assigned', ?
               WHERE (SELECT COALESCE(MAX("chiliad") + 1, 0) FROM "sync_task") < ?
               RETURNING ??
-            |] [toPersistValue now, toPersistValue host, toPersistValue connectionId, toPersistValue $ 1 + highestBlockNum `div` 1000]
+            |] [toPersistValue now, toPersistValue host, toPersistValue connectionId, chiliadLimit]
           else SQL.rawSql
             [r|
               INSERT INTO sync_task (host, connection_id)
               SELECT ?, ?
               WHERE (SELECT CASE WHEN is_called THEN last_value + 1 ELSE last_value END FROM chiliad) < ?
               RETURNING ??
-            |] [toPersistValue host, toPersistValue connectionId, toPersistValue $ 1 + highestBlockNum `div` 1000]
+            |] [toPersistValue host, toPersistValue connectionId, chiliadLimit]
 
         case results of
           [v] -> return $ Just $ SQL.entityVal v
@@ -453,5 +383,24 @@ instance HasPeerStore m => HasSyncDB m where
         (syncTask^.SyncTaskConnectionId ==. val (Just connectionId))
         &&.
         (syncTask^.SyncTaskStatus ==. val Assigned)
+        )
+    return ()
+
+  -- A chiliad is marked finished once its bodies are downloaded, not once
+  -- they are sequenced, so a block the sequencer drops (e.g. one on the
+  -- malformed-block blacklist) leaves a finished chiliad nothing will ever
+  -- fetch again. Make it assignable, with the epoch as its assignment time so
+  -- 'getNewSyncTask' hands it out before anything else.
+  reopenSyncTask chiliad = peerQuery $ do
+    update $ \syncTask -> do
+      set syncTask
+        [ SyncTaskStatus =. val NotReady,
+          SyncTaskAssignmentTime =. val (UTCTime (fromGregorian 1970 1 1) 0),
+          SyncTaskConnectionId =. val Nothing
+        ]
+      where_ (
+        (syncTask^.SyncTaskChiliad ==. val (fromIntegral chiliad))
+        &&.
+        (syncTask^.SyncTaskStatus ==. val Finished)
         )
     return ()

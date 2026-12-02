@@ -10,7 +10,7 @@ import Blockchain.Init.ComposeTypes
 import Blockchain.Init.BuildMetadata
 import Blockchain.Init.EthConf (containerMode, nodeHostname)
 import Blockchain.Init.Role
-import Blockchain.Init.Options (flags_appUrl, flags_bundledApp, flags_bundledSmd, flags_smdUrl, flags_bundledPostgrest, flags_discoveryPort, flags_ingressListen, flags_ingressPort, flags_jsonrpc, flags_p2pPort, flags_pghost, flags_pgReaderHost, flags_kafkaLogRetentionBytes, flags_kafkaLogRetentionHours, flags_kafkaLogSegmentBytes, flags_localAuth, flags_monitoring, flags_publicStratoRpc, flags_repoUrl, flags_sslDir)
+import Blockchain.Init.Options (flags_appUrl, flags_bundledApp, flags_bundledSmd, flags_smdUrl, flags_bundledPostgrest, flags_discoveryPort, flags_ingressListen, flags_ingressPort, flags_jsonrpc, flags_p2pPort, flags_pghost, flags_pguser, flags_pgReaderHost, flags_kafkaLogRetentionBytes, flags_kafkaLogRetentionHours, flags_kafkaLogSegmentBytes, flags_localAuth, flags_monitoring, flags_publicStratoRpc, flags_repoUrl, flags_sslDir)
 import Control.Monad.Composable.Streaming.DockerConfig (BrokerConfig(..), brokerConfig)
 import Strato.Version (stratoVersionTag)
 import Data.Default (def)
@@ -127,17 +127,13 @@ generateDockerCompose role = do
             , ("STRATO_NATIVE_BRIDGE", "${STRATO_NATIVE_BRIDGE:-}")
             , ("STRATO_NATIVE_CUSTODY_VAULT", "${STRATO_NATIVE_CUSTODY_VAULT:-}")
             , ("WAGMI_PROJECT_ID", "${WAGMI_PROJECT_ID:-}")
-            , ("STRIPE_SECRET_KEY", "${STRIPE_SECRET_KEY:-}")
-            , ("STRIPE_PUBLISHABLE_KEY", "${STRIPE_PUBLISHABLE_KEY:-}")
-            , ("STRIPE_WEBHOOK_SECRET", "${STRIPE_WEBHOOK_SECRET:-}")
-            , ("ONRAMP_HOT_WALLET_ADDRESS", "${ONRAMP_HOT_WALLET_ADDRESS:-}")
-            , ("BA_USERNAME", "${BA_USERNAME:-}")
-            , ("BA_PASSWORD", "${BA_PASSWORD:-}")
             , ("SAVE_USDST_VAULT", "${SAVE_USDST_VAULT:-}")
             , ("SENDGRID_API_KEY", "${SENDGRID_API_KEY:-}")
+            , ("PARTNER_REFERRALS_URL", "${PARTNER_REFERRALS_URL:-}")
+            , ("PARTNER_INTERNAL_KEY", "${PARTNER_INTERNAL_KEY:-}")
             , ("postgres_host", pgReaderHost)
             , ("postgres_port", "5432")
-            , ("postgres_user", "postgres")
+            , ("postgres_user", flags_pguser)
             ]
             ++ containerOnly [("STRATO_HOSTNAME", "strato")]
         , entrypoint = Just ["/bin/sh", "-c"]
@@ -183,7 +179,7 @@ generateDockerCompose role = do
         , environment = Just $ Map.fromList $
             [ ("postgres_host", pgWriterHost)
             , ("postgres_port", "5432")
-            , ("postgres_user", "postgres")
+            , ("postgres_user", flags_pguser)
             ]
             -- apex reads the last block and validators from Redis wherever the
             -- node has one, so it starts after Redis. On a validator it requires
@@ -239,8 +235,9 @@ generateDockerCompose role = do
         , environment = Just $ Map.fromList
             [ ("PG_ENV_POSTGRES_DB", "cirrus")
             , ("PG_ENV_POSTGRES_HOST", pgReaderHost)
-            , ("PG_ENV_POSTGRES_USER", "postgres")
+            , ("PG_ENV_POSTGRES_USER", flags_pguser)
             , ("PG_PORT_5432_TCP_PORT", "5432")
+            , ("POSTGREST_ANONYMOUS", flags_pguser)
             , ("POSTGREST_LOG_LEVEL", "error")
             ]
         , volumes = Just
@@ -254,11 +251,12 @@ generateDockerCompose role = do
         }
 
   let postgres = def
-        { image = "postgres:14.18"
+        { image = imageRef "postgres" hashPostgres
         , shm_size = Just "1g"
         , user = Just userGid
         , environment = Just $ Map.fromList
-            [ ("POSTGRES_DB", "eth")
+            [ ("POSTGRES_USER", "strato_admin")
+            , ("POSTGRES_DB", "eth")
             , ("POSTGRES_PASSWORD_FILE", "/run/secrets/postgres_password")
             ]
         , volumes = Just
@@ -267,10 +265,10 @@ generateDockerCompose role = do
             , "./secrets/postgres_password:/run/secrets/postgres_password:ro"
             ]
         , entrypoint = Just ["/bin/sh", "-c"]
-        , command = Just ["exec docker-entrypoint.sh postgres -c max_connections=800 -c shared_buffers=512MB >> /logs/postgres.log 2>&1"]
+        , command = Just ["exec docker-entrypoint.sh postgres -c hba_file=/etc/postgresql/pg_hba.conf -c max_connections=800 -c shared_buffers=512MB >> /logs/postgres.log 2>&1"]
         , restart = Just "unless-stopped"
         , healthcheck = Just Healthcheck
-            { test = ["CMD-SHELL", "pg_isready -U postgres"]
+            { test = ["CMD-SHELL", "pg_isready -U " ++ flags_pguser ++ " -d postgres"]
             , interval = Just "2s"
             , timeout = Just "2s"
             , retries = Just 10
@@ -317,6 +315,11 @@ generateDockerCompose role = do
             -- Extra set_real_ip_from CIDRs, taken from the host environment
             -- at compose up; empty by default.
             , ("NGINX_TRUST_PROXY_CIDRS", "${NGINX_TRUST_PROXY_CIDRS:-}")
+            -- Rate limits of /rpc in requests per second, taken the same
+            -- way: per client address (25 when empty) and for all clients
+            -- together (200 when empty).
+            , ("RPC_RATE_LIMIT_PER_IP", "${RPC_RATE_LIMIT_PER_IP:-}")
+            , ("RPC_RATE_LIMIT_TOTAL", "${RPC_RATE_LIMIT_TOTAL:-}")
             ]
             -- The node processes answer by service name, not on the host.
             ++ containerOnly [("API_UPSTREAM_HOST", "strato")]
@@ -406,7 +409,7 @@ generateDockerCompose role = do
         [ "core-api" | not (roleRunsApi role) ]
         ++ [ "nginx" | not (hasService "nginx") ]
         ++ [ "apex" | not (hasService "apex") ]
-        ++ [ "slipstream" | not (roleIndexesSql role) ]
+        ++ [ "slipstream" | not (roleRunsCirrus role) ]
         ++ [ "strato-ingest" | role /= RoleCore ]
 
   let prometheus = def
@@ -430,8 +433,9 @@ generateDockerCompose role = do
         , depends_on = Just $ DependsOnList (withPostgres ["postgres"])
         , extra_hosts = hostGateway
         , environment = Just $ Map.fromList
-            [ ("DSN", "postgres://postgres@" ++ pgWriterHost ++ ":5432/kratos?sslmode=disable")
-            , ("HYDRA_DSN", "postgres://postgres@" ++ pgWriterHost ++ ":5432/hydra?sslmode=disable")
+            [ ("PGUSER", flags_pguser)
+            , ("DSN", "postgres://" ++ flags_pguser ++ "@" ++ pgWriterHost ++ ":5432/kratos?sslmode=disable")
+            , ("HYDRA_DSN", "postgres://" ++ flags_pguser ++ "@" ++ pgWriterHost ++ ":5432/hydra?sslmode=disable")
             ]
         , healthcheck = Just Healthcheck
             { test = ["CMD", "curl", "-f", "http://localhost:4444/.well-known/openid-configuration"]
