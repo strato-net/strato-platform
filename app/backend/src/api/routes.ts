@@ -30,6 +30,7 @@ import metricsRoutes from "./routes/metrics.routes";
 import stakingRoutes from "./routes/staking.routes";
 import psmRoutes from "./routes/psm.routes";
 import vestingRoutes from "./routes/vesting.routes";
+import airdropRoutes from "./routes/airdrop.routes";
 
 const router = Router();
 
@@ -104,6 +105,9 @@ router.use("/staking", stakingRoutes);
 
 // ----- Vesting Routes -----
 router.use("/vesting", vestingRoutes);
+
+// ----- Airdrop Routes -----
+router.use("/airdrop", airdropRoutes);
 
 // ----- PSM Routes -----
 router.use("/psm", psmRoutes);
