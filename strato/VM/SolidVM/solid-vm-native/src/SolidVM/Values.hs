@@ -61,8 +61,8 @@ resolveArgRef src contract cc argType arg = case arg of
               elems <- for [0 .. l' - 1] $ \i ->
                 resolveArgRef src contract cc t' (SReference $ r `MS.snoc` MS.Index (BC.pack $ show i))
               vars <- traverse createVar elems
-              pure . SArray $ V.fromList vars
-            _ -> pure $ SArray V.empty
+              pure . SArray t' $ V.fromList vars
+            _ -> pure $ SArray t' V.empty
         SVMType.Struct _ s -> do
           case (M.lookup s $ contract ^. CC.structs) <|> (M.lookup s $ cc ^. CC.flStructs) of
             Just defs -> do
@@ -83,16 +83,16 @@ resolveArgRef src contract cc argType arg = case arg of
             Nothing -> pure arg
         _ -> createDefaultValue cc contract argType
       v' -> pure v'
-  SArray vs ->
+  SArray elementT vs ->
     let t' = case argType of
                SVMType.Array t'' _ -> t''
                _ -> argType
-     in SArray <$> traverse (fmap Constant . resolveArgRef src contract cc t' <=< weakGetVar) vs
-  SMap m ->
+     in SArray elementT <$> traverse (fmap Constant . resolveArgRef src contract cc t' <=< weakGetVar) vs
+  SMap keyT valueT m ->
     let t' = case argType of
                SVMType.Mapping _ _ t'' _ _ -> t''
                _ -> argType
-     in SMap <$> traverse (fmap Constant . resolveArgRef src contract cc t' <=< weakGetVar) m
+     in SMap keyT valueT <$> traverse (fmap Constant . resolveArgRef src contract cc t' <=< weakGetVar) m
   SStruct n vs -> SStruct n <$> traverse (fmap Constant . resolveArgRef src contract cc argType <=< weakGetVar) vs
   _ -> pure arg
 
@@ -155,15 +155,15 @@ validateFunctionArguments cc contract' func argVals = checkFunc $ func : CC._fun
             then pure . Just $ SStruct u x
             else pure Nothing
         (SContract r x, SVMType.UnknownLabel u) -> pure . bool Nothing (Just $ SContract r x) $ r == u
-        (SArray vs, SVMType.Array y ml) ->
+        (SArray _ vs, SVMType.Array y ml) ->
           if (Just $ V.length vs) `SVMType.maybeEq` (fromIntegral <$> ml)
-            then fmap SArray . sequence <$> traverse (fmap (fmap Constant) . marshalValue . (y,) <=< getVar) vs
+            then fmap (SArray y) . sequence <$> traverse (fmap (fmap Constant) . marshalValue . (y,) <=< getVar) vs
             else pure Nothing
-        (SArray vs, SVMType.Variadic) -> Just . SVariadic . V.toList <$> traverse getVar vs
+        (SArray _ vs, SVMType.Variadic) -> Just . SVariadic . V.toList <$> traverse getVar vs
         (SVariadic x, SVMType.Variadic) -> pure . Just $ SVariadic x
         (SVariadic vs, SVMType.Array y ml) ->
           if (Just $ length vs) `SVMType.maybeEq` (fromIntegral <$> ml)
-            then fmap (SArray . V.fromList . map Constant) . sequence <$> traverse (marshalValue . (y,)) vs
+            then fmap (SArray y . V.fromList . map Constant) . sequence <$> traverse (marshalValue . (y,)) vs
             else pure Nothing
         (r@(SReference _), _) -> pure $ Just r
         (SNULL, t') -> Just <$> createDefaultValue cc contract' t'
@@ -173,7 +173,7 @@ validateFunctionArguments cc contract' func argVals = checkFunc $ func : CC._fun
         let go [(_, CC.IndexedType _ SVMType.Variadic _)] [SVariadic args] = pure $ Just [(SVMType.Variadic, SVariadic args)]
             go [(_, CC.IndexedType _ SVMType.Variadic _)] args = pure $ Just [(SVMType.Variadic, SVariadic args)]
             go nts [SVariadic args] = go nts args
-            go nts@(_:_:_) [SArray args] = go nts . V.toList =<< traverse getVar args
+            go nts@(_:_:_) [SArray _ args] = go nts . V.toList =<< traverse getVar args
             go ((_, CC.IndexedType _ t _):nts) (v:args) = (((t, v):) <$>) <$> go nts args
             go [] [] = pure $ Just []
             go _ _ = pure Nothing
@@ -214,7 +214,7 @@ valueAsAt addr ctx t v = case (t, v) of
   (N.TVariadic, SVariadic vs) -> traverse (valueDynAt addr ctx) vs
   (N.TVariadic, STuple vs) -> traverse (valueDynAt addr ctx <=< weakGetVar) (V.toList vs)
   (N.TVariadic, _) -> (: []) <$> valueDynAt addr ctx v
-  (N.TArr et, SArray vs) -> Q.fromList <$> traverse (valueAsAt addr ctx et <=< weakGetVar) (V.toList vs)
+  (N.TArr et, SArray _ vs) -> Q.fromList <$> traverse (valueAsAt addr ctx et <=< weakGetVar) (V.toList vs)
   (N.TTuple fields, STuple vs) -> valuesAs addr ctx fields =<< traverse weakGetVar (V.toList vs)
   (N.TTuple fields, SVariadic vs) -> valuesAs addr ctx fields vs
   (N.TStruct _ fields, SStruct _ vs) -> structAs addr ctx fields vs
@@ -253,7 +253,7 @@ valueDynAt addr ctx = \case
   SBytes v -> pure $ N.Dyn N.TBytes v
   SEnumVal name label v -> pure $ N.Dyn (N.TWireEnum name label) (fromIntegral v)
   SStruct name fields -> structDyn name <$> traverse (traverse (valueDynAt addr ctx <=< weakGetVar)) (M.toList fields)
-  SArray vs -> N.Dyn N.TWireArray <$> traverse (valueDynAt addr ctx <=< weakGetVar) (V.toList vs)
+  SArray _ vs -> N.Dyn N.TWireArray <$> traverse (valueDynAt addr ctx <=< weakGetVar) (V.toList vs)
   STuple vs -> N.Dyn N.TVariadic <$> traverse (valueDynAt addr ctx <=< weakGetVar) (V.toList vs)
   SVariadic vs -> N.Dyn N.TVariadic <$> traverse (valueDynAt addr ctx) vs
   v@(SReference p) -> case referenceType ctx p of
@@ -302,7 +302,7 @@ toValue (N.Dyn t v) = case t of
   N.TWireEnum name label -> pure $ SEnumVal name label (fromIntegral v)
   N.TUnit -> pure SNULL
   N.TRef _ -> pure $ SReference v
-  N.TArr et -> SArray . V.fromList . map Constant <$> traverse (toValue . N.Dyn et) (toList v)
+  N.TArr et -> SArray undeterminedType . V.fromList . map Constant <$> traverse (toValue . N.Dyn et) (toList v)
   N.TTuple fields -> STuple . V.fromList . map (Constant . snd) <$> fieldsToValues fields v
   N.TStruct name fields -> SStruct name . M.fromList . map (fmap Constant) <$> fieldsToValues fields v
   N.TVariadic -> SVariadic <$> traverse toValue v
@@ -310,7 +310,7 @@ toValue (N.Dyn t v) = case t of
     [] -> pure SNULL
     [value] -> toValue value
     vs -> STuple . V.fromList . map Constant <$> traverse toValue vs
-  N.TWireArray -> SArray . V.fromList . map Constant <$> traverse toValue v
+  N.TWireArray -> SArray undeterminedType . V.fromList . map Constant <$> traverse toValue v
   N.TAlias _ _ -> throwIO $ N.Divergence "native alias escaped"
   N.TMaybe _ -> throwIO $ N.Divergence "native internal value escaped"
 

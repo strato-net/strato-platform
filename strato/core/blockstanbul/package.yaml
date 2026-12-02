@@ -50,6 +50,7 @@ tests:
       - common-log
       - conduit
       - containers
+      - ethereum-rlp
       - hflags
       - hspec
       - labeled-error

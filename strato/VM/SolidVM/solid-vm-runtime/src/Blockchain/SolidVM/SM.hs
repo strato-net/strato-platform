@@ -24,6 +24,7 @@
 module Blockchain.SolidVM.SM
   ( parseOptionsForCurrentBlock,
     rlpForkValues,
+    memoryReferenceForkActive,
     CallInfo (..),
     SState (..),
     SM,
@@ -97,7 +98,7 @@ import Blockchain.EthConf (ethConf)
 import qualified Blockchain.EthConf.Model as Conf
 import qualified Blockchain.SolidVM.Environment as Env
 import Blockchain.SolidVM.CodeCollectionDB
-import Blockchain.Forks (isOperatorPrecedenceForkActive, isConstructorPublicationForkActive, isRlpEncodeForkActive, isCaughtFailureForkActive, isArgReferenceForkActive, isCodelessImportForkActive)
+import Blockchain.Forks (isOperatorPrecedenceForkActive, isConstructorPublicationForkActive, isRlpEncodeForkActive, isCaughtFailureForkActive, isArgReferenceForkActive, isCodelessImportForkActive, isMemoryReferenceForkActive)
 import Blockchain.SolidVM.Exception
 import Blockchain.Data.VmTrace
 import Blockchain.SolidVM.GasInfo
@@ -1265,10 +1266,30 @@ parseOptionsForCurrentBlock = do
 
 -- | Values as 'rlpEncodeValue' should see them at the current block: before
 -- 'isRlpEncodeForkActive', every non-data value encoded as an empty list.
-rlpForkValues :: (Monad m, Mod.Accessible Env.Environment m) => [Value] -> m [Value]
+-- Elements held in cells are read first, so that a value encodes by its contents.
+rlpForkValues :: (MonadIO m, Mod.Accessible Env.Environment m) => [Value] -> m [Value]
 rlpForkValues vs = do
   forked <- isRlpEncodeForkActive . blockHeaderBlockNumber . Env.blockHeader <$> Mod.access (Mod.Proxy @Env.Environment)
-  pure $ if forked then vs else rlpLegacyValue <$> vs
+  vs' <- traverse readCells vs
+  pure $ if forked then vs' else rlpLegacyValue <$> vs'
+  where
+    readCells value = case value of
+      SArray t cells -> SArray t <$> traverse readCell cells
+      STuple cells -> STuple <$> traverse readCell cells
+      SStruct name fields -> SStruct name <$> traverse readCell fields
+      SMap k v entries -> SMap k v <$> traverse readCell entries
+      SVariadic values -> SVariadic <$> traverse readCells values
+      _ -> pure value
+    readCell cell = case cell of
+      Variable _ ref -> fmap Constant . readCells =<< liftIO (readIORef ref)
+      Constant plain -> Constant <$> readCells plain
+      TypedVariable t inner -> TypedVariable t <$> readCell inner
+
+-- | Whether memory arrays are references at the block being executed. See
+-- 'isMemoryReferenceForkActive'.
+memoryReferenceForkActive :: (Functor m, Mod.Accessible Env.Environment m) => m Bool
+memoryReferenceForkActive =
+  isMemoryReferenceForkActive . blockHeaderBlockNumber . Env.blockHeader <$> Mod.access (Mod.Proxy @Env.Environment)
 
 getCodeAndCollection :: MonadSM m => Address -> m (CC.Contract, Keccak256, CC.CodeCollection)
 getCodeAndCollection = getCodeAndCollectionWithTypeCheck True

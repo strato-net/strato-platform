@@ -17,7 +17,7 @@ import SolidVM.Model.Value
 isDynamicValue :: Value -> Bool
 isDynamicValue (SBytes _) = True
 isDynamicValue (SString _) = True
-isDynamicValue (SArray _) = True
+isDynamicValue (SArray _ _) = True
 isDynamicValue _ = False
 
 encodeStaticValue :: Value -> B.ByteString
@@ -51,7 +51,7 @@ decodeValue (TBytesN n) bs offset = SBytes (decodeFixedBytes n bs offset)
 decodeValue TBytes bs offset = SBytes (decodeBytes bs offset)
 decodeValue TString bs offset = SString (BC.unpack $ decodeBytes bs offset)
 decodeValue (TArrayOf elemType) bs offset =
-  SArray (V.fromList $ map Constant $ decodeArray (decodeValue elemType) bs offset)
+  SArray undeterminedType (V.fromList $ map Constant $ decodeArray (decodeValue elemType) bs offset)
 
 abiDecode :: B.ByteString -> [Value] -> Value
 abiDecode bs typeArgs =

@@ -29,7 +29,7 @@ A STRATO node joins a STRATO network, and it can do so as a regular syncing node
 
 ### Host processes
 
-A small supervisor, `convoke`, starts these processes and restarts none of them. If any one exits, `convoke` stops the whole node.
+A small supervisor, `convoke`, starts these processes. It restarts the ones that hold no chain state, marked `@restart` in `commands.txt`, when they exit. If any other process exits, or a restarted one keeps exiting, `convoke` stops the whole node.
 
 | Process | Role |
 |---|---|

@@ -36,7 +36,7 @@ spec = describe "Binary Value round trip" $ do
   it "aggregates" $ do
     roundTrips $ SStruct "S" (M.fromList [("a", Constant (SInteger 1)), ("b", Constant (SString "x"))])
     roundTrips $ STuple (V.fromList [Constant (SBool False), Constant SNULL])
-    roundTrips $ SArray (V.fromList [Constant (SArray (V.fromList [Constant (SInteger 7)]))])
+    roundTrips $ SArray undeterminedType (V.fromList [Constant (SArray undeterminedType (V.fromList [Constant (SInteger 7)]))])
   it "uses the same numeric keys for signed and unsigned values" $ do
     SUnsigned 7 `shouldBe` SInteger 7
     compare (SUnsigned 7) (SInteger 7) `shouldBe` EQ
@@ -54,14 +54,14 @@ spec = describe "Binary Value round trip" $ do
     renderValueShallow (SInteger 7) `shouldBe` "7"
     renderValueShallow (SString "abcdefghijklmnopqrstuvwxyz") `shouldBe` "\"abcdefghijklmnopqrstuvwxyz\""
     renderValueShallow (SAddress (Address 0xdeadbeef) True) `shouldBe` "00000000000000000000000000000000deadbeef"
-    renderValueShallow (SArray (V.fromList [Constant (SInteger 7)])) `shouldBe` "<array>"
+    renderValueShallow (SArray undeterminedType (V.fromList [Constant (SInteger 7)])) `shouldBe` "<array>"
     format (SBool True) `shouldBe` "Bool(True)"
     format (SString "abcdefghijklmnopqrstuvwxyz") `shouldBe` "String(\"abcdefghijklmnopqrst\"...)"
     format (SAddress (Address 0xdeadbeef) True) `shouldBe` "Address(0000000000...)"
-    format (SArray (V.fromList [Constant (SInteger 7)])) `shouldBe` "Array"
+    format (SArray undeterminedType (V.fromList [Constant (SInteger 7)])) `shouldBe` "Array"
     format (SFunction "transfer" Nothing) `shouldBe` "Function(\"transfer\")"
     renderValue (SString "abcdefghijklmnopqrstuvwxyz") `shouldBe` "abcdefghijklmnopqrstuvwxyz"
-    renderValue (SArray (V.fromList [Constant (SString "message"), Constant (SInteger 7)])) `shouldBe` "[\"message\", 7]"
+    renderValue (SArray undeterminedType (V.fromList [Constant (SString "message"), Constant (SInteger 7)])) `shouldBe` "[\"message\", 7]"
     renderValue (SStruct "Details" (M.singleton "reason" (Constant (SString "denied")))) `shouldBe` "Details{\"reason\": \"denied\"}"
     renderValue (SBytes "\0\255") `shouldBe` "00ff"
     show (SString "message") `shouldBe` "SString \"message\""

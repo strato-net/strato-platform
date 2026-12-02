@@ -206,8 +206,10 @@ instance RLPSerializable Signature where
   rlpDecode (RLPString str) = case importSignature str of
     Left err -> error $ "rlpDecode for RecSig failed for: " ++ show err
     Right sig -> sig
-  rlpDecode (RLPArray [RLPString r, RLPString s, RLPScalar v]) =
-    Signature $ S.CompactRecSig (BSS.toShort r) (BSS.toShort s) v
+  -- r and s are 32 bytes each, as every encoder writes them.
+  rlpDecode (RLPArray [RLPString r, RLPString s, RLPScalar v])
+    | B.length r == 32 && B.length s == 32 =
+        Signature $ S.CompactRecSig (BSS.toShort r) (BSS.toShort s) v
   rlpDecode x = error $ "rlpDecode for RecSig failed on " ++ show x
 
 instance ToJSON Signature where

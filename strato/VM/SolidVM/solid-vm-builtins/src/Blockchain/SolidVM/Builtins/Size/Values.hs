@@ -26,7 +26,7 @@ valueSize = \case
   SString s -> fromIntegral (B.length (T.encodeUtf8 (T.pack s)))
   SBytes b -> fromIntegral (B.length b)
   SStruct _ fields -> 32 * fromIntegral (M.size fields)
-  SArray values -> 32 * fromIntegral (V.length values)
+  SArray _ values -> 32 * fromIntegral (V.length values)
   STuple values -> 32 * fromIntegral (V.length values)
   SVariadic values -> sum (map valueSize values)
   SUserDefined _ _ value -> valueSize value
@@ -41,9 +41,9 @@ valueSize = \case
 chargeNested :: MonadBuiltinGas m => Value -> m ()
 chargeNested = \case
   SStruct _ fields -> mapM_ element fields
-  SArray values -> mapM_ element values
+  SArray _ values -> mapM_ element values
   STuple values -> mapM_ element values
-  SMap entries -> mapM_ element entries
+  SMap _ _ entries -> mapM_ element entries
   SVariadic values -> mapM_ chargeNested values
   SUserDefined _ _ value -> chargeNested value
   _ -> pure ()
@@ -65,9 +65,9 @@ chargeNested = \case
 chargeInnerAggregates :: MonadBuiltinGas m => Value -> m ()
 chargeInnerAggregates = \case
   SStruct _ fields -> mapM_ element fields
-  SArray values -> mapM_ element values
+  SArray _ values -> mapM_ element values
   STuple values -> mapM_ element values
-  SMap entries -> mapM_ element entries
+  SMap _ _ entries -> mapM_ element entries
   _ -> pure ()
   where
     element variable = do

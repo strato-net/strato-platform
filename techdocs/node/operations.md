@@ -90,7 +90,7 @@ On an existing directory, `strato-up` does two things:
 - **It skips setup.** All flags are ignored, and so is `--snapshot`.
 - **It starts `convoke` again.** It refuses to start if `convoke` is still running.
 
-`convoke` treats the node as one unit. If any node process exits, `convoke` stops every process and container. It then writes the process name, its exit code and the last 20 lines of that process's log to `convoke.log`.
+`convoke` treats the node as one unit, except for the processes `commands.txt` marks `@restart`: `strato-p2p`, `ethereum-discover`, the API servers, `strato-network-monitor` and `strato-logrotate`. It restarts one of those when it exits, first after 2 seconds and then after twice the previous wait, up to 30 seconds. It gives up after 8 restarts in a row without 5 minutes of uptime. It never restarts `strato-sequencer`, `vm-runner`, `strato-indexer` or `slipstream`, even where an older `commands.txt` marks them. If any other process exits, or `convoke` gives up on one, it stops every process and container and exits with status 1. Each time a process exits, `convoke` writes its name, its exit code and the last 20 lines of its log to `convoke.log`.
 
 ## Clean restart
 

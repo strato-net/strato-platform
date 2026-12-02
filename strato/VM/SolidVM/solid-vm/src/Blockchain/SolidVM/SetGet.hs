@@ -12,6 +12,7 @@
 module Blockchain.SolidVM.SetGet
   ( setVar,
     assignmentValue,
+    memoryValue,
     getStorageValue,
     getVar,
     getMemberBase,
@@ -109,8 +110,26 @@ toBasic currentBlockNum = \case
 
 setVar :: MonadSM m => Variable -> Value -> m ()
 setVar (Constant dst) src = setVal dst src
-setVar (Variable var) val = Metered.localWrite >> liftIO (writeIORef var val)
+setVar (Variable _ var) val = Metered.localWrite >> (liftIO . writeIORef var =<< memoryValue val)
 setVar (TypedVariable t var) val = enforceUnsignedType t val >>= setVar var
+
+-- | A value as memory holds it. An array built from plain values is given a
+-- cell per element before it is stored, so that every name it is then assigned
+-- to refers to the same elements. Nothing is done before
+-- 'memoryReferenceForkActive'.
+memoryValue :: MonadSM m => Value -> m Value
+memoryValue value = case value of
+  SArray t cells | Just first <- cells V.!? 0, plain first -> memoryReferenceForkActive >>= \case
+    True -> SArray t <$> traverse (\cell -> if plain cell then createVar =<< plainValue cell else pure cell) cells
+    False -> pure value
+  _ -> pure value
+  where
+    plain (Constant _) = True
+    plain (TypedVariable _ var) = plain var
+    plain (Variable _ _) = False
+    plainValue (TypedVariable _ var) = plainValue var
+    plainValue (Constant v) = pure v
+    plainValue (Variable _ ref) = liftIO (readIORef ref)
 
 assignmentValue :: MonadSM m => Variable -> Value -> m Variable
 assignmentValue destination original = case original of
@@ -198,7 +217,7 @@ setVal (SReference dst) (SReference src) = do
 setVal (SReference dst) (SStruct _ fs) = do
   forM_ (M.toList fs) $ \(f, var) -> do
     setVal (SReference $ dst `MS.snoc` MS.Field (BC.pack $ labelToString f)) =<< weakGetVar var
-setVal (SReference dst) (SArray fs) = do
+setVal (SReference dst) (SArray _ fs) = do
   let len = length fs
   setVal (SReference $ dst `MS.snoc` MS.Field "length") $ SInteger $ fromIntegral len
   forM_ [0 .. len - 1] $ \i -> do
@@ -278,7 +297,7 @@ getVar (Constant (SStruct s ma)) = do
       )
       ma
   return $ SStruct s resolved
-getVar (Constant (SArray vc)) = do
+getVar (Constant (SArray t vc)) = do
   resolved <-
     V.mapM
       ( \var -> do
@@ -286,7 +305,7 @@ getVar (Constant (SArray vc)) = do
           return $ Constant v
       )
       vc
-  return $ SArray resolved
+  return $ SArray t resolved
 getVar (Constant (STuple vct)) = do
   resolved <-
     V.mapM
@@ -296,7 +315,7 @@ getVar (Constant (STuple vct)) = do
       )
       vct
   return $ STuple resolved
-getVar (Constant (SMap mp)) = do
+getVar (Constant (SMap keyT valueT mp)) = do
   resolved <-
     mapM
       ( \var -> do
@@ -304,17 +323,17 @@ getVar (Constant (SMap mp)) = do
           return $ Constant v
       )
       mp
-  return $ SMap resolved
+  return $ SMap keyT valueT resolved
 getVar (Constant (SPush v (Just var))) = do
   resolved <- getVar var
   return $ SPush v (Just $ Constant resolved)
 getVar (Constant v) = return v
-getVar (Variable v) = liftIO $ readIORef v
+getVar (Variable _ v) = liftIO $ readIORef v
 getVar (TypedVariable t v) = do
   value <- getVar v
   case value of
-    SArray _ -> pure value
-    SMap _ -> pure value
+    SArray _ _ -> pure value
+    SMap _ _ _ -> pure value
     SStruct _ _ -> pure value
     _ -> enforceUnsignedType t value
 
@@ -332,8 +351,8 @@ forceValueWith load = \case
       _ -> forceValueWith load v'
   SStruct n m -> SStruct n <$> traverse forceVar m
   STuple vs -> STuple <$> traverse forceVar vs
-  SArray vs -> SArray <$> traverse forceVar vs
-  SMap m -> SMap <$> traverse forceVar m
+  SArray t vs -> SArray t <$> traverse forceVar vs
+  SMap k v m -> SMap k v <$> traverse forceVar m
   v -> pure v
   where
     forceVar var = Constant <$> (load var >>= forceValueWith load)

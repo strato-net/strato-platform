@@ -51,5 +51,6 @@ displayMessage dir peerName (ChainDetails cInfos) = do
     T.pack $
       prefix dir peerName ++ CL.blue "ChainDetails: "
         ++ concat (map (\cId -> "\n  " ++ format cId) chainIds)
+-- Only the start of the rest: a whole multi-megabyte message is slow to format.
 displayMessage dir peerName msg =
-  $logInfoS "displayMessage" $ T.pack $ (prefix dir peerName) ++ format msg
+  $logInfoS "displayMessage" $ T.pack $ (prefix dir peerName) ++ take 300 (format msg)
