@@ -301,12 +301,12 @@ const getAdminBridgeReviewItem = async (accessToken: string, id: string): Promis
     if (withdrawal) records.withdrawals.push(withdrawal);
     if (review) records.reviews.push(review);
   } else if (source === "native" && kind === "deposit" && parts.length === 2) {
-    const [chainId, depositId] = parts;
+    const [depositId] = parts;
     const [deposit, proposal, evidence] = await Promise.all([
       readOne(constants.StratoNativeBridge, constants.stratoNativeBridge, "deposits",
-        { key: `eq.${chainId}`, ...(depositId ? { key2: `eq.${depositId}` } : {}), select: "key,key2,value" }),
-      readOne(constants.StratoNativeBridge, constants.stratoNativeBridge, "depositRefundProposals", { key: `eq.${chainId}`, select: "key,value" }),
-      readOne(constants.StratoNativeBridge, constants.stratoNativeBridge, "depositRefundEvidence", { key: `eq.${chainId}`, select: "key,value" }),
+        { key: `eq.${depositId}`, select: "key,value" }),
+      readOne(constants.StratoNativeBridge, constants.stratoNativeBridge, "depositRefundProposals", { key: `eq.${depositId}`, select: "key,value" }),
+      readOne(constants.StratoNativeBridge, constants.stratoNativeBridge, "depositRefundEvidence", { key: `eq.${depositId}`, select: "key,value" }),
     ]);
     if (deposit) {
       if (proposal) deposit.value.refundProposalHash = proposal.value;

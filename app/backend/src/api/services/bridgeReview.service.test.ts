@@ -305,6 +305,9 @@ test("deposit recovery votes offer delivery or an irreversible return and disapp
   const nativeKey = `native:deposit:${nativeId}:`;
   assert.deepEqual(await prepareAdminBridgeReview("token", nativeKey, "approve"), { target: address, func: "reopenDeposit", args: [nativeId] });
   assert.deepEqual(await prepareAdminBridgeReview("token", nativeKey, "refund"), { target: address, func: "requestDepositRefund", args: [nativeId] });
+  const nativeDepositReads = state.reads.filter(read => read.table === "/BlockApps-StratoNativeBridge-deposits");
+  assert.ok(nativeDepositReads.length > 0);
+  assert.ok(nativeDepositReads.every(read => read.params.select === "key,value" && read.params.key === `eq.${nativeId}` && read.params.key2 === undefined));
   state.tables["/BlockApps-ExternalAssetBridge-deposits"][0].value.status = "8";
   state.tables["/BlockApps-StratoNativeBridge-deposits"][0].value.bridgeStatus = "7";
   state.tables["/BlockApps-ExternalAssetBridge-depositRefundProposals"] =
