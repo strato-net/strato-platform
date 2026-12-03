@@ -150,9 +150,11 @@ end
 --   access_token: the access token (optional)
 --   user        : a Lua table with the claims returned from the user info endpoint (optional)
 
---if res.id_token.hd ~= "zmartzone.eu" then
---  ngx.exit(ngx.HTTP_FORBIDDEN)
---end
+-- authorization_params.hd only tells Google which accounts to offer;
+-- the hd claim in the signed id_token is what proves a blockapps.net account
+if res.id_token.hd ~= "blockapps.net" then
+  ngx.exit(ngx.HTTP_FORBIDDEN)
+end
 
 --if res.user.email ~= "hans.zandbelt@zmartzone.eu" then
 --  ngx.exit(ngx.HTTP_FORBIDDEN)
