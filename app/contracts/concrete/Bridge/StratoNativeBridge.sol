@@ -36,6 +36,13 @@ contract record StratoNativeBridge is Ownable {
         uint256 maxOutstandingWithdrawal;
     }
 
+    struct NativeUnlockPolicy {
+        uint256 capacity;
+        uint256 refillRate;
+        uint256 consumed;
+        uint256 lastRefillAt;
+    }
+
     struct NativeDepositInfo {
         NativeBridgeStatus bridgeStatus;
         string depositId;
@@ -222,6 +229,37 @@ contract record StratoNativeBridge is Ownable {
     event SettlementVerifierUpdated(address verifier, bool enabled, uint256 verifierSetVersion);
     event SettlementVerifierThresholdUpdated(uint8 threshold, uint256 verifierSetVersion);
     event SettlementAttested(bytes32 digest, address verifier, uint8 attestationCount);
+
+    // Rate limit on custody released by deposit confirmation. Withdrawal aborts and
+    // cancellation refunds return a user's own escrow and are not limited.
+    mapping(address => NativeUnlockPolicy) public record unlockPolicies;
+    event UnlockPolicyUpdated(address stratoToken, uint256 capacity, uint256 refillRate);
+
+    function setUnlockPolicy(address stratoToken, uint256 capacity, uint256 refillRate) external onlyOwner {
+        require(stratoToken != address(0) && capacity > 0 && refillRate > 0 && refillRate <= capacity, "SNB: invalid unlock policy");
+        NativeUnlockPolicy policy = unlockPolicies[stratoToken];
+        _refillUnlockBucket(policy);
+        policy.capacity = capacity;
+        policy.refillRate = refillRate;
+        emit UnlockPolicyUpdated(stratoToken, capacity, refillRate);
+    }
+
+    function _refillUnlockBucket(NativeUnlockPolicy policy) internal {
+        uint256 elapsed = block.timestamp - policy.lastRefillAt;
+        if (policy.refillRate > 0) {
+            policy.consumed = elapsed > policy.consumed / policy.refillRate
+                ? 0 : policy.consumed - elapsed * policy.refillRate;
+        }
+        policy.lastRefillAt = block.timestamp;
+    }
+
+    function _unlockDeposit(NativeDepositInfo d, address to) internal returns (uint256) {
+        NativeUnlockPolicy policy = unlockPolicies[d.stratoToken];
+        _refillUnlockBucket(policy);
+        require(policy.capacity > 0 && policy.consumed <= policy.capacity && d.stratoTokenAmount <= policy.capacity - policy.consumed, "SNB: unlock limit exceeded");
+        policy.consumed += d.stratoTokenAmount;
+        return StratoNativeCustodyVault(custodyVault).unlock(d.stratoToken, to, d.stratoTokenAmount);
+    }
 
     modifier whenDepositsOpen() {
         require(!depositsPaused, "SNB: deposits paused");
@@ -1007,9 +1045,7 @@ contract record StratoNativeBridge is Ownable {
         require(d.actionToken == address(0), "SNB: routed confirmation required");
         _requireConfirmable(d);
         _requireSettlementAttestations(getDepositSettlementDigest(d.depositId));
-        uint256 actualUnlockedAmount = StratoNativeCustodyVault(custodyVault).unlock(
-            d.stratoToken, d.stratoRecipient, d.stratoTokenAmount
-        );
+        uint256 actualUnlockedAmount = _unlockDeposit(d, d.stratoRecipient);
         _completeDeposit(d, actualUnlockedAmount);
     }
 
@@ -1025,9 +1061,7 @@ contract record StratoNativeBridge is Ownable {
         _requireSettlementAttestations(getDepositSettlementDigest(depositId));
         require(d.actionToken != address(0) && d.minFinalOut > 0, "SNB: no route intent");
         // Custody failures must revert settlement; only routing failures may fall back.
-        uint256 sourceAmount = StratoNativeCustodyVault(custodyVault).unlock(
-            d.stratoToken, address(this), d.stratoTokenAmount
-        );
+        uint256 sourceAmount = _unlockDeposit(d, address(this));
         require(sourceAmount > 0, "SNB: no tokens unlocked");
         d.bridgeStatus = NativeBridgeStatus.COMPLETED;
         try _executeDepositRoute(d, sourceAmount, steps) returns (uint256 finalAmount) {
@@ -1051,9 +1085,7 @@ contract record StratoNativeBridge is Ownable {
         _requireConfirmable(d);
         _requireSettlementAttestations(getDepositSettlementDigest(depositId));
         require(d.actionToken != address(0) && d.minFinalOut > 0, "SNB: no route intent");
-        uint256 actualUnlockedAmount = StratoNativeCustodyVault(custodyVault).unlock(
-            d.stratoToken, d.stratoRecipient, d.stratoTokenAmount
-        );
+        uint256 actualUnlockedAmount = _unlockDeposit(d, d.stratoRecipient);
         emit DepositActionFailed(
             d.depositId,
             d.externalTxHash,

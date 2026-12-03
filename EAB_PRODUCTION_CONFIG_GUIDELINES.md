@@ -532,6 +532,15 @@ maxOutstandingWithdrawal     = floor($100,000 / approved stress price)
 
 Do not hardcode a STRATO token count without that price approval. `maxOutstandingWithdrawal` is shared by all external routes for the same STRATO token; it is not a separate allowance per external chain.
 
+Native routes are also rate limited in both directions, and both limits fail closed: a token without a policy cannot move.
+
+```text
+unlockCapacity / unlockRefillRate   StratoNativeBridge, per STRATO token: custody released to confirmed deposits
+mintCapacity   / mintRefillRate     StratoNativeRepresentationBridge, per representation token: mints and redemption refunds
+```
+
+Capacity is the most that can move at once; the refill rate is per second and cannot exceed the capacity. Each capacity must be at or above `maxPerWithdrawal`, otherwise a single maximum-size transfer can never settle; `preflight` and `configure-native-route.js` reject a smaller one. Start from the capacity and refill rate approved for the same asset's EAB route so both bridges bound a compromised verifier quorum equally. Withdrawal aborts and cancellation refunds on STRATO are not limited.
+
 ### Approval rules for exceptions
 
 Lower any proposed value when custody, liquidity, oracle, issuer, RPC or operational evidence supports a smaller limit. Raising one requires explicit approval of the resulting automatic incident exposure and aggregate cross-chain exposure.

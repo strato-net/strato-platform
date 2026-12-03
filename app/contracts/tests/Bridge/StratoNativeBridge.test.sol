@@ -133,6 +133,7 @@ contract Describe_StratoNativeBridge {
             100e18,
             nativeTokenAddress
         );
+        adminRegistry.castVoteOnIssue(address(nativeBridge), "setUnlockPolicy", nativeTokenAddress, 1000000e18, 1000e18);
         adminRegistry.castVoteOnIssue(address(nativeBridge), "setSettlementVerifier", address(verifier1), true);
         adminRegistry.castVoteOnIssue(address(nativeBridge), "setSettlementVerifier", address(verifier2), true);
         adminRegistry.castVoteOnIssue(address(nativeBridge), "setSettlementVerifierThreshold", 2);
@@ -941,6 +942,69 @@ contract Describe_StratoNativeBridge {
         (, , , , , , , , , , , bool useInstantPath) =
             nativeBridge.getWithdrawalInfo(withdrawalId);
         require(!useInstantPath, "Zero threshold should require approval lane");
+    }
+
+    function it_native_unlock_policy_limits_deposits_but_not_user_exits() {
+        user1.do(nativeTokenAddress, "approve", custodyVaultAddress, 200e18);
+        user1.do(nativeBridgeAddress, "requestWithdrawal", externalChainId, externalRecipient, nativeTokenAddress, 100e18);
+        user1.do(nativeBridgeAddress, "requestWithdrawal", externalChainId, externalRecipient, nativeTokenAddress, 100e18);
+        adminRegistry.castVoteOnIssue(address(nativeBridge), "setUnlockPolicy", nativeTokenAddress, 60e18, 1e18);
+
+        relayer.do(nativeBridgeAddress, "recordDeposit", externalChainId, externalBridge, externalRedemptionId,
+            externalSender, externalTxHash, representationToken, address(user2), 60e18);
+        relayer.do(nativeBridgeAddress, "recordDeposit", externalChainId, externalBridge, externalRedemptionId + 1,
+            externalSender, "0xabcdef1234567891", representationToken, address(user2), 30e18);
+        attestDeposit(nativeBridge.getDepositId(externalChainId, externalBridge, externalRedemptionId));
+        attestDeposit(nativeBridge.getDepositId(externalChainId, externalBridge, externalRedemptionId + 1));
+
+        relayer.do(nativeBridgeAddress, "confirmDeposit", externalChainId, externalBridge, externalRedemptionId);
+        bool rejected = false;
+        try relayer.do(nativeBridgeAddress, "confirmDeposit", externalChainId, externalBridge, externalRedemptionId + 1) {} catch { rejected = true; }
+        require(rejected, "Exhausted unlock policy must hold the deposit");
+        require(nativeToken.balanceOf(address(user2)) == 60e18, "Held deposit must not unlock custody");
+
+        adminRegistry.castVoteOnIssue(address(nativeBridge), "setUnlockPolicy", nativeTokenAddress, 60e18, 1e18);
+        rejected = false;
+        try relayer.do(nativeBridgeAddress, "confirmDeposit", externalChainId, externalBridge, externalRedemptionId + 1) {} catch { rejected = true; }
+        require(rejected, "Resetting the policy must not refill it");
+
+        uint256 senderBalanceBefore = nativeToken.balanceOf(address(user1));
+        relayer.do(nativeBridgeAddress, "abortWithdrawal", 2);
+        require(nativeToken.balanceOf(address(user1)) == senderBalanceBefore + 100e18, "User exits are not rate limited");
+
+        fastForward(30);
+        relayer.do(nativeBridgeAddress, "confirmDeposit", externalChainId, externalBridge, externalRedemptionId + 1);
+        require(nativeToken.balanceOf(address(user2)) == 90e18, "Refilled policy must release the held deposit");
+    }
+
+    function it_native_deposit_requires_an_unlock_policy() {
+        (bool executed, variadic ret) = adminRegistry.castVoteOnIssue(address(tokenFactory), "createToken",
+            "Second Native", "NS2", [], [], [], "NS2", 0, 18);
+        address secondToken = address(ret);
+        address secondRepresentation = address(0x6666);
+        adminRegistry.castVoteOnIssue(secondToken, "setStatus", 2);
+        adminRegistry.castVoteOnIssue(secondToken, "mint", address(user1), 10e18);
+        adminRegistry.castVoteOnIssue(address(nativeBridge), "setAsset", true, externalChainId, externalBridge,
+            secondRepresentation, "Wrapped Second", "wNS2", 0, 0, secondToken);
+        user1.do(secondToken, "approve", custodyVaultAddress, 10e18);
+        user1.do(nativeBridgeAddress, "requestWithdrawal", externalChainId, externalRecipient, secondToken, 10e18);
+        relayer.do(nativeBridgeAddress, "recordDeposit", externalChainId, externalBridge, externalRedemptionId,
+            externalSender, externalTxHash, secondRepresentation, address(user2), 5e18);
+        attestDeposit(nativeBridge.getDepositId(externalChainId, externalBridge, externalRedemptionId));
+
+        bool rejected = false;
+        try relayer.do(nativeBridgeAddress, "confirmDeposit", externalChainId, externalBridge, externalRedemptionId) {} catch { rejected = true; }
+        require(rejected, "A token without an unlock policy must not release custody");
+        rejected = false;
+        try adminRegistry.castVoteOnIssue(address(nativeBridge), "setUnlockPolicy", secondToken, 10e18, 11e18) {} catch { rejected = true; }
+        require(rejected, "Refill rate must not exceed capacity");
+        rejected = false;
+        try relayer.do(nativeBridgeAddress, "setUnlockPolicy", secondToken, 10e18, 1e18) {} catch { rejected = true; }
+        require(rejected, "Only governance sets the unlock policy");
+
+        adminRegistry.castVoteOnIssue(address(nativeBridge), "setUnlockPolicy", secondToken, 10e18, 1e18);
+        relayer.do(nativeBridgeAddress, "confirmDeposit", externalChainId, externalBridge, externalRedemptionId);
+        require(IERC20(secondToken).balanceOf(address(user2)) == 5e18, "Configured policy releases the deposit");
     }
 
     function it_rejected_native_deposit_can_be_reopened_and_delivered_once() {

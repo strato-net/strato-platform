@@ -48,6 +48,7 @@ contract Describe_NativeDepositRouting {
         vault.setBridge(address(bridge));
         bridge.initialize(address(factory), address(vault), address(this), address(this));
         bridge.setAsset(true, 1, externalBridge, representation, "Native", "N", 1000, 1000, address(token));
+        bridge.setUnlockPolicy(address(token), 1000000e18, 1000e18);
         savings = new SaveUSDSTVault(address(this));
         savings.initialize(address(token), "Saved", "sN");
         router = new TokenRouter(address(this));

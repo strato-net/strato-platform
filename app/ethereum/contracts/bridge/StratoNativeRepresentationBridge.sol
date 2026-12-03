@@ -73,6 +73,49 @@ contract StratoNativeRepresentationBridge is
     mapping(bytes32 => bool) public canceledMints;
     uint256 public signerSetVersion;
 
+    struct MintPolicy {
+        uint256 capacity;
+        uint256 refillRate;
+        uint256 consumed;
+        uint256 lastRefillAt;
+    }
+    // Rate limit on representation supply created by mints and redemption refunds.
+    mapping(address => MintPolicy) public mintPolicies;
+
+    event MintPolicyUpdated(address indexed representationToken, uint256 capacity, uint256 refillRate);
+
+    function setMintPolicy(
+        address representationToken,
+        uint256 capacity,
+        uint256 refillRate
+    ) external onlyRole(MAPPING_ADMIN_ROLE) {
+        if (representationToken == address(0)) revert InvalidAddress();
+        if (capacity == 0 || refillRate == 0 || refillRate > capacity) revert InvalidMintPolicy();
+        MintPolicy storage policy = mintPolicies[representationToken];
+        _refillMintBucket(policy);
+        policy.capacity = capacity;
+        policy.refillRate = refillRate;
+        emit MintPolicyUpdated(representationToken, capacity, refillRate);
+    }
+
+    function _refillMintBucket(MintPolicy storage policy) internal {
+        if (policy.refillRate != 0) {
+            uint256 elapsed = block.timestamp - policy.lastRefillAt;
+            policy.consumed = elapsed > policy.consumed / policy.refillRate
+                ? 0 : policy.consumed - elapsed * policy.refillRate;
+        }
+        policy.lastRefillAt = block.timestamp;
+    }
+
+    function _consumeMintCapacity(address representationToken, uint256 amount) internal {
+        MintPolicy storage policy = mintPolicies[representationToken];
+        _refillMintBucket(policy);
+        if (policy.consumed > policy.capacity || amount > policy.capacity - policy.consumed) {
+            revert MintLimitExceeded();
+        }
+        policy.consumed += amount;
+    }
+
     event NativeMintCanceled(bytes32 indexed mintId, uint256 sourceChainId, address sourceBridge, uint256 sourceWithdrawalId);
 
     function cancelMint(uint256 sourceChainId, address sourceBridge, uint256 sourceWithdrawalId) external onlyRole(MINT_CANCELLER_ROLE) {
@@ -111,6 +154,7 @@ contract StratoNativeRepresentationBridge is
         if (refundedRedemptions[a.redemptionId]) revert DuplicateMint();
         _verifyAttestationSignatures(_hashTypedDataV4(keccak256(abi.encode(REDEMPTION_REFUND_TYPEHASH, a))), signatures);
         refundedRedemptions[a.redemptionId] = true;
+        _consumeMintCapacity(a.representationToken, a.amount);
         StratoNativeRepresentationToken(a.representationToken).mint(a.recipient, a.amount);
         emit RedemptionRefunded(a.redemptionId, a.representationToken, a.recipient, a.amount);
     }
@@ -187,6 +231,8 @@ contract StratoNativeRepresentationBridge is
     error MintsPaused();
     error RedemptionsPaused();
     error RouteHasSupply();
+    error InvalidMintPolicy();
+    error MintLimitExceeded();
 
     modifier whenMintsNotPaused() {
         if (mintsPaused) revert MintsPaused();
@@ -241,6 +287,7 @@ contract StratoNativeRepresentationBridge is
 
         if (processedMints[mintId] || canceledMints[mintId]) revert DuplicateMint();
         processedMints[mintId] = true;
+        _consumeMintCapacity(attestation.representationToken, attestation.amount);
 
         StratoNativeRepresentationToken(attestation.representationToken).mint(
             attestation.recipient,
@@ -535,7 +582,7 @@ contract StratoNativeRepresentationBridge is
     function _authorizeUpgrade(address) internal override onlyRole(UPGRADER_ROLE) {}
 
     function version() external pure returns (string memory) {
-        return "3.0.0";
+        return "3.1.0";
     }
 
 }

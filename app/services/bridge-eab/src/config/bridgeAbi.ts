@@ -88,6 +88,7 @@ export const NATIVE_REFUND_TYPES = {
 export const NATIVE_REFUND_ABI = [
   "function refundRedemption((uint256 sourceChainId,address sourceBridge,uint256 destinationChainId,address destinationBridge,uint256 redemptionId,address representationToken,address recipient,uint256 amount,uint256 deadline,uint256 signerSetVersion),bytes[])",
   "function refundedRedemptions(uint256) view returns (bool)",
+  "error MintLimitExceeded()",
   "function maxAttestationValiditySeconds() view returns (uint256)",
   "function attestationThreshold() view returns (uint8)",
   "function signerSetVersion() view returns (uint256)",

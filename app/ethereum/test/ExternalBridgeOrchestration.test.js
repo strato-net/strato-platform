@@ -106,7 +106,7 @@ function completeHandoff(f, native = false) {
     f.manifest.inputs.nativeConfig = { chainId: 11155111, bridgeAddress: addr("7"), safeAddress: addr("1"),
       executor: addr("2"), eabExecutor: addr("c"), attestationSigners: [addr("d"), addr("e"), addr("f")],
       disabledAttestationSigners: [], attestationThreshold: 2, maxAttestationValiditySeconds: "1800",
-      tokens: [{ stratoToken: addr("c"), representationToken: addr("a"), freezeRoute: false, transfersEnabled: true }] };
+      tokens: [{ stratoToken: addr("c"), representationToken: addr("a"), freezeRoute: false, transfersEnabled: true, mintCapacity: "1000", mintRefillRate: "10" }] };
   }
   writeJson(f.manifestPath, f.manifest);
 }
@@ -168,6 +168,18 @@ test("native bundle bindings fail closed and incomplete native source files are 
   f.manifest.inputs.nativeConfig.tokens[0].representationToken = addr("b");
   writeJson(f.manifestPath, f.manifest);
   assert.throws(() => loadManifest(f.manifestPath), /bindings/);
+  f.manifest.inputs.nativeConfig.tokens[0].representationToken = addr("a");
+  f.manifest.inputs.nativeConfig.tokens[0].mintCapacity = "99";
+  writeJson(f.manifestPath, f.manifest);
+  assert.throws(() => loadManifest(f.manifestPath), /at least max-per-withdrawal/);
+  f.manifest.inputs.nativeConfig.tokens[0].mintCapacity = "1000";
+  f.manifest.inputs.nativeRoutes[0].sharedTokenSettings = { unlockCapacity: "99", unlockRefillRate: "5" };
+  writeJson(f.manifestPath, f.manifest);
+  assert.throws(() => loadManifest(f.manifestPath), /at least max-per-withdrawal/);
+  delete f.manifest.inputs.nativeRoutes[0].sharedTokenSettings;
+  f.manifest.inputs.nativeRoutes[0]["max-per-withdrawal"] = "0";
+  writeJson(f.manifestPath, f.manifest);
+  assert.throws(() => loadManifest(f.manifestPath), /must be nonzero/);
   delete f.manifest.inputs.nativeRoutes;
   writeJson(f.manifestPath, f.manifest);
   assert.throws(() => loadManifest(f.manifestPath), /both inputs/);
@@ -1140,6 +1152,14 @@ test("native configuration creates current stateless handoffs with dependencies 
   assert.equal(packet.calls.length, 7);
   const activation = nativeGovernanceProgress(nativeGovernanceCalls(context, "activate"), state);
   assert.notEqual(activation.find(({ call }) => call.args._func === "setPause").status, "READY");
+  Object.assign(context.nativeInputs.nativeRoutes[0].sharedTokenSettings, { unlockCapacity: "5000", unlockRefillRate: "5" });
+  const unlock = nativeGovernanceProgress(nativeGovernanceCalls(context, "configure"), state)
+    .find(({ call }) => call.args._func === "setUnlockPolicy");
+  assert.deepEqual(unlock.call.args._args.map(({ value }) => value), [addr("c").slice(2), "5000", "5"]);
+  assert.notEqual(unlock.status, "COMPLETE");
+  state.unlockPolicies = new Map([[addr("c").slice(2), { capacity: "5000", refillRate: "5" }]]);
+  assert.equal(nativeGovernanceProgress(nativeGovernanceCalls(context, "configure"), state)
+    .find(({ call }) => call.args._func === "setUnlockPolicy").status, "COMPLETE");
   context.nativeInputs.nativeRoutes.push({ ...context.nativeInputs.nativeRoutes[0], "max-per-withdrawal": "999" });
   assert.throws(() => nativeGovernanceCalls(context, "configure"), /Conflicting/);
 });

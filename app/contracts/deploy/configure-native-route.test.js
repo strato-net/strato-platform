@@ -56,6 +56,23 @@ test("requires verifier addresses and threshold together", () => {
   );
 });
 
+test("sets the unlock policy only when both values are given and consistent", () => {
+  const plan = buildPlan({ ...baseArgs, "unlock-capacity": "5000", "unlock-refill-rate": "5" });
+  const call = plan.calls.find((entry) => entry.args._func === "setUnlockPolicy");
+  assert.deepEqual(call.args._args.map(({ value }) => value), ["4".repeat(40), "5000", "5"]);
+  assert.ok(!buildPlan(baseArgs).calls.some((entry) => entry.args._func === "setUnlockPolicy"));
+  assert.throws(() => buildPlan({ ...baseArgs, "unlock-capacity": "500" }), /Unlock policy requires/);
+  assert.throws(
+    () => buildPlan({ ...baseArgs, "unlock-capacity": "5", "unlock-refill-rate": "500" }),
+    /must not exceed/,
+  );
+  assert.throws(
+    () => buildPlan({ ...baseArgs, "unlock-capacity": "999", "unlock-refill-rate": "5" }),
+    /at least max-per-withdrawal/,
+  );
+  assert.throws(() => buildPlan({ ...baseArgs, "max-per-withdrawal": "0" }), /positive integer/);
+});
+
 test("parses execute without consuming the next option", () => {
   assert.deepEqual(
     parseArgs(["--execute", "--bridge-address", "1".repeat(40)]),

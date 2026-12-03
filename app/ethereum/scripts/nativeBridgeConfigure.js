@@ -18,6 +18,7 @@ async function plan(input, provider, stage = "configure") {
   if (!/^\d+$/.test(String(input.maxAttestationValiditySeconds)) || BigInt(input.maxAttestationValiditySeconds) === 0n) throw new Error("Explicit maxAttestationValiditySeconds required");
   const tokens = input.tokens.map(t => {
     if (typeof t.freezeRoute !== "boolean" || typeof t.transfersEnabled !== "boolean") throw new Error("Explicit token freezeRoute and transfersEnabled required");
+    if (![t.mintCapacity, t.mintRefillRate].every(v => /^\d+$/.test(String(v)) && BigInt(v) > 0n) || BigInt(t.mintRefillRate) > BigInt(t.mintCapacity)) throw new Error("Explicit token mintCapacity and mintRefillRate required");
     return { ...t, stratoToken: nonzero(t.stratoToken), representationToken: nonzero(t.representationToken) };
   });
   for (const field of ["stratoToken", "representationToken"]) if (new Set(tokens.map(t => t[field])).size !== tokens.length) throw new Error(`Duplicate ${field}`);
@@ -37,11 +38,12 @@ async function plan(input, provider, stage = "configure") {
   if (!await bridge.hasRole(ethers.id("MINT_EXECUTOR_ROLE"), executor, opts)) add(bridge, "grantRole", [ethers.id("MINT_EXECUTOR_ROLE"), executor]);
   for (const t of tokens) {
     const token = new ethers.Contract(t.representationToken, loadArtifact("StratoNativeRepresentationToken"), provider);
-    const [forward, reverse, active, frozen, canMint, endpoint, transfers, admin, transferAdmin] = await Promise.all([
+    const [forward, reverse, active, frozen, canMint, endpoint, transfers, admin, transferAdmin, mintPolicy] = await Promise.all([
       bridge.stratoToRepresentation(t.stratoToken, opts), bridge.representationToStrato(t.representationToken, opts),
       bridge.routeActive(t.stratoToken, opts), bridge.routeFrozen(t.stratoToken, opts),
       token.hasRole(ethers.id("BRIDGE_ROLE"), config.bridgeAddress, opts), token.transferEndpoints(config.bridgeAddress, opts), token.transfersEnabled(opts),
       token.hasRole(ethers.ZeroHash, config.safeAddress, opts), token.hasRole(ethers.id("TRANSFER_ADMIN_ROLE"), config.safeAddress, opts),
+      bridge.mintPolicies(t.representationToken, opts),
     ]);
     if (!admin || !transferAdmin) throw new Error("Safe lacks representation-token configuration roles");
     if (forward !== ethers.ZeroAddress && forward !== t.representationToken || reverse !== ethers.ZeroAddress && reverse !== t.stratoToken) throw new Error("Existing native mapping conflicts; migration requires separate review");
@@ -54,6 +56,7 @@ async function plan(input, provider, stage = "configure") {
       if (frozen && !t.freezeRoute) throw new Error("Cannot unfreeze an existing route");
       if (!frozen && t.freezeRoute) add(bridge, "freezeTokenMapping", [t.stratoToken]);
     }
+    if (String(mintPolicy.capacity) !== String(t.mintCapacity) || String(mintPolicy.refillRate) !== String(t.mintRefillRate)) add(bridge, "setMintPolicy", [t.representationToken, t.mintCapacity, t.mintRefillRate]);
     if (!canMint) add(token, "grantRole", [ethers.id("BRIDGE_ROLE"), config.bridgeAddress]);
     if (!endpoint) add(token, "setTransferEndpoint", [config.bridgeAddress, true]);
     if (transfers !== t.transfersEnabled) add(token, "setTransfersEnabled", [t.transfersEnabled]);

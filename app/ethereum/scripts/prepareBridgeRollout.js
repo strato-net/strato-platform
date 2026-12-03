@@ -66,6 +66,8 @@ function withExplicitNativePolicy(route) {
         depositsDisabled: REQUIRED,
         withdrawalsDisabled: REQUIRED,
         maxOutstandingWithdrawal: REQUIRED,
+        unlockCapacity: REQUIRED,
+        unlockRefillRate: REQUIRED,
         ...route.nativePolicy?.sharedTokenSettings,
       },
       ...route.nativePolicy,
@@ -73,6 +75,8 @@ function withExplicitNativePolicy(route) {
     destinationPolicy: {
       freezeRoute: REQUIRED,
       transfersEnabled: REQUIRED,
+      mintCapacity: REQUIRED,
+      mintRefillRate: REQUIRED,
       ...route.destinationPolicy,
     },
   };
@@ -176,7 +180,7 @@ async function discover(nodeUrl, chainId, token, fetchImpl = fetch, selections =
   for (const name of ["eab", "native"]) {
     if (!source[name]) continue;
     const collectionFilter = name === "native"
-      ? "in.(assets,tokenBridgeConfigs,autoRouteEnabled)"
+      ? "in.(assets,tokenBridgeConfigs,unlockPolicies,autoRouteEnabled)"
       : name === "eab" && !source.legacy ? "eq.routes" : "eq.assets";
     const rows = await readRows(source, "mapping", { address: `eq.${bare(source[name])}`,
       collection_name: collectionFilter, select: "collection_name,key,value",
@@ -227,6 +231,7 @@ async function discover(nodeUrl, chainId, token, fetchImpl = fetch, selections =
       else {
         const stratoToken = address(row.key.key);
         const tokenConfig = lookup({ mappings: rows }, "tokenBridgeConfigs", stratoToken) || {};
+        const unlockPolicy = lookup({ mappings: rows }, "unlockPolicies", stratoToken) || {};
         config.nativeRoutes.push(withExplicitNativePolicy({
           include: false,
           sourceChainId,
@@ -243,6 +248,8 @@ async function discover(nodeUrl, chainId, token, fetchImpl = fetch, selections =
               depositsDisabled: flag(tokenConfig.depositsDisabled),
               withdrawalsDisabled: flag(tokenConfig.withdrawalsDisabled),
               maxOutstandingWithdrawal: uint(tokenConfig.maxOutstandingWithdrawal),
+              unlockCapacity: uint(unlockPolicy.capacity),
+              unlockRefillRate: uint(unlockPolicy.refillRate),
             },
           },
         }));
@@ -265,7 +272,7 @@ async function snapshot(input, token, fetchImpl = fetch) {
   const metadata = await request(`${source.nodeUrl}/strato-api/eth/v1.2/metadata`, token, fetchImpl);
   if (String(metadata.networkID) !== source.stratoChainId) throw new Error("Source node networkID mismatch");
   const read = (bridge, table) => readRows(source, table, { address: `eq.${bare(address(bridge))}`,
-    ...(table === "mapping" ? { collection_name: "in.(routes,assets,chains,mintPolicies,depositActionConfigs,routeRebaseRequired,nativeAutoRouteEnabled,tokenBridgeConfigs,autoRouteEnabled,settlementVerifiers,approvedYieldVaults)" } : {}),
+    ...(table === "mapping" ? { collection_name: "in.(routes,assets,chains,mintPolicies,depositActionConfigs,routeRebaseRequired,nativeAutoRouteEnabled,tokenBridgeConfigs,unlockPolicies,autoRouteEnabled,settlementVerifiers,approvedYieldVaults)" } : {}),
     select: table === "mapping" ? "collection_name,key,value" : "address,data",
     order: table === "mapping" ? "collection_name.asc,key.asc" : "address.asc" }, token, fetchImpl);
   const result = {};
@@ -369,6 +376,8 @@ function prepare(input, state) {
         depositsDisabled: flag(route.nativePolicy?.sharedTokenSettings?.depositsDisabled),
         withdrawalsDisabled: flag(route.nativePolicy?.sharedTokenSettings?.withdrawalsDisabled),
         maxOutstandingWithdrawal: uint(route.nativePolicy?.sharedTokenSettings?.maxOutstandingWithdrawal),
+        unlockCapacity: uint(route.nativePolicy?.sharedTokenSettings?.unlockCapacity),
+        unlockRefillRate: uint(route.nativePolicy?.sharedTokenSettings?.unlockRefillRate),
       } };
   });
   const unresolved = [];
@@ -444,7 +453,9 @@ async function readNativeBaseline(input) {
   for (const route of input.nativeRoutes || []) {
     const target = { stratoToken: address(route.stratoToken), representationToken: route.representationToken || REQUIRED,
       freezeRoute: flag(route.destinationPolicy?.freezeRoute),
-      transfersEnabled: flag(route.destinationPolicy?.transfersEnabled) };
+      transfersEnabled: flag(route.destinationPolicy?.transfersEnabled),
+      mintCapacity: uint(route.destinationPolicy?.mintCapacity),
+      mintRefillRate: uint(route.destinationPolicy?.mintRefillRate) };
     baseline.tokens.push(target);
   }
   return baseline;

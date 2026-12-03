@@ -136,12 +136,16 @@ For combined scope, `init` also writes each native route's current `nativePolicy
     "sharedTokenSettings": {
       "depositsDisabled": false,
       "withdrawalsDisabled": true,
-      "maxOutstandingWithdrawal": "<STRATO_TOKEN_RAW_AMOUNT>"
+      "maxOutstandingWithdrawal": "<STRATO_TOKEN_RAW_AMOUNT>",
+      "unlockCapacity": "<STRATO_TOKEN_RAW_AMOUNT>",
+      "unlockRefillRate": "<STRATO_TOKEN_RAW_AMOUNT_PER_SECOND>"
     }
   },
   "destinationPolicy": {
     "freezeRoute": "<REVIEW_BOOLEAN>",
-    "transfersEnabled": "<REVIEW_BOOLEAN>"
+    "transfersEnabled": "<REVIEW_BOOLEAN>",
+    "mintCapacity": "<REPRESENTATION_TOKEN_RAW_AMOUNT>",
+    "mintRefillRate": "<REPRESENTATION_TOKEN_RAW_AMOUNT_PER_SECOND>"
   }
 }
 ```
@@ -166,7 +170,9 @@ For a later native extension, reuse the existing schema-version-1 EAB `deploymen
       "sharedTokenSettings": {
         "depositsDisabled": true,
         "withdrawalsDisabled": true,
-        "maxOutstandingWithdrawal": "<INTEGER>"
+        "maxOutstandingWithdrawal": "<INTEGER>",
+        "unlockCapacity": "<INTEGER>",
+        "unlockRefillRate": "<INTEGER>"
       }
     }],
     "nativeConfig": {
@@ -183,7 +189,9 @@ For a later native extension, reuse the existing schema-version-1 EAB `deploymen
         "stratoToken": "<STRATO_TOKEN>",
         "representationToken": "<REPRESENTATION_TOKEN>",
         "freezeRoute": false,
-        "transfersEnabled": false
+        "transfersEnabled": false,
+        "mintCapacity": "<INTEGER>",
+        "mintRefillRate": "<INTEGER>"
       }]
     }
   }
@@ -231,7 +239,9 @@ npm run upgrade -- --proxy-address <EAB_PROXY> --contract-name ExternalAssetBrid
 
 Replace both `DEPLOY_REQUIRED` values in `deployment.json` with the resulting proxy addresses.
 
-STRATO native bridge and custody are discovery + upgrade only. Never create or initialize fresh native proxies:
+STRATO native bridge and custody are discovery + upgrade only. Never create or initialize fresh native proxies.
+
+The upgraded native bridges reject every deposit confirmation, mint and redemption refund for a token until its unlock or mint policy is set, and the policies are set in step 4. Before upgrading a live native bridge on either chain, pause it so no new transfer starts in between: the guardian or governance calls `setPause(true, true)` on `StratoNativeBridge`, and the Safe calls `pause()` on `StratoNativeRepresentationBridge`. Keep both paused until activation. Transfers already in flight wait and settle after activation.
 
 ```bash
 cd "$REPO_ROOT/app/contracts"
@@ -266,7 +276,7 @@ fi
 
 The generic native deployment script has no checkpoint or built-in production confirmation. If its result is uncertain, reconcile the deployer transactions and `deployments/*_latest.json`; do not rerun it. `generate` independently reads the contracts and fails unless the reviewed Safe has every required native admin role.
 
-For target upgrades, deploy implementations and have the Safe execute `upgradeToAndCall`:
+For target upgrades, deploy implementations and have the Safe execute `upgradeToAndCall` after pausing the native representation bridge as above:
 
 ```bash
 CONTRACT_NAME=StratoNativeRepresentationBridge npx hardhat run scripts/deployImplementationOnly.js --network "$TARGET_NETWORK"

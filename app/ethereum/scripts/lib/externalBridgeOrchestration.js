@@ -284,6 +284,13 @@ function loadManifest(file, stage = "initial") {
             address(token.representationToken) === address(route["representation-token"])))) {
       throw new Error("Native route token/bridge bindings must match inputs.nativeConfig");
     }
+    for (const route of nativeInputs.nativeRoutes) {
+      const token = native.tokens.find(token => address(token.stratoToken) === address(route["strato-token"]));
+      const capacities = [token.mintCapacity, route.sharedTokenSettings?.unlockCapacity].filter(value => value !== undefined);
+      if (!/^\d+$/.test(String(route["max-per-withdrawal"])) || BigInt(route["max-per-withdrawal"]) === 0n || capacities.some(value => BigInt(value) < BigInt(route["max-per-withdrawal"]))) {
+        throw new Error("Native max-per-withdrawal must be nonzero, with mintCapacity and unlockCapacity at least max-per-withdrawal");
+      }
+    }
   }
   if (rollout.inventory.length === 0) throw new Error("Deployment inventory is empty");
   const operator = address(settings.bridgeOperator);

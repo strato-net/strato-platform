@@ -21,6 +21,8 @@ function nativeGovernanceCalls(context, mode, custodyAddress) {
         "deposits-disabled": tokenSettings.depositsDisabled,
         "withdrawals-disabled": tokenSettings.withdrawalsDisabled,
         "max-outstanding-withdrawal": tokenSettings.maxOutstandingWithdrawal,
+        "unlock-capacity": tokenSettings.unlockCapacity,
+        "unlock-refill-rate": tokenSettings.unlockRefillRate,
       } : {}),
       "admin-registry": context.settings.dependencies.adminRegistry,
       "token-router": route["token-router"] || context.settings.tokenRouter,
@@ -56,7 +58,7 @@ function nativeGovernanceCalls(context, mode, custodyAddress) {
     const suffix = method === "addWhitelist" ? `${values[0]}:${values[1]}:${values[2]}`
       : method === "setAsset" ? `${values[8]}:${values[1]}`
       : method === "setAutoRouteEnabled" ? `${values[0]}:${values[1]}`
-      : ["setSettlementVerifier", "setTokenBridgeConfig"].includes(method) ? values[0] : "";
+      : ["setSettlementVerifier", "setTokenBridgeConfig", "setUnlockPolicy"].includes(method) ? values[0] : "";
     const key = `${call.args._target}:${method}:${suffix}`;
     if (scopes.has(key) && digest(scopes.get(key)) !== digest(call)) throw new Error("Conflicting native configuration for the same setting");
     scopes.set(key, call);
@@ -66,7 +68,7 @@ function nativeGovernanceCalls(context, mode, custodyAddress) {
 
 function nativeGovernanceProgress(calls, state) {
   const stages = { setPause: 0, addWhitelist: 1, setSettlementVerifier: 1, setSettlementVerifierThreshold: 2,
-    setBridgeOperator: 1, setGuardian: 1, setTokenRouter: 3, setAsset: 4, setTokenBridgeConfig: 5, setAutoRouteEnabled: 6 };
+    setBridgeOperator: 1, setGuardian: 1, setTokenRouter: 3, setAsset: 4, setTokenBridgeConfig: 5, setUnlockPolicy: 5, setAutoRouteEnabled: 6 };
   const entries = calls.map(call => {
     const values = call.args._args.map(({ value }) => value);
     const method = call.args._func;
@@ -87,6 +89,9 @@ function nativeGovernanceProgress(calls, state) {
     } else if (method === "setTokenBridgeConfig") {
       const config = state.tokenConfigs.get(address(values[0]));
       done = !!config && ["depositsDisabled", "withdrawalsDisabled", "maxOutstandingWithdrawal"].every((field, i) => equal(config[field], values[i + 1]));
+    } else if (method === "setUnlockPolicy") {
+      const policy = state.unlockPolicies?.get(address(values[0]));
+      done = !!policy && ["capacity", "refillRate"].every((field, i) => equal(policy[field], values[i + 1]));
     } else if (method === "setAutoRouteEnabled") done = equal(state.autoRoutes.get(`${address(values[0])}:${values[1]}`) || false, values[2]);
     else throw new Error("Unsupported native governance method");
     return { id: digest(call), call, status: done ? "COMPLETE" : "BLOCKED", deploymentStage: method === "setPause" && values[0] === false ? (values.length === 1 ? 7 : 8) : stages[method], deploymentStageName: method };
@@ -169,13 +174,14 @@ async function nativeApprovalInspection(context, artifacts, mode, eabInspection,
       offset += page.length;
     }
   };
-  const [base, verifiers, assets, configs, auto] = await Promise.all([
+  const [base, verifiers, assets, configs, auto, unlocks] = await Promise.all([
     read("", { limit: 2 }), read("-settlementVerifiers", { limit: 256 }),
     read("-assets", { key2: `eq.${context.rollout.chainId}`, limit: 1001 }),
     read("-tokenBridgeConfigs", { limit: 1001 }), read("-autoRouteEnabled", { key2: `eq.${context.rollout.chainId}`, limit: 1001 }),
+    read("-unlockPolicies", { limit: 1001 }),
   ]);
   if (base.length !== 1 || address(base[0].owner) !== address(context.settings.dependencies.adminRegistry) ||
-      assets.length >= 1001 || configs.length >= 1001 || auto.length >= 1001 ||
+      assets.length >= 1001 || configs.length >= 1001 || auto.length >= 1001 || unlocks.length >= 1001 ||
       ![true, false, "true", "false"].includes(base[0].depositsPaused) || ![true, false, "true", "false"].includes(base[0].withdrawalsPaused) ||
       !ethers.isAddress(`0x${address(base[0].bridgeOperator)}`) || !ethers.isAddress(`0x${address(base[0].guardian)}`)) throw new Error("Native owner/operator, pause state or complete inventory could not be verified");
   if (mode === "activate" && (address(base[0].bridgeOperator) !== address(context.settings.bridgeOperator) ||
@@ -207,6 +213,7 @@ async function nativeApprovalInspection(context, artifacts, mode, eabInspection,
       .map(row => `${address(row.key)}:${row.key2}:${address(row.key3)}`)), verifiers: new Map(verifiers.map(row => [address(row.key), row.value])),
     assets: new Map(assets.map(row => [`${address(row.key)}:${row.key2}`, object(row.value)])),
     tokenConfigs: new Map(configs.map(row => [address(row.key), object(row.value)])),
+    unlockPolicies: new Map(unlocks.map(row => [address(row.key), object(row.value)])),
     autoRoutes: new Map(auto.map(row => [`${address(row.key)}:${row.key2}`, row.value])) };
   for (const route of context.nativeInputs.nativeRoutes) {
     const current = state.assets.get(`${address(route["strato-token"])}:${route["external-chain-id"]}`);

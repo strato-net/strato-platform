@@ -138,6 +138,7 @@ describe("StratoNativeRepresentationBridge", function () {
     await bridge.setAttestationSigner(attestationSigner.address, true);
     await bridge.setAttestationSigner(quorumSigner.address, true);
     await bridge.setAttestationThreshold(2);
+    await bridge.setMintPolicy(await token.getAddress(), 10n ** 30n, 10n ** 24n);
     expect(await bridge.hasRole(await bridge.MINT_CANCELLER_ROLE(), admin.address)).to.equal(true);
 
     mintExecutorRole = ethers.id("MINT_EXECUTOR_ROLE");
@@ -383,6 +384,50 @@ describe("StratoNativeRepresentationBridge", function () {
     ).to.be.revertedWithCustomError(bridge, "DuplicateMint");
   });
 
+  it("rate limits mints per representation token and refills over time", async function () {
+    await bridge.setMintPolicy(await token.getAddress(), 300n, 1n);
+    await mintWithAttestation();
+    const held = await buildAttestation({ sourceWithdrawalId: sourceWithdrawalId + 1n });
+    const signatures = await signAttestation(attestationSigner, held);
+    await expect(
+      bridge.connect(admin).mintRepresentationWithAttestationV2(held, signatures),
+    ).to.be.revertedWithCustomError(bridge, "MintLimitExceeded");
+
+    await bridge.setMintPolicy(await token.getAddress(), 300n, 1n);
+    await expect(
+      bridge.connect(admin).mintRepresentationWithAttestationV2(held, signatures),
+    ).to.be.revertedWithCustomError(bridge, "MintLimitExceeded");
+
+    await ethers.provider.send("evm_increaseTime", [200]);
+    await bridge.connect(admin).mintRepresentationWithAttestationV2(held, signatures);
+    expect(await token.totalSupply()).to.equal(500n);
+  });
+
+  it("does not mint for a representation token without a mint policy", async function () {
+    const Bridge = await ethers.getContractFactory("StratoNativeRepresentationBridge");
+    const fresh = await upgrades.deployProxy(Bridge, [admin.address], { initializer: "initialize" });
+    await expect(fresh.connect(user).setMintPolicy(await token.getAddress(), 300n, 1n))
+      .to.be.revertedWithCustomError(fresh, "AccessControlUnauthorizedAccount");
+    await expect(fresh.setMintPolicy(await token.getAddress(), 300n, 301n))
+      .to.be.revertedWithCustomError(fresh, "InvalidMintPolicy");
+    await token.grantRole(await token.BRIDGE_ROLE(), await fresh.getAddress());
+    await fresh.setTokenMapping(stratoToken, await token.getAddress());
+    await fresh.setAttestationSigner(attestationSigner.address, true);
+    await fresh.setAttestationSigner(quorumSigner.address, true);
+    await fresh.setAttestationThreshold(2);
+    const original = bridge;
+    bridge = fresh;
+    try {
+      const attestation = await buildAttestation();
+      const signatures = await signAttestation(attestationSigner, attestation);
+      await expect(
+        fresh.connect(admin).mintRepresentationWithAttestationV2(attestation, signatures),
+      ).to.be.revertedWithCustomError(fresh, "MintLimitExceeded");
+    } finally {
+      bridge = original;
+    }
+  });
+
   it("redeems by pulling user tokens into the bridge, burning them, and emitting the redemption event", async function () {
     await mintWithAttestation();
     await token.connect(user).approve(await bridge.getAddress(), 200n);
@@ -431,7 +476,7 @@ describe("StratoNativeRepresentationBridge", function () {
 
     expect(await token.balanceOf(user.address)).to.equal(150n);
     expect(await token.totalSupply()).to.equal(150n);
-    expect(await bridge.version()).to.equal("3.0.0");
+    expect(await bridge.version()).to.equal("3.1.0");
   });
 
   it("rejects invalid routed intent without burning and shares IDs with plain redemptions", async function () {
@@ -677,6 +722,18 @@ describe("StratoNativeRepresentationBridge", function () {
       await expect(
         bridge.connect(mintExecutor).refundRedemption(...args),
       ).to.be.revertedWithCustomError(bridge, "DuplicateMint");
+    });
+
+    it("counts refunds against the mint policy", async function () {
+      await bridge.setMintPolicy(await token.getAddress(), 300n, 1n);
+      const args = await buildRefund();
+      await expect(
+        bridge.connect(mintExecutor).refundRedemption(...args),
+      ).to.be.revertedWithCustomError(bridge, "MintLimitExceeded");
+      expect(await bridge.refundedRedemptions(1)).to.equal(false);
+      await ethers.provider.send("evm_increaseTime", [200]);
+      await bridge.connect(mintExecutor).refundRedemption(...args);
+      expect(await token.totalSupply()).to.equal(250n);
     });
 
     it("requires the mint executor and binds every refund field to the signatures", async function () {

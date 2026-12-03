@@ -70,7 +70,7 @@ export const classifyProcessingError = (error: any, depth = 0): ProcessingIssue[
   let code: ProcessingIssueCode = "UNKNOWN";
   if (body?.code === "UNKNOWN") code = "UNKNOWN";
   else if (body?.decision === "pending_confirmations" || error instanceof WithdrawalReleasePendingError || /insufficient confirmations|awaiting.*confirmations/i.test(message)) code = "CONFIRMATIONS_PENDING";
-  else if (/mint limit exceeded/i.test(message)) code = "MINT_CAPACITY";
+  else if (/(?:mint|unlock) limit exceeded|MintLimitExceeded/i.test(message)) code = "MINT_CAPACITY";
   else if (/withdrawal capacity|bucket.*(?:exhaust|capacity)|insufficient.*liquidity/i.test(message)) code = "WITHDRAWAL_CAPACITY";
   else if (/low account balance|insufficient funds.*(?:gas|transaction)|insufficient.*(?:voucher|fee balance)/i.test(message)) code = "FUNDING_REQUIRED";
   else if (body?.decision === "manual_review" || /manual review|automatic approval limit/i.test(message)) code = "MANUAL_REVIEW";

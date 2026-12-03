@@ -202,6 +202,8 @@ npm run configure:native-route -- \
   [--deposits-disabled <true|false> \
    --withdrawals-disabled <true|false> \
    --max-outstanding-withdrawal <amount>] \
+  [--unlock-capacity <amount> \
+   --unlock-refill-rate <amount-per-second>] \
   [--execute]
 ```
 
@@ -212,7 +214,7 @@ npm run configure:native-route -- \
 - `--representation-token` - External representation token mapped to the STRATO token
 - `--external-name` - Display name for the external asset
 - `--external-symbol` - Display symbol for the external asset
-- `--max-per-withdrawal` - Per-withdrawal cap as an unsigned integer string (`0` disables the cap)
+- `--max-per-withdrawal` - Per-withdrawal cap as a positive integer string; `0` (no cap) is rejected because a withdrawal above the destination mint capacity could not settle
 - `--strato-token` - STRATO token address backing the route
 
 **Optional Arguments**:
@@ -221,6 +223,7 @@ npm run configure:native-route -- \
 - `--deposits-disabled` - Blocks new deposits for the STRATO token without affecting withdrawals
 - `--withdrawals-disabled` - Blocks new withdrawals for the STRATO token without affecting deposits
 - `--max-outstanding-withdrawal` - Maximum amount of the STRATO token that may be locked in native bridge custody (`0` disables the aggregate cap)
+- `--unlock-capacity` / `--unlock-refill-rate` - Rate limit on custody released to confirmed deposits of the STRATO token, shared by all its routes: the bucket size and its refill per second. A token without an unlock policy cannot confirm deposits; withdrawal aborts and cancellation refunds are not limited
 - `--settlement-verifiers` - Comma-separated STRATO settlement-attestor accounts; configure at least two before enabling a route
 - `--settlement-verifier-threshold` - Required source settlement attestations; must be at least `2` and no greater than the verifier count
 - `--execute` - Submit governance votes; without this flag the command only prints the plan

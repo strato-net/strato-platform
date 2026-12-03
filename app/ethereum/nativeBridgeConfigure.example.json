@@ -12,6 +12,8 @@
     "stratoToken": "0x937efa7e3a77e20bbdbd7c0d32b6514f368c1010",
     "representationToken": "REVIEW_REQUIRED",
     "freezeRoute": "REVIEW_REQUIRED",
-    "transfersEnabled": "REVIEW_REQUIRED"
+    "transfersEnabled": "REVIEW_REQUIRED",
+    "mintCapacity": "REVIEW_REQUIRED",
+    "mintRefillRate": "REVIEW_REQUIRED"
   }]
 }

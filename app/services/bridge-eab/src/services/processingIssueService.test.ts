@@ -357,6 +357,8 @@ test("the HTTP retry helper preserves diagnostics and avoids repeated determinis
 
   for (const [reason, expectedCode] of [
     ["EAB: mint limit exceeded", "MINT_CAPACITY"],
+    ["SNB: unlock limit exceeded", "MINT_CAPACITY"],
+    ["execution reverted: MintLimitExceeded()", "MINT_CAPACITY"],
     ["withdrawal capacity exhausted", "WITHDRAWAL_CAPACITY"],
     ["insufficient funds for gas transaction", "FUNDING_REQUIRED"],
     ["manual review required", "MANUAL_REVIEW"],

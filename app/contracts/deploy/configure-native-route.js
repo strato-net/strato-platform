@@ -21,6 +21,8 @@
  *     [--deposits-disabled <true|false> \
  *      --withdrawals-disabled <true|false> \
  *      --max-outstanding-withdrawal <amount>] \
+ *     [--unlock-capacity <amount> \
+ *      --unlock-refill-rate <amount-per-second>] \
  *     [--execute]
  *
  * Dry-run is the default. Owner-only calls are submitted through AdminRegistry
@@ -182,8 +184,23 @@ function buildPlan(args) {
       }
     : null;
 
-  if (!/^[0-9]+$/.test(callArgs.maxPerWithdrawal)) {
-    throw new Error('max-per-withdrawal must be an unsigned integer string');
+  const unlockPolicyKeys = ['unlock-capacity', 'unlock-refill-rate'];
+  const providedUnlockPolicyKeys = unlockPolicyKeys.filter((key) => args[key] != null);
+  if (providedUnlockPolicyKeys.length === 1) {
+    throw new Error(`Unlock policy requires: ${unlockPolicyKeys.map((key) => `--${key}`).join(', ')}`);
+  }
+  const unlockPolicyArgs = providedUnlockPolicyKeys.length === 2
+    ? unlockPolicyKeys.map((key) => ensurePositiveIntegerString(args[key], key))
+    : null;
+  if (unlockPolicyArgs && BigInt(unlockPolicyArgs[1]) > BigInt(unlockPolicyArgs[0])) {
+    throw new Error('unlock-refill-rate must not exceed unlock-capacity');
+  }
+
+  if (!/^[0-9]+$/.test(callArgs.maxPerWithdrawal) || BigInt(callArgs.maxPerWithdrawal) === 0n) {
+    throw new Error('max-per-withdrawal must be a positive integer string');
+  }
+  if (unlockPolicyArgs && BigInt(unlockPolicyArgs[0]) < BigInt(callArgs.maxPerWithdrawal)) {
+    throw new Error('unlock-capacity must be at least max-per-withdrawal');
   }
   if (!/^[0-9]+$/.test(callArgs.instantWithdrawalThreshold)) {
     throw new Error('instant-withdrawal-threshold must be an unsigned integer string');
@@ -223,6 +240,13 @@ function buildPlan(args) {
       parameter('bool', tokenConfigArgs.depositsDisabled),
       parameter('bool', tokenConfigArgs.withdrawalsDisabled),
       parameter('uint256', tokenConfigArgs.maxOutstandingWithdrawal),
+    ]);
+  }
+  if (unlockPolicyArgs) {
+    add('setUnlockPolicy', [
+      parameter('address', callArgs.stratoToken),
+      parameter('uint256', unlockPolicyArgs[0]),
+      parameter('uint256', unlockPolicyArgs[1]),
     ]);
   }
   if (normalizedTokenRouter) {

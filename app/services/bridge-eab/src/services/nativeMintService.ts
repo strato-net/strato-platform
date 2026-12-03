@@ -69,6 +69,7 @@ const NATIVE_MINT_ABI = [
   "function attestationThreshold() view returns (uint8)",
   "function attestationSigners(address) view returns (bool)",
   "function signerSetVersion() view returns (uint256)",
+  "error MintLimitExceeded()",
   ...NATIVE_MINT_EVENT_ABI,
 ];
 
