@@ -54,8 +54,12 @@ end
 -- parser accepts JSON that cjson does not (nesting deeper than 1000 levels),
 -- which would carry a blocked method past the check.
 local parsed = cjson.decode(body)
-if type(parsed) ~= "table" then
+if parsed == nil then
   return reject(400, -32700, "Parse error")
+end
+-- Valid JSON that is neither a call nor a batch (null, a number, a string)
+if type(parsed) ~= "table" then
+  return reject(400, -32600, "Invalid Request")
 end
 
 if parsed[1] ~= nil then
