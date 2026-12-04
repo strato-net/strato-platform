@@ -336,6 +336,7 @@ local wallet_auth_routes = {
 }
 
 local wallet_auth_route_prefixes = {
+    "/api/airdrop/",
     "/api/cdp/",
     "/api/earn/",
     "/api/lend/",
@@ -416,10 +417,6 @@ function _M.protect_api()
     local session_id = _M.get_session_id()
     local request_uri = ngx.var.request_uri or ""
 
-    if request_uri:find("^/auth/", 1, true) then
-        return
-    end
-    
     if not _M.is_browser_request() then
         return
     end

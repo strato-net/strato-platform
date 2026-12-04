@@ -7,6 +7,9 @@ services:
     environment:
     - BRIDGE_ADDRESS=${BRIDGE_ADDRESS}
     - PRICE_ORACLE_ADDRESS=${PRICE_ORACLE_ADDRESS}
+    - USDST_ADDRESS=${USDST_ADDRESS:-}
+    - VOUCHER_MINT_COUNT=${VOUCHER_MINT_COUNT:-10}
+    - VOUCHER_MIN_DEPOSIT_USD=${VOUCHER_MIN_DEPOSIT_USD:-5}
     - NODE_URL=${NODE_URL}
     - BA_USERNAME=${BA_USERNAME}
     - BA_PASSWORD=${BA_PASSWORD}
@@ -83,7 +86,6 @@ services:
     depends_on:
     - bridge
     environment:
-    - OPENID_DISCOVERY_URL=${OPENID_DISCOVERY_URL}
     - ssl=${ssl}
     - sslCertFileType=${sslCertFileType}
     build: .

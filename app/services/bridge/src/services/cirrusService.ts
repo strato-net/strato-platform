@@ -11,16 +11,18 @@ import {
   BridgeInfo,
 } from "../types";
 
-const { bridge, nativeBridge, oracle } = config;
+const { bridge, nativeBridge, oracle, voucher } = config;
 const toCirrusAddress = (address?: string) =>
-  address ? address.toLowerCase().replace(/^0x/, "") : undefined;
+  address ? address.trim().toLowerCase().replace(/^0x/, "") : undefined;
 
 const bridgeAddress = toCirrusAddress(bridge.address);
 const nativeBridgeAddress = toCirrusAddress(nativeBridge.address);
 const oracleAddress = toCirrusAddress(oracle.address);
+const voucherAddress = toCirrusAddress(voucher.contractAddress);
 const MERCATA_BRIDGE_URL = "BlockApps-MercataBridge";
 const NATIVE_BRIDGE_URL = "BlockApps-StratoNativeBridge";
 const ORACLE_URL = "BlockApps-PriceOracle";
+const VOUCHER_URL = "BlockApps-Voucher";
 
 // Get all enabled chains from the bridge contract
 export const getEnabledChains = async (): Promise<Map<number, ChainInfo>> => {
@@ -303,6 +305,88 @@ export const getRebaseFactors = async (
   for (const { key, value } of data) {
     const factor = BigInt(value || "0");
     if (factor > 0n) result.set(key, factor);
+  }
+  return result;
+};
+
+// Get USD prices (1e18-scaled) from PriceOracle for given STRATO token addresses.
+// Keys are returned in STRATO convention (lowercase, no 0x prefix).
+export const getOraclePrices = async (
+  stratoTokenAddresses: string[]
+): Promise<Map<string, bigint>> => {
+  const normalized = [
+    ...new Set(
+      stratoTokenAddresses
+        .map((a) => a.trim().toLowerCase().replace(/^0x/, ""))
+        .filter(Boolean),
+    ),
+  ];
+  if (!normalized.length || !oracleAddress) return new Map();
+
+  const data = await cirrus.get(`/${ORACLE_URL}-prices`, {
+    params: {
+      key: `in.(${normalized.join(",")})`,
+      address: `eq.${oracleAddress}`,
+      select: "key,value::text",
+    },
+  });
+
+  if (!Array.isArray(data)) {
+    throw new Error("Unexpected Cirrus response while reading oracle prices");
+  }
+  if (!data.length) return new Map();
+
+  const result = new Map<string, bigint>();
+  for (const { key, value } of data) {
+    if (!key || value == null) continue;
+    const cleaned = String(value).trim();
+    if (!/^\d+$/.test(cleaned)) continue;
+    const price = BigInt(cleaned);
+    if (price > 0n) {
+      result.set(String(key).trim().toLowerCase().replace(/^0x/, ""), price);
+    }
+  }
+  return result;
+};
+
+// Get current Voucher balances (1e18-scaled) for given STRATO recipient addresses.
+// Keys are returned in STRATO convention (lowercase, no 0x prefix).
+// Throws on unexpected/malformed Cirrus responses so top-up minting fails closed.
+export const getVoucherBalances = async (
+  recipients: string[]
+): Promise<Map<string, bigint>> => {
+  const normalized = [
+    ...new Set(
+      recipients
+        .map((a) => a.trim().toLowerCase().replace(/^0x/, ""))
+        .filter(Boolean),
+    ),
+  ];
+  if (!normalized.length || !voucherAddress) return new Map();
+
+  const data = await cirrus.get(`/${VOUCHER_URL}-_balances`, {
+    params: {
+      key: `in.(${normalized.join(",")})`,
+      address: `eq.${voucherAddress}`,
+      select: "key,value::text",
+    },
+  });
+
+  if (!Array.isArray(data)) {
+    throw new Error("Unexpected Cirrus response while reading voucher balances");
+  }
+
+  const result = new Map<string, bigint>();
+  for (const { key, value } of data) {
+    if (!key) continue;
+    const cleaned = String(value ?? "").trim();
+    if (!/^\d+$/.test(cleaned)) {
+      throw new Error(`Malformed voucher balance for ${key}: "${value}"`);
+    }
+    result.set(
+      String(key).trim().toLowerCase().replace(/^0x/, ""),
+      BigInt(cleaned),
+    );
   }
   return result;
 };

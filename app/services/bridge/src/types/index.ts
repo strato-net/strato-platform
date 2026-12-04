@@ -123,6 +123,8 @@ export interface ConfirmDepositArgs {
   externalChainId: string | number;
   externalTxHash: string;
   stratoRecipient: string;
+  stratoToken: string;
+  stratoTokenAmount: string;
   verified: boolean;
 }
 
@@ -143,6 +145,8 @@ export interface ConfirmNativeDepositArgs {
   externalRedemptionId: string | number;
   depositId: string;
   stratoRecipient: string;
+  stratoToken: string;
+  stratoTokenAmount: string;
   verified: boolean;
 }
 

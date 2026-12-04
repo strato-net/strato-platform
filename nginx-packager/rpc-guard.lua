@@ -23,10 +23,11 @@ local function is_blocked(method)
   return false
 end
 
-local function reject()
-  ngx.status = 403
+local function reject(status, code, message)
+  ngx.status = status or 403
   ngx.header.content_type = "application/json"
-  ngx.say('{"jsonrpc":"2.0","error":{"code":-32601,"message":"method not available on the public RPC endpoint"},"id":null}')
+  ngx.say('{"jsonrpc":"2.0","error":{"code":', code or -32601, ',"message":"',
+    message or "method not available on the public RPC endpoint", '"},"id":null}')
   return ngx.exit(ngx.HTTP_OK)
 end
 
@@ -44,15 +45,21 @@ if not body then
   end
 end
 
--- If we still can't read/parse the body, let the upstream return a proper
--- JSON-RPC parse error rather than guessing.
+-- No body to inspect: let the upstream answer.
 if not body then
   return
 end
 
+-- A body this guard cannot parse is refused, not passed on: the upstream
+-- parser accepts JSON that cjson does not (nesting deeper than 1000 levels),
+-- which would carry a blocked method past the check.
 local parsed = cjson.decode(body)
 if parsed == nil then
-  return
+  return reject(400, -32700, "Parse error")
+end
+-- Valid JSON that is neither a call nor a batch (null, a number, a string)
+if type(parsed) ~= "table" then
+  return reject(400, -32600, "Invalid Request")
 end
 
 if parsed[1] ~= nil then

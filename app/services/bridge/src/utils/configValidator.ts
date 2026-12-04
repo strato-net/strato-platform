@@ -33,6 +33,7 @@ export async function validateBridgeConfig(): Promise<boolean> {
     "CLIENT_ID",
     "OPENID_DISCOVERY_URL",
     "BRIDGE_ADDRESS",
+    "PRICE_ORACLE_ADDRESS",
     "SAFE_ADDRESS",
     "SAFE_PROPOSER_ADDRESS",
     "SAFE_PROPOSER_PRIVATE_KEY",
@@ -98,9 +99,27 @@ export async function validateBridgeConfig(): Promise<boolean> {
 
   // Validate bridge contract address format
   if (config.bridge.address) {
-    if (!/^(0x)?[a-fA-F0-9]{40}$/.test(config.bridge.address)) {
+    if (!isAddress(config.bridge.address.trim())) {
       errors.push(
         `Invalid bridge contract address format: ${config.bridge.address}`,
+      );
+    }
+  }
+
+  // Validate price oracle contract address format
+  if (config.oracle.address) {
+    if (!isAddress(config.oracle.address.trim())) {
+      errors.push(
+        `Invalid price oracle contract address format: ${config.oracle.address}`,
+      );
+    }
+  }
+
+  // Validate USDST token address format
+  if (config.usdst.address) {
+    if (!isAddress(config.usdst.address.trim())) {
+      errors.push(
+        `Invalid USDST address format: ${config.usdst.address}`,
       );
     }
   }

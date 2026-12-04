@@ -241,7 +241,6 @@ export const recordNativeDepositBatch = async (
 export const confirmDepositBatch = async (deposits: NonEmptyArray<ConfirmDepositArgs>) => {
   const externalChainIds = deposits.map((deposit) => deposit.externalChainId);
   const externalTxHashes = deposits.map((deposit) => deposit.externalTxHash);
-  const stratoRecipients = deposits.map((deposit) => deposit.stratoRecipient);
 
   try {
     await executeGoverned({
@@ -259,7 +258,7 @@ export const confirmDepositBatch = async (deposits: NonEmptyArray<ConfirmDeposit
       `Successfully confirmed ${deposits.length} deposits`,
     );
 
-    await mintVouchersForDeposits(stratoRecipients);
+    await mintVouchersForDeposits(deposits);
   } catch (error) {
     const errorMessage = (error as Error).message;
     
@@ -285,7 +284,6 @@ export const confirmNativeDepositBatch = async (
   }
 
   const depositIds = deposits.map((deposit) => deposit.depositId);
-  const stratoRecipients = deposits.map((deposit) => deposit.stratoRecipient);
 
   try {
     await execute(
@@ -306,7 +304,7 @@ export const confirmNativeDepositBatch = async (
       `Successfully confirmed ${deposits.length} native deposits`,
     );
 
-    await mintVouchersForDeposits(stratoRecipients);
+    await mintVouchersForDeposits(deposits);
   } catch (error) {
     const errorMessage = (error as Error).message;
 

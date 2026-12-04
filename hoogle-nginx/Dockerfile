@@ -2,7 +2,7 @@
 # Lua files are copied into the Bookworm runtime.
 # Each rock is pinned by version and sha256 and installed without dependency
 # resolution: lua-resty-openssl comes from OpenResty's own lualib.
-FROM openresty/openresty:1.31.8.1-0-alpine-fat AS lua
+FROM openresty/openresty:1.31.9.1-1-alpine-fat AS lua
 WORKDIR /rocks
 RUN for r in lua-resty-openidc-1.7.6-3 lua-resty-session-3.10-1 lua-resty-jwt-0.4.0-1 \
              lua-resty-http-0.18.0-0; do \
@@ -16,7 +16,7 @@ RUN for r in lua-resty-openidc-1.7.6-3 lua-resty-session-3.10-1 lua-resty-jwt-0.
       | sha256sum -c - && \
     for f in *.src.rock; do luarocks --tree /lua install --deps-mode none "$f" || exit 1; done
 
-FROM openresty/openresty:1.31.8.1-0-bookworm
+FROM openresty/openresty:1.31.9.1-1-bookworm
 LABEL maintainer="BlockApps Inc."
 
 RUN apt-get update && apt-get install -y --no-install-recommends bash ca-certificates curl && \
