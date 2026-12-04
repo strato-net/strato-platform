@@ -7,9 +7,9 @@ STRATO version; when there is none, nothing moves and a critical alert goes out.
 import json
 import os
 import ssl
+import threading
 import time
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
 
 import boto3
 
@@ -20,6 +20,7 @@ ENV_NAME = os.environ["ENV_NAME"]
 PROBE_SECONDS = int(os.environ["PROBE_SECONDS"])  # the nodes are asked this often
 FAIL_PROBES = int(os.environ["FAIL_PROBES"])  # answers in a row that are missing or not HEALTHY before acting
 REPEAT_SECONDS = int(os.environ["REPEAT_SECONDS"])  # a standing "not switched" alert repeats this often
+ANSWER_SECONDS = 3  # a node that has not sent its whole answer by then counts as DOWN
 
 elbv2 = boto3.client("elbv2")
 ec2 = boto3.client("ec2")
@@ -60,11 +61,30 @@ def address(target_group_arn):
 def probe(url):
     """What a node says about itself; DOWN when it does not answer."""
     try:
-        with urllib.request.urlopen(f"{url}/health", timeout=3, context=TLS) as response:
+        with urllib.request.urlopen(f"{url}/health", timeout=ANSWER_SECONDS, context=TLS) as response:
             body = json.load(response)
         return {"status": body.get("healthStatus") or "UNKNOWN", "version": body.get("version")}
     except Exception as error:
         return {"status": "DOWN", "version": None, "error": repr(error)}
+
+
+def probe_all(urls):
+    """Every node's answer, asked at once. urlopen's timeout bounds each socket read, not the whole
+    answer, so a node still sending at the deadline counts as DOWN. Its thread is left to finish on
+    its own: it is a daemon and nothing waits for it."""
+    answers = {}
+
+    def ask(node, url):
+        answers[node] = probe(url)
+
+    threads = [threading.Thread(target=ask, args=item, daemon=True) for item in urls.items()]
+    for thread in threads:
+        thread.start()
+    deadline = time.monotonic() + ANSWER_SECONDS
+    for thread in threads:
+        thread.join(max(0, deadline - time.monotonic()))
+    late = {"status": "DOWN", "version": None, "error": f"no whole answer within {ANSWER_SECONDS} s"}
+    return {node: answers.get(node, late) for node in urls}
 
 
 def decide(state, active, nodes, now):
@@ -119,31 +139,30 @@ def handler(event, context):
     state = json.loads(ssm.get_parameter(Name=STATE_PARAM)["Parameter"]["Value"])
     started = time.time()
 
-    with ThreadPoolExecutor() as pool:
-        for tick in range(60 // PROBE_SECONDS):
-            time.sleep(max(0, started + tick * PROBE_SECONDS - time.time()))
-            nodes = dict(zip(urls, pool.map(probe, urls.values())))
-            old = state
-            state, switch_to, alert = decide(old, active, nodes, int(time.time()))
-            if state == old and not alert:
-                continue
-            print(json.dumps({"active": active, "nodes": nodes, "state": state, "switchTo": switch_to}))
-            if (switch_to or alert) and weighted(forward()) != weighted(before):
-                print("the listener changed during the run: leaving it to the next run")
-                return
+    for tick in range(60 // PROBE_SECONDS):
+        time.sleep(max(0, started + tick * PROBE_SECONDS - time.time()))
+        nodes = probe_all(urls)
+        old = state
+        state, switch_to, alert = decide(old, active, nodes, int(time.time()))
+        if state == old and not alert:
+            continue
+        print(json.dumps({"active": active, "nodes": nodes, "state": state, "switchTo": switch_to}))
+        if (switch_to or alert) and weighted(forward()) != weighted(before):
+            print("the listener changed during the run: leaving it to the next run")
+            return
 
-            if switch_to:
-                weights = [
-                    {"TargetGroupArn": t["TargetGroupArn"], "Weight": int(name(t["TargetGroupArn"]) == switch_to)}
-                    for t in before["TargetGroups"]
-                ]
-                before, active = {**before, "TargetGroups": weights}, switch_to
-                elbv2.modify_listener(
-                    ListenerArn=LISTENER_ARN, DefaultActions=[{"Type": "forward", "ForwardConfig": before}]
-                )
-            if alert:
-                title = f"{ENV_NAME} node failover"
-                # The shape AWS Chatbot renders in Slack; plain text on a topic is dropped by it.
-                message = {"version": "1.0", "source": "custom", "content": {"title": title, "description": alert}}
-                sns.publish(TopicArn=TOPIC_ARN, Subject=title, Message=json.dumps(message))
-            ssm.put_parameter(Name=STATE_PARAM, Value=json.dumps(state), Type="String", Overwrite=True)
+        if switch_to:
+            weights = [
+                {"TargetGroupArn": t["TargetGroupArn"], "Weight": int(name(t["TargetGroupArn"]) == switch_to)}
+                for t in before["TargetGroups"]
+            ]
+            before, active = {**before, "TargetGroups": weights}, switch_to
+            elbv2.modify_listener(
+                ListenerArn=LISTENER_ARN, DefaultActions=[{"Type": "forward", "ForwardConfig": before}]
+            )
+        if alert:
+            title = f"{ENV_NAME} node failover"
+            # The shape AWS Chatbot renders in Slack; plain text on a topic is dropped by it.
+            message = {"version": "1.0", "source": "custom", "content": {"title": title, "description": alert}}
+            sns.publish(TopicArn=TOPIC_ARN, Subject=title, Message=json.dumps(message))
+        ssm.put_parameter(Name=STATE_PARAM, Value=json.dumps(state), Type="String", Overwrite=True)

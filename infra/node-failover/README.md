@@ -16,7 +16,7 @@ that stops answering is replaced 10 to 18 seconds later.
 
 - A node is good when `/health` answers with `healthStatus: HEALTHY`.
 - The active node has failed after `failProbes` probes in a row (default 3)
-  that got no answer within 3 seconds or an answer other than `HEALTHY`. One
+  that got no whole answer within 3 seconds or an answer other than `HEALTHY`. One
   `HEALTHY` answer resets the count.
 - The weight moves only to a node that is `HEALTHY` and reports the same
   `version` as the active node did in its last `HEALTHY` answer. With several
