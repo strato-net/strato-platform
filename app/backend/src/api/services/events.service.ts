@@ -8,6 +8,26 @@ import type {
 } from "@strato/shared-types";
 import { applyDepositActionOutcomes } from "../helpers/events.helper";
 
+const normalizeAddress = (address: unknown): string =>
+  String(address || "").toLowerCase().replace(/^0x/, "");
+
+const canonicalBridgeAddress = (contractName: string): string | undefined => {
+  const configured = contractName === "ExternalAssetBridge"
+    ? constants.externalAssetBridge
+    : contractName === "StratoNativeBridge"
+      ? constants.stratoNativeBridge
+      : undefined;
+  return configured ? normalizeAddress(configured) : undefined;
+};
+
+const isCanonicalDepositCompletion = (event: any): boolean => {
+  const completion =
+    (event.contract_name === "ExternalAssetBridge" && event.event_name === "DepositCompleted") ||
+    (event.contract_name === "StratoNativeBridge" && event.event_name === "NativeDepositCompleted");
+  const canonical = canonicalBridgeAddress(event.contract_name);
+  return completion && !!canonical && normalizeAddress(event.address) === canonical;
+};
+
 const enrichRoutedDepositEvents = async (
   accessToken: string,
   events: any[]
@@ -15,9 +35,7 @@ const enrichRoutedDepositEvents = async (
   const routedDepositTxHashes = events
     .filter(
       (event) =>
-        ((event.contract_name === "ExternalAssetBridge" && event.event_name === "DepositCompleted") ||
-         (event.contract_name === "StratoNativeBridge" && event.event_name === "NativeDepositCompleted")) &&
-        event.transaction_hash
+        isCanonicalDepositCompletion(event) && event.transaction_hash
     )
     .map((event) => event.transaction_hash);
   if (routedDepositTxHashes.length === 0) return;
@@ -50,9 +68,7 @@ const enrichRoutedDepositEvents = async (
     }
   }
   for (const event of events) {
-    if (((event.contract_name === "ExternalAssetBridge" && event.event_name === "DepositCompleted") ||
-         (event.contract_name === "StratoNativeBridge" && event.event_name === "NativeDepositCompleted")) &&
-        !identities.has(identity(event))) {
+    if (isCanonicalDepositCompletion(event) && !identities.has(identity(event))) {
       throw new Error("Deposit completion missing from attribution events; retry enrichment");
     }
   }
@@ -277,6 +293,8 @@ export const getActivitiesByTypes = async (
       else byFilterConfig.set(key, [pair]);
     }
     for (const subPairs of byFilterConfig.values()) {
+      if (["ExternalAssetBridge", "StratoNativeBridge"].includes(contractName) &&
+          !canonicalBridgeAddress(contractName)) continue;
       groupEntries.push([contractName, subPairs]);
     }
   }
@@ -328,6 +346,8 @@ export const getActivitiesByTypes = async (
         : `in.(${eventNames.join(",")})`,
       ...timeFilter,
     };
+    const canonical = canonicalBridgeAddress(contractName);
+    if (canonical) countParams.address = `eq.${canonical}`;
     applyFilters(pairs, countParams);
     return cirrus.get(accessToken, `/${constants.Event}`, { params: countParams });
   });
@@ -345,6 +365,8 @@ export const getActivitiesByTypes = async (
         : `in.(${eventNames.join(",")})`,
       ...timeFilter,
     };
+    const canonical = canonicalBridgeAddress(contractName);
+    if (canonical) params.address = `eq.${canonical}`;
     applyFilters(pairs, params);
     return cirrus.get(accessToken, `/${constants.Event}`, { params });
   });

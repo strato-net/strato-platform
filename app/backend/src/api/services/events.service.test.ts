@@ -64,6 +64,7 @@ async function activityHarness(t: any, configuredBridge = `0x${'ab'.repeat(20).t
   const completion = activity(9, 'ExternalAssetBridge', 'DepositCompleted', { stratoRecipient: 'user' });
   const rows = [
     activity(10, 'TokenRouter', 'RouteExecuted', { caller: bridge, recipient: 'user' }),
+    { ...completion, id: 11, address: 'historical-bridge' },
     completion,
     activity(8, 'TokenRouter', 'RouteExecuted', { caller: 'user', recipient: 'other' }),
     activity(7, 'TokenRouter', 'RouteExecuted', { caller: 'other-protocol', recipient: 'user' }),
@@ -82,6 +83,9 @@ async function activityHarness(t: any, configuredBridge = `0x${'ab'.repeat(20).t
     const contract = params['storage.contract.contract_name'].slice(3);
     const names = params.event_name.startsWith('eq.') ? [params.event_name.slice(3)] : params.event_name.slice(4, -1).split(',');
     let filtered = rows.filter((row) => row.storage.contract[0].contract_name === contract && names.includes(row.event_name));
+    if (params.address) {
+      filtered = filtered.filter((row) => row.address === params.address.slice(3));
+    }
     if (params.and) {
       assert.equal(contract, 'TokenRouter');
       assert.equal(params.and, `(or(event_name.neq.RouteExecuted,attributes->>caller.neq.${bridge}))`);
@@ -110,7 +114,10 @@ for (const user of ['user', undefined]) {
     assert.equal(result.events[0].depositOutcome, 'route');
     assert.equal(result.events[0].finalAmount, '250');
     const routeQueries = queries.filter((query) => query['storage.contract.contract_name'] === 'eq.TokenRouter');
+    const bridgeQueries = queries.filter((query) => query['storage.contract.contract_name'] === 'eq.ExternalAssetBridge');
     assert.equal(routeQueries.length, 2);
+    assert.equal(bridgeQueries.length, 2);
+    assert.ok(bridgeQueries.every((query) => query.address === `eq.${'ab'.repeat(20)}`));
     assert.ok(routeQueries.every((query) => query.and === routeQueries[0].and));
     assert.ok(routeQueries[0].and);
     assert.equal(routeQueries[0].or, user ? '(attributes->>caller.eq.user,attributes->>recipient.eq.user)' : undefined);
@@ -162,11 +169,16 @@ test("native activity enrichment binds routed and fallback outcomes to their dep
 });
 
 test("deposit enrichment chunks hashes, exhausts capped pages, and rejects unresolved completions", async t => {
+  const config = await import("../../config/config");
   const { cirrus } = await import("../../utils/appApiHelper");
-  const { constants, EVENT_ENRICHMENT_HASH_BATCH_SIZE } = await import("../../config/constants");
+  const { EVENT_ENRICHMENT_HASH_BATCH_SIZE } = await import("../../config/constants");
   const { getEvents } = await import("./events.service");
+  const previousBridge = config.externalAssetBridge;
+  const canonicalBridge = "ab".repeat(20);
+  (config as any).externalAssetBridge = canonicalBridge;
+  t.after(() => { (config as any).externalAssetBridge = previousBridge; });
   const rows = Array.from({ length: EVENT_ENRICHMENT_HASH_BATCH_SIZE + 1 }, (_, i) => ({
-    ...event(1, "DepositCompleted"), address: constants.externalAssetBridge,
+    ...event(1, "DepositCompleted"), address: canonicalBridge,
     transaction_hash: i.toString(16).padStart(64, "0"), storage: { contract: [{ contract_name: "ExternalAssetBridge" }] },
   }));
   let missing = false, failing = false;
@@ -192,4 +204,28 @@ test("deposit enrichment chunks hashes, exhausts capped pages, and rejects unres
   await assert.rejects(getEvents("token"), /completion missing/);
   missing = false; failing = true;
   await assert.rejects(getEvents("token"), /Cirrus unavailable/);
+});
+
+test("generic events do not enrich non-canonical bridge completions", async t => {
+  const config = await import("../../config/config");
+  const { cirrus } = await import("../../utils/appApiHelper");
+  const { getEvents } = await import("./events.service");
+  const previousBridge = config.externalAssetBridge;
+  (config as any).externalAssetBridge = "ab".repeat(20);
+  t.after(() => { (config as any).externalAssetBridge = previousBridge; });
+  const historical = {
+    ...event(1, "DepositCompleted"),
+    address: "historical-bridge",
+    storage: { contract: [{ contract_name: "ExternalAssetBridge" }] },
+  };
+  const calls: any[] = [];
+  t.mock.method(cirrus, "get", async (_token: string, _path: string, { params }: any) => {
+    calls.push(params);
+    return { data: params.select.includes("count()") ? [{ count: 1 }] : [historical] };
+  });
+
+  const result = await getEvents("token");
+  assert.equal(result.events.length, 1);
+  assert.equal((result.events[0] as any).depositOutcome, undefined);
+  assert.equal(calls.length, 2);
 });
