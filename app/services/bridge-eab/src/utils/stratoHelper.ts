@@ -206,7 +206,7 @@ const executeWithClients = async (
       );
     } catch (error) {
       const issues = classifyProcessingError(error).map(issue => issue.code === "FUNDING_REQUIRED"
-        ? { ...issue, details: { ...issue.details, account: authority, feeAsset: "USDST-or-vouchers" } } : issue);
+        ? { ...issue, details: { ...issue.details, account: authority, feeAsset: "Voucher STRATO or USDST" } } : issue);
       throw Object.assign(error instanceof Error ? error : new Error(String(error)), { issues });
     }
 

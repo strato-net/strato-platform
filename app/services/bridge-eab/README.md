@@ -140,6 +140,7 @@ Release confirmation waits return HTTP 409 with `decision: "pending_confirmation
 - `DEPOSIT_WEBHOOK_TOKEN` - Required in every environment for deposit webhook authentication
 - `DEPOSIT_OPERATIONS_TOKEN` - Required in every environment to confirm reviewed deposits through the operator endpoint
 - `VOUCHER_CONTRACT_ADDRESS` - Voucher contract address (defaults to `0x000000000000000000000000000000000000100e`)
+- `STRATO_TOKEN_ADDRESS` - STRATO token counted toward fee capacity after FeeRouter activation
 - `TRANSACTION_APPROVER_EMAILS` - Comma-separated list of emails for transaction alerts
 - `SENDGRID_API_KEY` - SendGrid API key for sending emails
 

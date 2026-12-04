@@ -101,7 +101,7 @@ export const verifierIssues = (error: unknown, index: number): ProcessingIssue[]
 export const verifierFailureDetails = (error: unknown, policyVersion: string, policyDigest: string, attestor?: string) => {
   const issue = classifyProcessingError(error)[0];
   return { code: issue.code, retryable: issue.retryable, details: { ...issue.details,
-    ...(issue.code === "FUNDING_REQUIRED" && attestor ? safeIssueDetails({ account: attestor, feeAsset: "USDST-or-vouchers" }) : {}),
+    ...(issue.code === "FUNDING_REQUIRED" && attestor ? safeIssueDetails({ account: attestor, feeAsset: "Voucher STRATO or USDST" }) : {}),
   }, policyVersion, policyDigest };
 };
 
