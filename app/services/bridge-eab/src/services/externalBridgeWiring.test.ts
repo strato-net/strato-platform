@@ -1665,8 +1665,9 @@ test("restores ready withdrawal authorization state from Cirrus", async () => {
   assert.equal(withdrawals[0].reviewProposalHash, "0xbbbb");
 });
 
-test("collects valid signatures when one signer stalls until the deadline", async () => {
-  const { Wallet } = await import("ethers");
+test("collects valid signatures when one signer stalls until the deadline", async t => {
+  const { Wallet, Interface } = await import("ethers");
+  const rpc = await import("./rpcService");
   const axios = (await import("axios")).default;
   const signerOne = new Wallet(`0x${"31".repeat(32)}`);
   const signerTwo = new Wallet(`0x${"32".repeat(32)}`);
@@ -1701,6 +1702,16 @@ test("collects valid signatures when one signer stalls until the deadline", asyn
       { name: "signerSetVersion", type: "uint256" },
     ],
   };
+  const vaultInterface = new Interface([
+    "function attestationThreshold() view returns (uint8)",
+    "function attestationSigners(address) view returns (bool)",
+  ]);
+  t.mock.method(rpc, "getChainProvider", () => ({
+    call: async ({ data }: any) => {
+      const method = vaultInterface.parseTransaction({ data })!.name;
+      return vaultInterface.encodeFunctionResult(method, [method === "attestationThreshold" ? 2 : true]);
+    },
+  }) as any);
   const originalPost = axios.post;
   const originalTimeout = AbortSignal.timeout;
   AbortSignal.timeout = (milliseconds) => {

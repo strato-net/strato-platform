@@ -61,6 +61,7 @@ const EXTERNAL_VAULT_ABI = [
   "function withdrawalCapacity(address token,uint256 amount) view returns (uint256 available,uint256 retryAfterSeconds)",
   "function availableLiquidity(address token) view returns (uint256)",
   "function attestationThreshold() view returns (uint8)",
+  "function attestationSigners(address signer) view returns (bool)",
   "function maxAuthorizationValiditySeconds() view returns (uint256)",
   "function signerSetVersion() view returns (uint256)",
   "function approveLargeWithdrawal(bytes32 reviewDigest,uint256 approvalDeadline)",
@@ -310,7 +311,6 @@ export const checkWithdrawalPolicy = async (
       `CHAIN_${authorization.destinationChainId}_EXTERNAL_BRIDGE_VERIFIER_URLS is not configured`,
     );
   }
-
   const results = await Promise.allSettled(
     signerUrls.map(async (url) =>
       axios.post(`${url}/v1/check-withdrawal`, authorization, {
@@ -350,6 +350,20 @@ export const signWithdrawalAuthorization = async (
       `CHAIN_${authorization.destinationChainId}_EXTERNAL_BRIDGE_VERIFIER_URLS is not configured`,
     );
   }
+  const provider = getChainProvider(BigInt(authorization.destinationChainId));
+  const vault = new Contract(
+    safeChecksum(authorization.destinationVault),
+    EXTERNAL_VAULT_ABI,
+    provider,
+  );
+  const threshold = Number(await vault.attestationThreshold());
+  if (
+    !Number.isSafeInteger(threshold) ||
+    threshold < 2 ||
+    threshold > signerUrls.length
+  ) {
+    throw new Error("Invalid external withdrawal verifier configuration");
+  }
 
   const results = await Promise.allSettled(
     signerUrls.map(async (url) => {
@@ -374,6 +388,9 @@ export const signWithdrawalAuthorization = async (
         recovered !== response.data.authorizationSigner.toLowerCase()
       ) {
         throw new Error(`Signer ${url} returned an invalid signature`);
+      }
+      if (!(await vault.attestationSigners(recovered))) {
+        throw new Error(`Signer ${url} is not registered on the destination vault`);
       }
       return {
         signer: recovered,
@@ -410,11 +427,17 @@ export const signWithdrawalAuthorization = async (
   }
   const sorted = [...signatures.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
+    .slice(0, threshold)
     .map(([, signature]) => signature);
   if (manualReviewRequired > 0) {
     await proposeWithdrawalReview(authorization);
     throw Object.assign(new Error(
       `Local verifier manual review requires executed Safe approval for withdrawal ${authorization.sourceWithdrawalId}`,
+    ), { issues });
+  }
+  if (sorted.length < threshold) {
+    throw Object.assign(new Error(
+      `External withdrawal verifier quorum unavailable: received ${sorted.length}, require ${threshold}`,
     ), { issues });
   }
   return sorted;

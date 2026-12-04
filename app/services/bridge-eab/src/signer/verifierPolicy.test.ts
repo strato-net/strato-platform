@@ -485,6 +485,12 @@ test("withdrawal review dissent takes precedence over two returned signatures", 
     getExternalBridgeVerifierUrls: () => ["one", "two", "three"],
     verifierAuthorizationHeader: async (url: string) => ({ Authorization: `Bearer access-for-${url}` }),
     VERIFIER_REQUEST_TIMEOUT_MS: 1000, AbortSignal,
+    getChainProvider: () => ({}), safeChecksum: (value: string) => value,
+    EXTERNAL_VAULT_ABI: [],
+    Contract: class {
+      async attestationThreshold() { return 2; }
+      async attestationSigners() { return true; }
+    },
     Signature: { from: (signature: string) => ({ serialized: signature }) },
     verifyTypedData: (_domain: unknown, _types: unknown, _auth: unknown, signature: string) => signature,
     authorizationDomain: () => ({}), WITHDRAWAL_AUTHORIZATION_TYPES: {}, logError: () => {},
@@ -500,6 +506,41 @@ test("withdrawal review dissent takes precedence over two returned signatures", 
   });
   await assert.rejects(sign({ destinationChainId: "1", sourceWithdrawalId: "7" }), /executed Safe approval/);
   assert.equal(reviews, 1);
+});
+
+test("withdrawal signing filters unregistered signers and submits only the threshold", async () => {
+  const source = ts.createSourceFile("externalWithdrawalService.ts",
+    readFileSync(resolve(__dirname, "../../src/services/externalWithdrawalService.ts"), "utf8"), ts.ScriptTarget.Latest, true);
+  const statement = source.statements.find((item) => ts.isVariableStatement(item) &&
+    item.declarationList.declarations.some((d) => d.name.getText(source) === "signWithdrawalAuthorization"));
+  assert.ok(statement);
+  const sign = runInNewContext(ts.transpileModule(statement.getText(source).replace(/^export /, ""), {
+    compilerOptions: { target: ts.ScriptTarget.ES2020 },
+  }).outputText + "\nsignWithdrawalAuthorization", {
+    verifierIssues,
+    getExternalBridgeVerifierUrls: () => ["one", "two", "three", "four"],
+    verifierAuthorizationHeader: async () => ({}),
+    VERIFIER_REQUEST_TIMEOUT_MS: 1000, AbortSignal,
+    getChainProvider: () => ({}), safeChecksum: (value: string) => value,
+    EXTERNAL_VAULT_ABI: [],
+    Contract: class {
+      async attestationThreshold() { return 2; }
+      async attestationSigners(signer: string) { return signer !== "one"; }
+    },
+    Signature: { from: (signature: string) => ({ serialized: signature }) },
+    verifyTypedData: (_domain: unknown, _types: unknown, _auth: unknown, signature: string) => signature,
+    authorizationDomain: () => ({}), WITHDRAWAL_AUTHORIZATION_TYPES: {}, logError: () => {},
+    proposeWithdrawalReview: async () => { throw new Error("unexpected review"); },
+    axios: {
+      isAxiosError: () => false,
+      post: async (url: string) => {
+        const signer = url.split("/")[0];
+        return { data: { signature: signer, authorizationSigner: signer } };
+      },
+    },
+  });
+  const signatures = await sign({ destinationChainId: "1", destinationVault: "vault", sourceWithdrawalId: "7" });
+  assert.deepEqual([...signatures], ["four", "three"]);
 });
 
 test("deposit handler validates custody and route before submitting fallback-only attestations", async () => {
