@@ -235,6 +235,15 @@ describe("StratoNativeRepresentationBridge", function () {
     expect(await bridge.getRoleAdmin(mintExecutorRole)).to.equal(ethers.ZeroHash);
   });
 
+  it("grants refund approval only to the initial bridge admin", async function () {
+    expect(
+      await bridge.hasRole(await bridge.REFUND_APPROVER_ROLE(), admin.address),
+    ).to.equal(true);
+    expect(
+      await bridge.hasRole(await bridge.REFUND_APPROVER_ROLE(), user.address),
+    ).to.equal(false);
+  });
+
   it("rejects a validly signed attestation submitted by the attestation signer", async function () {
     const attestation = await buildAttestation();
     const signature = await signAttestation(attestationSigner, attestation);
@@ -444,6 +453,9 @@ describe("StratoNativeRepresentationBridge", function () {
     expect(await token.balanceOf(await bridge.getAddress())).to.equal(0n);
     expect(await token.totalSupply()).to.equal(50n);
     expect(await bridge.redemptionId()).to.equal(1n);
+    expect(await bridge.redemptionCommitments(1n)).to.equal(
+      await bridge.redemptionCommitment(await token.getAddress(), user.address, 200n),
+    );
   });
 
   it("burns a routed redemption and commits the recipient, output and minimum in one event", async function () {
@@ -476,7 +488,7 @@ describe("StratoNativeRepresentationBridge", function () {
 
     expect(await token.balanceOf(user.address)).to.equal(150n);
     expect(await token.totalSupply()).to.equal(150n);
-    expect(await bridge.version()).to.equal("3.1.0");
+    expect(await bridge.version()).to.equal("3.2.0");
   });
 
   it("rejects invalid routed intent without burning and shares IDs with plain redemptions", async function () {
@@ -677,17 +689,7 @@ describe("StratoNativeRepresentationBridge", function () {
       ],
     };
 
-    async function buildRefund() {
-      await mintWithAttestation();
-      await token.connect(user).approve(await bridge.getAddress(), 200n);
-      await bridge
-        .connect(user)
-        .requestRedemption(await token.getAddress(), 200n, stratoRecipient.address);
-      const refund = {
-        ...(await buildAttestation()),
-        redemptionId: 1n,
-        amount: 200n,
-      };
+    async function signRefund(refund) {
       const signatures = await Promise.all(
         [attestationSigner, quorumSigner].map(async (signer) => ({
           signer: signer.address.toLowerCase(),
@@ -703,13 +705,66 @@ describe("StratoNativeRepresentationBridge", function () {
           ),
         })),
       );
-      return [
-        refund,
-        signatures
-          .sort((a, b) => a.signer.localeCompare(b.signer))
-          .map(({ signature }) => signature),
-      ];
+      return signatures
+        .sort((a, b) => a.signer.localeCompare(b.signer))
+        .map(({ signature }) => signature);
     }
+
+    async function buildRefund(approve = true) {
+      await mintWithAttestation();
+      await token.connect(user).approve(await bridge.getAddress(), 200n);
+      await bridge
+        .connect(user)
+        .requestRedemption(await token.getAddress(), 200n, stratoRecipient.address);
+      const refund = {
+        ...(await buildAttestation()),
+        redemptionId: 1n,
+        amount: 200n,
+      };
+      const signatures = await signRefund(refund);
+      if (approve) {
+        const digest = await bridge.redemptionRefundReviewDigest(refund);
+        await bridge.approveRedemptionRefund(digest, refund.deadline);
+      }
+      return [refund, signatures];
+    }
+
+    it("requires and consumes an exact Safe approval", async function () {
+      const args = await buildRefund(false);
+      await expect(
+        bridge.connect(mintExecutor).refundRedemption(...args),
+      ).to.be.revertedWithCustomError(
+        bridge,
+        "RedemptionRefundApprovalRequired",
+      );
+
+      const digest = await bridge.redemptionRefundReviewDigest(args[0]);
+      await expect(bridge.connect(user).approveRedemptionRefund(digest, args[0].deadline))
+        .to.be.revertedWithCustomError(bridge, "AccessControlUnauthorizedAccount");
+      await bridge.approveRedemptionRefund(digest, args[0].deadline);
+      await bridge.revokeRedemptionRefundApproval(digest);
+      await expect(
+        bridge.connect(mintExecutor).refundRedemption(...args),
+      ).to.be.revertedWithCustomError(
+        bridge,
+        "RedemptionRefundApprovalRequired",
+      );
+      await bridge.approveRedemptionRefund(digest, args[0].deadline);
+      await bridge.connect(mintExecutor).refundRedemption(...args);
+      expect(await bridge.redemptionRefundApprovalDeadline(digest)).to.equal(0n);
+    });
+
+    it("rejects a Safe-approved and quorum-signed refund that does not match the stored burn", async function () {
+      const [refund] = await buildRefund(false);
+      const forged = { ...refund, amount: 201n };
+      const signatures = await signRefund(forged);
+      const digest = await bridge.redemptionRefundReviewDigest(forged);
+      await bridge.approveRedemptionRefund(digest, forged.deadline);
+      await expect(
+        bridge.connect(mintExecutor).refundRedemption(forged, signatures),
+      ).to.be.revertedWithCustomError(bridge, "InvalidRedemptionCommitment");
+      expect(await bridge.refundedRedemptions(1n)).to.equal(false);
+    });
 
     it("restores burned representations exactly once without consuming an outbound mint", async function () {
       const args = await buildRefund();

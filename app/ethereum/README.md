@@ -55,6 +55,22 @@ Deploy a native representation proxy or implementation using the existing
 CONTRACT_NAME=StratoNativeRepresentationBridge INIT_PARAMS='["0xSAFE_ADDRESS"]' npm run network:deploy-proxy
 ```
 
+### Native refund-safety upgrade cutover
+
+Before upgrading an existing `StratoNativeRepresentationBridge` to a version
+that stores redemption commitments, pause redemptions and complete a read-only
+reconciliation proving that no pre-upgrade redemption can still require a
+refund. Every pre-upgrade redemption must be permanently settled or already
+refunded on both STRATO and the external chain; an empty UI queue alone is not
+sufficient evidence.
+
+Do not upgrade while any pre-upgrade redemption remains refundable. Historical
+redemption IDs have no stored commitment and are intentionally non-refundable
+after this upgrade. Review the generated Safe JSON before execution, and keep
+redemptions paused until the Safe has upgraded the proxy, granted itself
+`REFUND_APPROVER_ROLE`, and verified the new implementation and role on-chain.
+New redemptions then store the commitment required by `refundRedemption`.
+
 ```bash
 CONTRACT_NAME=DepositRouter npm run network:deploy-implementation
 ```

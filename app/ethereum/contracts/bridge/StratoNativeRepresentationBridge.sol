@@ -36,6 +36,7 @@ contract StratoNativeRepresentationBridge is
     bytes32 public constant MINT_CANCELLER_ROLE = keccak256("MINT_CANCELLER_ROLE");
     // Grant to the dedicated instant executor; manual mints require the custody Safe.
     bytes32 public constant MINT_EXECUTOR_ROLE = keccak256("MINT_EXECUTOR_ROLE");
+    bytes32 public constant REFUND_APPROVER_ROLE = keccak256("REFUND_APPROVER_ROLE");
     bytes32 private constant NATIVE_MINT_ATTESTATION_V2_TYPEHASH = keccak256(
         "NativeMintAttestationV2(uint256 sourceChainId,address sourceBridge,uint256 destinationChainId,address destinationBridge,uint256 sourceWithdrawalId,address stratoToken,address representationToken,address recipient,uint256 amount,uint256 notBefore,uint256 deadline,bool useInstantPath,uint256 signerSetVersion)"
     );
@@ -81,6 +82,8 @@ contract StratoNativeRepresentationBridge is
     }
     // Rate limit on representation supply created by mints and redemption refunds.
     mapping(address => MintPolicy) public mintPolicies;
+    mapping(uint256 => bytes32) public redemptionCommitments;
+    mapping(bytes32 => uint256) public redemptionRefundApprovalDeadline;
 
     event MintPolicyUpdated(address indexed representationToken, uint256 capacity, uint256 refillRate);
 
@@ -141,18 +144,74 @@ contract StratoNativeRepresentationBridge is
     bytes32 private constant REDEMPTION_REFUND_TYPEHASH = keccak256(
         "RedemptionRefund(uint256 sourceChainId,address sourceBridge,uint256 destinationChainId,address destinationBridge,uint256 redemptionId,address representationToken,address recipient,uint256 amount,uint256 deadline,uint256 signerSetVersion)"
     );
+    bytes32 private constant REDEMPTION_REFUND_REVIEW_TYPEHASH = keccak256(
+        "RedemptionRefundReview(uint256 sourceChainId,address sourceBridge,uint256 destinationChainId,address destinationBridge,uint256 redemptionId,address representationToken,address recipient,uint256 amount)"
+    );
     event RedemptionRefunded(uint256 indexed redemptionId, address indexed representationToken, address indexed recipient, uint256 amount);
+    event RedemptionRefundApproved(bytes32 indexed reviewDigest, uint256 approvalDeadline);
+    event RedemptionRefundApprovalRevoked(bytes32 indexed reviewDigest);
+
+    function redemptionCommitment(
+        address representationToken,
+        address recipient,
+        uint256 amount
+    ) public pure returns (bytes32) {
+        return keccak256(abi.encode(representationToken, recipient, amount));
+    }
+
+    function redemptionRefundReviewDigest(
+        RedemptionRefund calldata a
+    ) public view returns (bytes32) {
+        return _hashTypedDataV4(keccak256(abi.encode(
+            REDEMPTION_REFUND_REVIEW_TYPEHASH,
+            a.sourceChainId,
+            a.sourceBridge,
+            a.destinationChainId,
+            a.destinationBridge,
+            a.redemptionId,
+            a.representationToken,
+            a.recipient,
+            a.amount
+        )));
+    }
+
+    function approveRedemptionRefund(
+        bytes32 reviewDigest,
+        uint256 approvalDeadline
+    ) external onlyRole(REFUND_APPROVER_ROLE) {
+        if (reviewDigest == bytes32(0) || approvalDeadline < block.timestamp) {
+            revert InvalidAttestation();
+        }
+        redemptionRefundApprovalDeadline[reviewDigest] = approvalDeadline;
+        emit RedemptionRefundApproved(reviewDigest, approvalDeadline);
+    }
+
+    function revokeRedemptionRefundApproval(
+        bytes32 reviewDigest
+    ) external onlyRole(REFUND_APPROVER_ROLE) {
+        delete redemptionRefundApprovalDeadline[reviewDigest];
+        emit RedemptionRefundApprovalRevoked(reviewDigest);
+    }
 
     function refundRedemption(RedemptionRefund calldata a, bytes[] calldata signatures)
         external onlyRole(MINT_EXECUTOR_ROLE) whenNotPaused whenMintsNotPaused nonReentrant {
         if (a.sourceChainId == 0 || a.sourceBridge == address(0) || a.destinationChainId != block.chainid ||
             a.destinationBridge != address(this) || a.redemptionId == 0 || a.redemptionId > redemptionId ||
             a.representationToken == address(0) || a.recipient == address(0) || a.amount == 0) revert InvalidAttestation();
+        if (
+            redemptionCommitments[a.redemptionId] !=
+                redemptionCommitment(a.representationToken, a.recipient, a.amount)
+        ) revert InvalidRedemptionCommitment();
         if (a.deadline < block.timestamp) revert AttestationExpired();
         if (a.deadline > block.timestamp + maxAttestationValiditySeconds) revert InvalidAttestation();
         if (a.signerSetVersion != signerSetVersion) revert InvalidAttestation();
         if (refundedRedemptions[a.redemptionId]) revert DuplicateMint();
         _verifyAttestationSignatures(_hashTypedDataV4(keccak256(abi.encode(REDEMPTION_REFUND_TYPEHASH, a))), signatures);
+        bytes32 reviewDigest = redemptionRefundReviewDigest(a);
+        if (redemptionRefundApprovalDeadline[reviewDigest] < a.deadline) {
+            revert RedemptionRefundApprovalRequired();
+        }
+        delete redemptionRefundApprovalDeadline[reviewDigest];
         refundedRedemptions[a.redemptionId] = true;
         _consumeMintCapacity(a.representationToken, a.amount);
         StratoNativeRepresentationToken(a.representationToken).mint(a.recipient, a.amount);
@@ -228,6 +287,8 @@ contract StratoNativeRepresentationBridge is
     error ExistingTokenMapping();
     error RepresentationAlreadyMapped();
     error DuplicateMint();
+    error InvalidRedemptionCommitment();
+    error RedemptionRefundApprovalRequired();
     error MintsPaused();
     error RedemptionsPaused();
     error RouteHasSupply();
@@ -266,6 +327,7 @@ contract StratoNativeRepresentationBridge is
         _grantRole(ATTESTATION_ADMIN_ROLE, admin);
         _grantRole(MINT_EXECUTOR_ROLE, admin);
         _grantRole(MINT_CANCELLER_ROLE, admin);
+        _grantRole(REFUND_APPROVER_ROLE, admin);
         maxAttestationValiditySeconds = 7 days;
     }
 
@@ -396,6 +458,8 @@ contract StratoNativeRepresentationBridge is
         IERC20(representationToken).safeTransferFrom(msg.sender, address(this), amount);
         StratoNativeRepresentationToken(representationToken).burn(amount);
         ++redemptionId;
+        redemptionCommitments[redemptionId] =
+            redemptionCommitment(representationToken, msg.sender, amount);
     }
 
     function attestationDigestV2(
@@ -582,7 +646,7 @@ contract StratoNativeRepresentationBridge is
     function _authorizeUpgrade(address) internal override onlyRole(UPGRADER_ROLE) {}
 
     function version() external pure returns (string memory) {
-        return "3.1.0";
+        return "3.2.0";
     }
 
 }

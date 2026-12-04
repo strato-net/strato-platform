@@ -30,7 +30,11 @@ async function plan(input, provider, stage = "configure") {
   for (const role of [ethers.ZeroHash, ethers.id("MAPPING_ADMIN_ROLE"), ethers.id("PAUSER_ROLE"), ethers.id("UNPAUSER_ROLE"), ethers.id("MINT_CANCELLER_ROLE"), ethers.id("UPGRADER_ROLE")]) {
     if (!await bridge.hasRole(role, config.safeAddress, opts)) throw new Error("Safe lacks required native configuration role");
   }
-  const [paused, mintPaused, redemptionsPaused] = await Promise.all([bridge.paused(opts), bridge.mintsPaused(opts), bridge.redemptionsPaused(opts)]);
+  const [paused, mintPaused, redemptionsPaused, safeRefundApprover] = await Promise.all([
+    bridge.paused(opts), bridge.mintsPaused(opts), bridge.redemptionsPaused(opts),
+    bridge.hasRole(ethers.id("REFUND_APPROVER_ROLE"), config.safeAddress, opts),
+  ]);
+  if (!safeRefundApprover) add(bridge, "grantRole", [ethers.id("REFUND_APPROVER_ROLE"), config.safeAddress]);
   if (String(await bridge.maxAttestationValiditySeconds(opts)) !== String(input.maxAttestationValiditySeconds)) add(bridge, "setMaxAttestationValiditySeconds", [input.maxAttestationValiditySeconds]);
   const pauseCalls = [];
   if (!paused) pauseCalls.push("pause");

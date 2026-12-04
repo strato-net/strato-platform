@@ -11,6 +11,7 @@ for (const name of ["BA_USERNAME", "BA_PASSWORD", "CLIENT_SECRET", "CLIENT_ID", 
   process.env[name] ||= "1".repeat(40);
 process.env.SENDGRID_API_KEY = "SG.test.test";
 process.env.CHAIN_1_DEPOSIT_CONFIRMATIONS = "12";
+process.env.EXTERNAL_BRIDGE_MANUAL_REVIEW_VALIDITY_SECONDS = "604800";
 const addr = (n: string) => `0x${n.repeat(40)}`;
 const hash = `0x${"a".repeat(64)}`, blockHash = `0x${"b".repeat(64)}`;
 
@@ -65,22 +66,24 @@ test("EAB deposit refunds reuse and replace persisted Safe approval proposals", 
   const record = { externalTxHash: blockHash, externalToken: addr("3"), externalSender: addr("4"), externalTokenAmount: "100" };
   t.mock.method(cirrus, "getRecordedDepositReviews", async () => [record] as any);
   t.mock.method(cirrus, "getDepositRefundVault", async () => addr("2"));
-  let recorded: string | undefined;
+  let recorded: string | undefined, records = 0;
   t.mock.method(cirrus, "getDepositRefundProposal", async () => recorded);
   t.mock.method(strato, "execute", async ({ method, args }: any) => {
     assert.equal(method, "recordDepositRefundProposal");
+    records++;
     recorded = args.proposalHash;
     return "recorded";
   });
   t.mock.method(event, "recoverDepositObservation", () => ({ ...record, externalChainId: 1, depositRouter: addr("5"), depositId: "7", targetStratoToken: addr("6") }) as any);
   t.mock.method(rpc, "getTransactionReceiptsBatch", async () => new Map([[blockHash, {}]]) as any);
   t.mock.method(bridge, "getStratoNetworkId", async () => 90071992547409939999n);
+  const validity = 604800;
   let timestamp = 1000, currentNonce = 0;
   const provider = { getBlock: async () => ({ timestamp, number: 112 }),
     call: async ({ data }: any) => {
       const name = iface.parseTransaction({ data })!.name;
       const values: Record<string, any> = {
-        signerSetVersion: 1, maxAuthorizationValiditySeconds: 1800, depositRefundId: blockHash,
+        signerSetVersion: 1, maxAuthorizationValiditySeconds: validity, depositRefundId: blockHash,
         refundedDeposits: false, depositRefundReviewDigest: hash, depositRefundApprovalDeadline: 0,
       };
       return iface.encodeFunctionResult(name, [values[name]]);
@@ -104,8 +107,10 @@ test("EAB deposit refunds reuse and replace persisted Safe approval proposals", 
     },
   }) as any);
   await recoverExternalDepositRefund(1, addr("5"), "7");
+  timestamp++;
   await recoverExternalDepositRefund(1, addr("5"), "7");
-  assert.equal(proposals, 1);
+  assert.equal(proposals, 1, "an unexpired pending approval is reused when equal validity windows move forward");
+  assert.equal(records, 1, "the reused approval hash is recorded on STRATO only once");
   timestamp = 1_000_000;
   await recoverExternalDepositRefund(1, addr("5"), "7");
   assert.equal(proposals, 2, "proposal is replaced when it cannot cover a fresh verifier authorization");
@@ -173,23 +178,31 @@ test("native Safe refunds survive restart, deduplicate proposals, replace stale 
     externalRedemptionId: "7", representationToken: addr("3"), externalSender: addr("4"), stratoTokenAmount: "100" };
   t.mock.method(native, "verifyNativeRedemptionsBatch", async () => new Map([[d.depositId, originalVerified]]));
   const iface = new Interface(NATIVE_REFUND_ABI);
-  let refunded = false, timestamp = 1000, signerSetVersion = 3, head = 111, currentNonce = 0, recorded: string | undefined;
+  const validity = 604800n;
+  let refunded = false, timestamp = 1000, signerSetVersion = 3, head = 111, currentNonce = 0, approvedUntil = 0n, recorded: string | undefined;
   const provider = { getBlock: async () => ({ timestamp, number: 112 }), getLogs: async () => [{ transactionHash: hash }],
     call: async ({ data }: any) => {
       const parsed = iface.parseTransaction({ data })!;
       const value = parsed.name === "hasRole" ? parsed.args[1].toLowerCase() === addr("1")
         : parsed.name === "refundedRedemptions" ? refunded
+          : parsed.name === "redemptionRefundReviewDigest" ? hash
+            : parsed.name === "redemptionRefundApprovalDeadline" ? approvedUntil
           : parsed.name === "attestationSigners" ? wallets.some((wallet) => parsed.args[0] === wallet.address)
             : parsed.name === "attestationThreshold" ? 2
-              : parsed.name === "signerSetVersion" ? signerSetVersion : 1800;
+              : parsed.name === "signerSetVersion" ? signerSetVersion : validity;
       return iface.encodeFunctionResult(parsed.name, [value]);
     } };
   t.mock.method(rpc, "getChainProvider", () => provider as any);
-  const published = new Set<string>(); let proposals = 0;
+  const published = new Set<string>(); let proposals = 0, proposedApprovalDeadline: bigint | undefined, submittedRefundDeadline: bigint | undefined;
   t.mock.method(helper, "initializeSafeForChain", async () => ({
     apiKit: { getNextNonce: async () => currentNonce, getTransaction: async (id: string) => {
       if (!published.has(id)) throw Object.assign(new Error("Not found"), { status: 404 }); return {};
-    }, proposeTransaction: async ({ safeTxHash }: any) => { proposals++; published.add(safeTxHash); } },
+    }, proposeTransaction: async ({ safeTxHash, safeTransactionData }: any) => {
+      proposals++; published.add(safeTxHash);
+      const parsed = iface.parseTransaction({ data: safeTransactionData.data })!;
+      if (parsed.name === "approveRedemptionRefund") proposedApprovalDeadline = BigInt(parsed.args[1]);
+      if (parsed.name === "refundRedemption") submittedRefundDeadline = BigInt(parsed.args[0].deadline);
+    } },
     protocolKit: { getNonce: async () => currentNonce,
       createTransaction: async ({ transactions, options }: any) => ({ data: { ...transactions[0], nonce: options.nonce } }),
       getTransactionHash: async ({ data }: any) => keccak256(toUtf8Bytes(JSON.stringify(data))),
@@ -220,19 +233,28 @@ test("native Safe refunds survive restart, deduplicate proposals, replace stale 
   await assert.rejects(recoverNativeDepositRefund(d), /original burn/); assert.equal(proposals, 0);
   originalVerified = true;
   await recoverNativeDepositRefund(d);
+  timestamp++;
   await recoverNativeDepositRefund(d);
   assert.equal(proposals, 1); assert.equal(records, 1); assert.equal(evidenceRecords, 0);
+  assert.equal(proposedApprovalDeadline, 605800n);
+  approvedUntil = proposedApprovalDeadline!;
+  timestamp++;
+  currentNonce = 1;
+  await recoverNativeDepositRefund(d);
+  await recoverNativeDepositRefund(d);
+  assert.equal(proposals, 2, "Safe approval is followed by one deduplicated refund proposal");
+  assert.equal(submittedRefundDeadline, approvedUntil, "fresh authorization is capped at the existing approval");
   signerSetVersion = 4;
   await recoverNativeDepositRefund(d);
   await recoverNativeDepositRefund(d);
-  assert.equal(proposals, 2, "signer rotation replaces the queued proposal at the same nonce before expiry");
-  currentNonce = 1;
-  await recoverNativeDepositRefund(d); assert.equal(proposals, 3);
+  assert.equal(proposals, 3, "signer rotation replaces the queued proposal at the same nonce before expiry");
+  currentNonce = 2;
+  await recoverNativeDepositRefund(d); assert.equal(proposals, 4);
   timestamp = 3000;
   signerSetVersion = 5;
   await recoverNativeDepositRefund(d);
   await recoverNativeDepositRefund(d);
-  assert.equal(proposals, 4, "rotation after expiry renews once and reuses the unconsumed nonce");
+  assert.equal(proposals, 5, "rotation after expiry renews once and reuses the unconsumed nonce");
   const journal = path.join(directory, "data/native-refunds", `1-${d.externalBridge}-7.json`);
   const saved = await readFile(journal, "utf8"), tampered = JSON.parse(saved);
   tampered.data.value = "1"; await writeFile(journal, JSON.stringify(tampered));
@@ -248,7 +270,7 @@ test("native Safe refunds survive restart, deduplicate proposals, replace stale 
   await assert.rejects(recoverNativeDepositRefund(d), /does not match/);
   receipt = { ...receipt, logs: [refundEvent] };
   await recoverNativeDepositRefund(d);
-  assert.equal(evidenceRecords, 1); assert.equal(proposals, 4);
+  assert.equal(evidenceRecords, 1); assert.equal(proposals, 5);
   await recoverNativeDepositRefund(d);
   assert.equal(evidenceRecords, 1, "retries do not re-record evidence");
   assert.equal(finalized, 2);

@@ -20,6 +20,11 @@ describe('Native rollout configuration', function () {
     expect((await plan(config, ethers.provider, 'verify')).transactions).to.have.length(0);
     expect(await bridge.stratoToRepresentation(strato.address)).to.equal(await token.getAddress());
     expect((await bridge.mintPolicies(await token.getAddress())).capacity).to.equal(1000n);
+    await bridge.revokeRole(await bridge.REFUND_APPROVER_ROLE(), safe.address);
+    const refundRoleRepair = await plan(config, ethers.provider);
+    expect(refundRoleRepair.transactions).to.have.length(2);
+    for (const tx of refundRoleRepair.transactions) await (await safe.sendTransaction(tx)).wait();
+    expect(await bridge.hasRole(await bridge.REFUND_APPROVER_ROLE(), safe.address)).to.equal(true);
     await expect(plan({ ...config, tokens:[{ ...config.tokens[0], mintRefillRate:"1001" }] }, ethers.provider)).to.be.rejectedWith('mintCapacity');
     await expect(plan({ ...config, executor:eabExecutor.address }, ethers.provider)).to.be.rejectedWith('distinct');
     await expect(plan({ ...config, tokens:[{ ...config.tokens[0], freezeRoute:false }] }, ethers.provider)).to.be.rejectedWith('unfreeze');

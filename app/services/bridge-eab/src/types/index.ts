@@ -231,6 +231,19 @@ export interface NativeRefundProposal {
   signature: string;
 }
 
+export interface NativeRedemptionRefundAuthorization {
+  sourceChainId: string;
+  sourceBridge: string;
+  destinationChainId: string;
+  destinationBridge: string;
+  redemptionId: string;
+  representationToken: string;
+  recipient: string;
+  amount: string;
+  deadline: string;
+  signerSetVersion: string;
+}
+
 export interface NativeWithdrawalInfo {
   bridgeStatus: string;
   externalTxHash: string;

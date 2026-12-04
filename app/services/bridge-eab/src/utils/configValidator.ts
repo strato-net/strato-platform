@@ -829,6 +829,13 @@ export async function validateBridgeConfig(): Promise<boolean> {
                 errors.push(
                   `${representationBridgeEnv} maxAttestationValiditySeconds must be greater than zero`,
                 );
+              } else if (
+                BigInt(config.externalAssetBridge.manualReviewValiditySeconds) <
+                BigInt(maxAttestationValiditySeconds.toString())
+              ) {
+                errors.push(
+                  `External bridge manual review validity must cover native authorization validity on chain ${chainId}`,
+                );
               }
             } catch (error) {
               errors.push(

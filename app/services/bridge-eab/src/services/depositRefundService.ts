@@ -7,7 +7,7 @@ import { OperationType } from "@safe-global/types-kit";
 import axios from "axios";
 import { config, getNativeMintExecutorKmsConfig, getNativeVerifierUrls, getExternalBridgeExecutorKmsConfig, getExternalBridgeVerifierUrls, NATIVE_VERIFIER_REQUEST_TIMEOUT_MS, VERIFIER_REQUEST_TIMEOUT_MS } from "../config";
 import { DEPOSIT_REFUND_ABI, DEPOSIT_REFUND_TYPES, NATIVE_REFUND_ABI, NATIVE_REFUND_TYPES } from "../config/bridgeAbi";
-import { DepositRefundAuthorization, NativeDepositInfo, NativeRefundProposal } from "../types";
+import { DepositRefundAuthorization, NativeDepositInfo, NativeRedemptionRefundAuthorization, NativeRefundProposal } from "../types";
 import { getChainProvider, getTransactionReceiptsBatch } from "./rpcService";
 import { getRecordedDepositReviews, getBridgeReviewRecords, getDepositRefundVault, getDepositRefundProposal, getNativeDepositRefundProposal, getNativeDepositRefundEvidence } from "./cirrusService";
 import { recoverDepositObservation } from "./depositEventService";
@@ -32,7 +32,7 @@ const collectNativeRefundSignatures = async (
   depositId: string,
   bridge: Contract,
   domain: Record<string, unknown>,
-  refund: Record<string, unknown>,
+  refund: NativeRedemptionRefundAuthorization,
 ): Promise<string[]> => {
   const urls = getNativeVerifierUrls(chainId);
   const threshold = Number(await bridge.attestationThreshold());
@@ -85,6 +85,69 @@ const collectNativeRefundSignatures = async (
     .map(({ signature }) => signature);
 };
 
+const proposeSafeRefundApproval = async (
+  chainId: number, target: string, iface: Interface, approvalMethod: string,
+  reviewDigest: string, requiredApprovalDeadline: bigint, latestTimestamp: bigint,
+  queueKey: string, mismatchError: string, validityError: string,
+): Promise<{ approved: false; proposalHash: string }> => {
+  const safe = safeChecksum(config.safe.address!);
+  const proposer = safeChecksum(config.safe.safeProposerAddress!);
+  const approvalDeadline = latestTimestamp + BigInt(config.externalAssetBridge.manualReviewValiditySeconds);
+  if (approvalDeadline < requiredApprovalDeadline) throw new Error(validityError);
+  return withSafeProposalQueue(chainId, queueKey, async ({ apiKit, protocolKit }, saved) => {
+    let nonce: number | undefined;
+    const currentNonce = Number(await protocolKit.getNonce());
+    if (!Number.isSafeInteger(currentNonce) || currentNonce < 0) throw new Error("Invalid Safe nonce");
+    if (saved) {
+      if (saved.safeAddress.toLowerCase() !== safe.toLowerCase() ||
+          saved.safeTransactionData.to.toLowerCase() !== target.toLowerCase() ||
+          String(saved.safeTransactionData.value) !== "0" ||
+          Number(saved.safeTransactionData.operation) !== OperationType.Call) throw new Error(mismatchError);
+      const decoded = iface.decodeFunctionData(approvalMethod, saved.safeTransactionData.data);
+      const savedNonce = Number(saved.safeTransactionData.nonce);
+      if (String(decoded[0]).toLowerCase() !== reviewDigest.toLowerCase() ||
+          !Number.isSafeInteger(savedNonce) || savedNonce < 0 ||
+          await protocolKit.getTransactionHash({ data: saved.safeTransactionData } as any) !== saved.safeTxHash) throw new Error(mismatchError);
+      if (currentNonce <= savedNonce && BigInt(decoded[1]) > latestTimestamp) {
+        try { await apiKit.getTransaction(saved.safeTxHash); }
+        catch (error: any) {
+          if (error.statusCode !== 404 && error.status !== 404 && error.response?.status !== 404) throw error;
+          await apiKit.proposeTransaction(saved);
+        }
+        return { approved: false, proposalHash: saved.safeTxHash };
+      }
+      if (currentNonce <= savedNonce) nonce = savedNonce;
+    }
+    nonce ??= Number(await apiKit.getNextNonce(safe));
+    if (!Number.isSafeInteger(nonce) || nonce < 0) throw new Error("Invalid Safe nonce");
+    const data = iface.encodeFunctionData(approvalMethod, [reviewDigest, approvalDeadline]);
+    const tx = await protocolKit.createTransaction({
+      transactions: [{ to: target, value: "0", data, operation: OperationType.Call }],
+      options: { nonce },
+    });
+    const safeHash = await protocolKit.getTransactionHash(tx);
+    const signature = await protocolKit.signHash(safeHash);
+    await apiKit.proposeTransaction({ safeAddress: safe, safeTransactionData: tx.data,
+      safeTxHash: safeHash, senderAddress: proposer, senderSignature: signature.data });
+    return { approved: false, proposalHash: safeHash };
+  });
+};
+
+const ensureNativeRedemptionRefundApproval = async (
+  chainId: number, bridge: Contract, authorization: NativeRedemptionRefundAuthorization, latestTimestamp: bigint,
+): Promise<{ approved: boolean; proposalHash?: string }> => {
+  const reviewDigest = String(await bridge.redemptionRefundReviewDigest(authorization));
+  const requiredApprovalDeadline = BigInt(authorization.deadline);
+  if (BigInt(await bridge.redemptionRefundApprovalDeadline(reviewDigest)) >= requiredApprovalDeadline) return { approved: true };
+  return proposeSafeRefundApproval(
+    chainId, safeChecksum(authorization.destinationBridge), new Interface(NATIVE_REFUND_ABI),
+    "approveRedemptionRefund", reviewDigest, requiredApprovalDeadline, latestTimestamp,
+    `native-refund-approval:${reviewDigest}`,
+    "Persisted native refund approval does not match this refund",
+    "Native refund Safe approval validity is shorter than verifier authorization validity",
+  );
+};
+
 export const recoverNativeDepositRefund = async (d: NativeDepositInfo): Promise<void> => {
   if (Number(d.bridgeStatus) !== 7) throw new Error("Native refund decision is unavailable");
   const verified = await verifyNativeRedemptionsBatch([d]);
@@ -106,11 +169,18 @@ export const recoverNativeDepositRefund = async (d: NativeDepositInfo): Promise<
       bridge.signerSetVersion(),
     ]);
     const validity = BigInt(validityValue);
-    const deadline = String(BigInt(block.timestamp) + validity);
-    const a = { sourceChainId: String(await getStratoNetworkId()), sourceBridge: safeChecksum(config.nativeBridge.address!),
-      destinationChainId: String(chainId), destinationBridge: destination, redemptionId: d.externalRedemptionId,
+    const latestTimestamp = BigInt(block.timestamp);
+    const reviewValidity = BigInt(config.externalAssetBridge.manualReviewValiditySeconds);
+    const deadline = latestTimestamp + (validity < reviewValidity ? validity : reviewValidity);
+    let a: NativeRedemptionRefundAuthorization = { sourceChainId: String(await getStratoNetworkId()), sourceBridge: safeChecksum(config.nativeBridge.address!),
+      destinationChainId: String(chainId), destinationBridge: destination, redemptionId: String(d.externalRedemptionId),
       representationToken: safeChecksum(d.representationToken), recipient: safeChecksum(d.externalSender),
-      amount: d.stratoTokenAmount, deadline, signerSetVersion: String(signerSetVersion) };
+      amount: d.stratoTokenAmount, deadline: String(deadline), signerSetVersion: String(signerSetVersion) };
+    const reviewDigest = String(await bridge.redemptionRefundReviewDigest(a));
+    const approvedUntil = BigInt(await bridge.redemptionRefundApprovalDeadline(reviewDigest));
+    if (approvedUntil > latestTimestamp && approvedUntil < deadline) {
+      a = { ...a, deadline: String(approvedUntil) };
+    }
     const domain = { name: "StratoNativeRepresentationBridge", version: "1", chainId, verifyingContract: destination };
     const signatures = await collectNativeRefundSignatures(
       chainId,
@@ -119,6 +189,31 @@ export const recoverNativeDepositRefund = async (d: NativeDepositInfo): Promise<
       domain,
       a,
     );
+    const approval = await ensureNativeRedemptionRefundApproval(
+      chainId,
+      bridge,
+      a,
+      latestTimestamp,
+    );
+    if (!approval.approved) {
+      const recorded = await getNativeDepositRefundProposal(d.depositId);
+      if (
+        approval.proposalHash &&
+        recorded?.replace(/^0x/i, "").toLowerCase() !==
+          approval.proposalHash.slice(2).toLowerCase()
+      ) {
+        await execute({
+          contractName: "StratoNativeBridge",
+          contractAddress: config.nativeBridge.address!,
+          method: "recordDepositRefundProposal",
+          args: {
+            depositId: d.depositId,
+            proposalHash: approval.proposalHash,
+          },
+        });
+      }
+      return;
+    }
     const data = iface.encodeFunctionData("refundRedemption", [a, signatures]);
     const executorKms = getNativeMintExecutorKmsConfig(chainId);
     const executor = executorKms
@@ -181,7 +276,7 @@ export const recoverNativeDepositRefund = async (d: NativeDepositInfo): Promise<
         const tx = await protocolKit.createTransaction({ transactions: [{ to: destination, value: "0", data, operation: OperationType.Call }], options: { nonce } });
         const safeHash = await protocolKit.getTransactionHash(tx);
         const signature = await protocolKit.signHash(safeHash);
-        proposal = { hash: safeHash, nonce, deadline, data: tx.data, signature: signature.data };
+        proposal = { hash: safeHash, nonce, deadline: a.deadline, data: tx.data, signature: signature.data };
         await fs.mkdir(path.dirname(journal), { recursive: true });
         const file = await fs.open(`${journal}.tmp`, "w", 0o600);
         try { await file.writeFile(JSON.stringify(proposal)); await file.sync(); } finally { await file.close(); }
@@ -223,59 +318,15 @@ const ensureExternalDepositRefundApproval = async (
   latestTimestamp: bigint,
 ): Promise<{ approved: boolean; proposalHash?: string }> => {
   const reviewDigest = String(await vault.depositRefundReviewDigest(authorization));
-  const approvedUntil = BigInt(await vault.depositRefundApprovalDeadline(reviewDigest));
   const requiredApprovalDeadline = BigInt(authorization.deadline);
-  if (approvedUntil >= requiredApprovalDeadline) return { approved: true };
-
-  const safe = safeChecksum(config.safe.address!);
-  const proposer = safeChecksum(config.safe.safeProposerAddress!);
-  const vaultAddress = safeChecksum(authorization.destinationVault);
-  const iface = new Interface(DEPOSIT_REFUND_ABI);
-  const approvalDeadline = latestTimestamp + BigInt(config.externalAssetBridge.manualReviewValiditySeconds);
-  if (approvalDeadline < requiredApprovalDeadline) throw new Error("Deposit refund Safe approval validity is shorter than verifier authorization validity");
-  return withSafeProposalQueue(chainId, `deposit-refund:${reviewDigest}`, async ({ apiKit, protocolKit }, saved) => {
-    let nonce: number | undefined;
-    const currentNonce = Number(await protocolKit.getNonce());
-    if (!Number.isSafeInteger(currentNonce) || currentNonce < 0) throw new Error("Invalid Safe nonce");
-    if (saved) {
-      if (saved.safeAddress.toLowerCase() !== safe.toLowerCase() ||
-          saved.safeTransactionData.to.toLowerCase() !== vaultAddress.toLowerCase() ||
-          String(saved.safeTransactionData.value) !== "0" ||
-          Number(saved.safeTransactionData.operation) !== OperationType.Call) {
-        throw new Error("Persisted deposit refund approval does not match this refund");
-      }
-      const decoded = iface.decodeFunctionData("approveDepositRefund", saved.safeTransactionData.data);
-      const savedNonce = Number(saved.safeTransactionData.nonce);
-      if (String(decoded[0]).toLowerCase() !== reviewDigest.toLowerCase() ||
-          !Number.isSafeInteger(savedNonce) || savedNonce < 0 ||
-          await protocolKit.getTransactionHash({ data: saved.safeTransactionData } as any) !== saved.safeTxHash) {
-        throw new Error("Persisted deposit refund approval does not match this refund");
-      }
-      if (currentNonce <= savedNonce && BigInt(decoded[1]) >= requiredApprovalDeadline) {
-        try {
-          await apiKit.getTransaction(saved.safeTxHash);
-        } catch (error: any) {
-          if (error.statusCode !== 404 && error.status !== 404 && error.response?.status !== 404) throw error;
-          await apiKit.proposeTransaction(saved);
-        }
-        return { approved: false, proposalHash: saved.safeTxHash };
-      }
-      if (currentNonce <= savedNonce) nonce = savedNonce;
-    }
-
-    nonce ??= Number(await apiKit.getNextNonce(safe));
-    if (!Number.isSafeInteger(nonce) || nonce < 0) throw new Error("Invalid Safe nonce");
-    const data = iface.encodeFunctionData("approveDepositRefund", [reviewDigest, approvalDeadline]);
-    const tx = await protocolKit.createTransaction({
-      transactions: [{ to: vaultAddress, value: "0", data, operation: OperationType.Call }],
-      options: { nonce },
-    });
-    const hash = await protocolKit.getTransactionHash(tx);
-    const signature = await protocolKit.signHash(hash);
-    await apiKit.proposeTransaction({ safeAddress: safe, safeTransactionData: tx.data,
-      safeTxHash: hash, senderAddress: proposer, senderSignature: signature.data });
-    return { approved: false, proposalHash: hash };
-  });
+  if (BigInt(await vault.depositRefundApprovalDeadline(reviewDigest)) >= requiredApprovalDeadline) return { approved: true };
+  return proposeSafeRefundApproval(
+    chainId, safeChecksum(authorization.destinationVault), new Interface(DEPOSIT_REFUND_ABI),
+    "approveDepositRefund", reviewDigest, requiredApprovalDeadline, latestTimestamp,
+    `deposit-refund:${reviewDigest}`,
+    "Persisted deposit refund approval does not match this refund",
+    "Deposit refund Safe approval validity is shorter than verifier authorization validity",
+  );
 };
 
 export const recoverExternalDepositRefund = async (chainId: number, router: string, id: string): Promise<void> => {
@@ -292,18 +343,28 @@ export const recoverExternalDepositRefund = async (chainId: number, router: stri
   const vault = new Contract(vaultAddress, DEPOSIT_REFUND_ABI, provider);
   const [block, version, validity] = await Promise.all([provider.getBlock("latest"), vault.signerSetVersion(), vault.maxAuthorizationValiditySeconds()]);
   if (!block) throw new Error("Refund RPC unavailable");
-  const a: DepositRefundAuthorization = {
+  const latestTimestamp = BigInt(block.timestamp);
+  const authorizationValidity = BigInt(validity);
+  const reviewValidity = BigInt(config.externalAssetBridge.manualReviewValiditySeconds);
+  const deadline = latestTimestamp +
+    (authorizationValidity < reviewValidity ? authorizationValidity : reviewValidity);
+  let a: DepositRefundAuthorization = {
     sourceChainId: String(await getStratoNetworkId()), sourceBridge: safeChecksum(config.externalAssetBridge.address!),
     destinationChainId: String(chainId), destinationVault: vaultAddress, depositRouter: safeChecksum(router), depositId: id,
     token: safeChecksum(record.externalToken), recipient: safeChecksum(record.externalSender), amount: record.externalTokenAmount,
-    deadline: String(BigInt(block.timestamp) + BigInt(validity)), signerSetVersion: String(version),
+    deadline: String(deadline), signerSetVersion: String(version),
   };
   const refundId = await vault.depositRefundId(a.depositRouter, id);
   let refundTxHash: string;
   if (await vault.refundedDeposits(refundId)) {
     refundTxHash = await getEventTransactionHash(provider, vaultAddress, "DepositRefunded", refundId, "0", new Interface(DEPOSIT_REFUND_ABI));
   } else {
-    const approval = await ensureExternalDepositRefundApproval(chainId, vault, a, BigInt(block.timestamp));
+    const reviewDigest = String(await vault.depositRefundReviewDigest(a));
+    const approvedUntil = BigInt(await vault.depositRefundApprovalDeadline(reviewDigest));
+    if (approvedUntil > latestTimestamp && approvedUntil < deadline) {
+      a = { ...a, deadline: String(approvedUntil) };
+    }
+    const approval = await ensureExternalDepositRefundApproval(chainId, vault, a, latestTimestamp);
     if (!approval.approved) {
       const recorded = await getDepositRefundProposal(chainId, router, id);
       if (approval.proposalHash && recorded?.replace(/^0x/i, "").toLowerCase() !== approval.proposalHash.slice(2).toLowerCase()) {
