@@ -1,0 +1,76 @@
+# Node failover
+
+CDK app for full STRATO nodes that share one Application Load Balancer, one
+target group per node, where exactly one target group has weight 1 and the
+others 0. It is not part of an HA environment and `scripts/ha.sh` does not
+deploy it.
+
+`node-failover-<env>` is a Lambda function that starts every minute and runs
+for most of it. It reads which target group has the weight, asks every node's
+`/health` on the node's public address every `probeSeconds` (default 5), and
+moves the weight when the active node stays bad. With the defaults a node
+that stops answering is replaced 10 to 18 seconds later.
+
+## Rules
+
+- A node is good when `/health` answers with `healthStatus: HEALTHY`.
+- The active node has failed after `failProbes` probes in a row (default 3)
+  that got no answer within 3 seconds or an answer other than `HEALTHY`. One
+  `HEALTHY` answer resets the count.
+- The weight moves only to a node that is `HEALTHY` and reports the same
+  `version` as the active node did in its last `HEALTHY` answer. With several
+  such nodes the first target group by name is taken.
+- With no such node nothing moves.
+- The weight never moves back by itself.
+- A listener with no weight, or with weight on more than one target group, is
+  left alone.
+- A run reads the weights when it starts and again before it switches or
+  alerts. Weights changed in between are left to the next run.
+
+## Alerts
+
+Every alert goes to the topic of `-c topicArn`, in the shape AWS Chatbot
+renders in Slack.
+
+| Alert | When |
+| --- | --- |
+| `SWITCHED` | The function moved the weight. |
+| `CRITICAL` | The active node has failed and no other node is `HEALTHY` on its version. Repeats every `repeatSeconds` (default 900) while that lasts. |
+| `RESOLVED` | The active node is `HEALTHY` again after a `CRITICAL`. |
+
+A standby node that is down or on another version raises nothing while the
+active node is good. The alarm `node-failover-<env>-failing` reports to the
+same topic when the function itself fails five minutes in a row.
+
+## Switching by hand
+
+Change the weights on the listener as before. The function sees that the
+weight sits elsewhere than where it last saw it, takes the new node as the
+active one and sends nothing. This is the release procedure: upgrade a
+standby node, move the weight to it, upgrade the others.
+
+To stop the function for a while, disable its schedule, and enable it again
+afterwards:
+
+```sh
+aws events disable-rule --name node-failover-<env>
+aws events enable-rule --name node-failover-<env>
+```
+
+## State
+
+Parameter `/node-failover/<env>/state` holds the active node, its version, the
+count of bad probes and the time of the last `CRITICAL`. Whenever that
+changes, the function logs what every node answered to
+`/aws/lambda/node-failover-<env>`.
+
+## Deploy
+
+```sh
+cd node-failover && npm ci
+npx cdk deploy -c envName=testnet \
+  -c listenerArn=arn:aws:elasticloadbalancing:... \
+  -c topicArn=arn:aws:sns:...
+```
+
+Optional: `-c probeSeconds=5 -c failProbes=3 -c repeatSeconds=900`.

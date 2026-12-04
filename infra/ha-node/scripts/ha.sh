@@ -114,7 +114,7 @@ env_check
 cmd=${1:?usage: scripts/ha.sh <env> <command> ...}
 shift
 export AWS_REGION AWS_DEFAULT_REGION=$AWS_REGION AWS_PAGER=""
-export STRATO_PLATFORM_DIR=${STRATO_PLATFORM_DIR:-$(cd "$ROOT/.." && pwd)}
+export STRATO_PLATFORM_DIR=${STRATO_PLATFORM_DIR:-$(cd "$ROOT/../.." && pwd)}
 P=ha-$ENV_NAME
 STATE=/$P/deploy
 # The strato image the cells run: cells upgrade records it, a new instance of a cell installs it.

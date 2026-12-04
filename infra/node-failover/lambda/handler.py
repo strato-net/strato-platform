@@ -1,0 +1,137 @@
+"""Keeps one healthy STRATO node active behind a load balancer that forwards to one target group per node.
+
+A run lasts a minute: it reads which target group has the weight, then asks every node's /health
+every few seconds. When the active node stays bad, the weight moves to a healthy node on the same
+STRATO version; when there is none, nothing moves and a critical alert goes out.
+"""
+import json
+import os
+import ssl
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+import boto3
+
+LISTENER_ARN = os.environ["LISTENER_ARN"]
+TOPIC_ARN = os.environ["TOPIC_ARN"]
+STATE_PARAM = os.environ["STATE_PARAM"]
+ENV_NAME = os.environ["ENV_NAME"]
+PROBE_SECONDS = int(os.environ["PROBE_SECONDS"])  # the nodes are asked this often
+FAIL_PROBES = int(os.environ["FAIL_PROBES"])  # answers in a row that are missing or not HEALTHY before acting
+REPEAT_SECONDS = int(os.environ["REPEAT_SECONDS"])  # a standing "not switched" alert repeats this often
+
+elbv2 = boto3.client("elbv2")
+ec2 = boto3.client("ec2")
+ssm = boto3.client("ssm")
+sns = boto3.client("sns")
+
+# A node is asked by its IP address, as the load balancer's health check asks it, so the
+# certificate cannot match.
+TLS = ssl._create_unverified_context()
+
+
+def name(target_group_arn):
+    return target_group_arn.split("/")[1]
+
+
+def forward():
+    (action,) = elbv2.describe_listeners(ListenerArns=[LISTENER_ARN])["Listeners"][0]["DefaultActions"]
+    return action["ForwardConfig"]
+
+
+def address(target_group_arn):
+    """Where the target group's one node listens, or None."""
+    try:
+        (health,) = elbv2.describe_target_health(TargetGroupArn=target_group_arn)["TargetHealthDescriptions"]
+        instance = ec2.describe_instances(InstanceIds=[health["Target"]["Id"]])["Reservations"][0]["Instances"][0]
+        return f"https://{instance['PublicIpAddress']}:{health['Target']['Port']}"
+    except Exception as error:
+        print(f"{name(target_group_arn)}: {error!r}")
+        return None
+
+
+def probe(url):
+    """What a node says about itself; DOWN when it does not answer."""
+    try:
+        with urllib.request.urlopen(f"{url}/health", timeout=3, context=TLS) as response:
+            body = json.load(response)
+        return {"status": body.get("healthStatus") or "UNKNOWN", "version": body.get("version")}
+    except Exception as error:
+        return {"status": "DOWN", "version": None, "error": repr(error)}
+
+
+def decide(state, active, nodes, now):
+    """The new state, the node to switch to (or None) and the alert to send (or None).
+
+    state keeps: active (the node with the weight), version (the active node's, from its last
+    HEALTHY answer), bad (probes in a row it was not HEALTHY), alerted (when the standing alert
+    last went out).
+    """
+    if state.get("active") != active:  # first run, or the weight was moved by hand: follow it quietly
+        state = {"active": active}
+    node = nodes[active]
+    if node["status"] == "HEALTHY":
+        alert = f"RESOLVED: active node {active} is HEALTHY again." if "alerted" in state else None
+        return {"active": active, "version": node["version"]}, None, alert
+
+    state = {**state, "bad": state.get("bad", 0) + 1}
+    if state["bad"] < FAIL_PROBES:
+        return state, None, None
+
+    version = node["version"] or state.get("version")
+    summary = ", ".join(f"{n}: {x['status']} {x['version'] or 'version unknown'}" for n, x in sorted(nodes.items()))
+    for standby, x in sorted(nodes.items()):
+        if standby != active and x["status"] == "HEALTHY" and version and x["version"] == version:
+            alert = f"SWITCHED: active node {active} is {node['status']}, the weight moved to {standby}. {summary}"
+            return {"active": standby, "version": version}, standby, alert
+
+    if now - state.get("alerted", 0) < REPEAT_SECONDS:
+        return state, None, None
+    alert = (
+        f"CRITICAL: active node {active} is {node['status']} and no other node is HEALTHY on its version "
+        f"({version or 'unknown'}). Not switched. {summary}"
+    )
+    return {**state, "alerted": now}, None, alert
+
+
+def handler(event, context):
+    before = forward()
+    active = [name(t["TargetGroupArn"]) for t in before["TargetGroups"] if t["Weight"] > 0]
+    if len(active) != 1:
+        print(f"{len(active)} target groups have weight: leaving the listener alone")
+        return
+    urls = {name(t["TargetGroupArn"]): address(t["TargetGroupArn"]) for t in before["TargetGroups"]}
+    state = json.loads(ssm.get_parameter(Name=STATE_PARAM)["Parameter"]["Value"])
+    started = time.time()
+
+    with ThreadPoolExecutor() as pool:
+        for tick in range(60 // PROBE_SECONDS):
+            time.sleep(max(0, started + tick * PROBE_SECONDS - time.time()))
+            nodes = dict(zip(urls, pool.map(probe, urls.values())))
+            old = state
+            state, switch_to, alert = decide(old, active[0], nodes, int(time.time()))
+            if state == old and not alert:
+                continue
+            print(json.dumps({"active": active[0], "nodes": nodes, "state": state, "switchTo": switch_to}))
+            if (switch_to or alert) and forward() != before:
+                print("the listener changed during the run: leaving it to the next run")
+                return
+
+            if switch_to:
+                weights = [
+                    {"TargetGroupArn": t["TargetGroupArn"], "Weight": int(name(t["TargetGroupArn"]) == switch_to)}
+                    for t in before["TargetGroups"]
+                ]
+                elbv2.modify_listener(
+                    ListenerArn=LISTENER_ARN,
+                    DefaultActions=[{"Type": "forward", "ForwardConfig": {**before, "TargetGroups": weights}}],
+                )
+            if alert:
+                title = f"{ENV_NAME} node failover"
+                # The shape AWS Chatbot renders in Slack; plain text on a topic is dropped by it.
+                message = {"version": "1.0", "source": "custom", "content": {"title": title, "description": alert}}
+                sns.publish(TopicArn=TOPIC_ARN, Subject=title, Message=json.dumps(message))
+            ssm.put_parameter(Name=STATE_PARAM, Value=json.dumps(state), Type="String", Overwrite=True)
+            if switch_to:
+                return
