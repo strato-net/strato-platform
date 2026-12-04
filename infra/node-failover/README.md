@@ -6,9 +6,10 @@ others 0. It is not part of an HA environment and `scripts/ha.sh` does not
 deploy it.
 
 `node-failover-<env>` is a Lambda function that starts every minute and runs
-for most of it. It reads which target group has the weight, asks every node's
-`/health` on the node's public address every `probeSeconds` (default 5), and
-moves the weight when the active node stays bad. With the defaults a node
+for most of it, one run at a time. It reads which target group has the weight,
+asks every node's `/health` on the node's public address, with its target
+group's protocol and port, every `probeSeconds` (default 5), and moves the
+weight when the active node stays bad. With the defaults a node
 that stops answering is replaced 10 to 18 seconds later.
 
 ## Rules
@@ -20,7 +21,8 @@ that stops answering is replaced 10 to 18 seconds later.
 - The weight moves only to a node that is `HEALTHY` and reports the same
   `version` as the active node did in its last `HEALTHY` answer. With several
   such nodes the first target group by name is taken.
-- With no such node nothing moves.
+- With no such node nothing moves. That includes an active node that has not
+  been `HEALTHY` since it got the weight: it has no such version yet.
 - The weight never moves back by itself.
 - A listener with no weight, or with weight on more than one target group, is
   left alone.

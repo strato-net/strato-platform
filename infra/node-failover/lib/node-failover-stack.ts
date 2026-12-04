@@ -40,8 +40,13 @@ export class NodeFailoverStack extends Stack {
       code: lambda.Code.fromAsset(path.join(__dirname, "../lambda")),
       // A run probes for most of its minute.
       timeout: Duration.seconds(70),
-      // A run that failed is not repeated: the next minute's run takes over.
+      // One run at a time: a run that outlasts its minute must not write the state or the listener
+      // together with the next one.
+      reservedConcurrentExecutions: 1,
+      // A run that failed, or that had to wait a minute for the one before it, is dropped: the
+      // next minute's run takes over.
       retryAttempts: 0,
+      maxEventAge: Duration.minutes(1),
       logGroup: new logs.LogGroup(this, "Logs", {
         logGroupName: `/aws/lambda/${name}`,
         retention: logs.RetentionDays.ONE_MONTH,
@@ -61,7 +66,7 @@ export class NodeFailoverStack extends Stack {
     state.grantWrite(fn);
     topic.grantPublish(fn);
     fn.addToRolePolicy(new iam.PolicyStatement({
-      actions: ["elasticloadbalancing:DescribeListeners", "elasticloadbalancing:DescribeTargetHealth", "ec2:DescribeInstances"],
+      actions: ["elasticloadbalancing:DescribeListeners", "elasticloadbalancing:DescribeTargetGroups", "elasticloadbalancing:DescribeTargetHealth", "ec2:DescribeInstances"],
       resources: ["*"],
     }));
     fn.addToRolePolicy(new iam.PolicyStatement({

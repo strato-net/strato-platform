@@ -40,13 +40,19 @@ def forward():
     return action["ForwardConfig"]
 
 
+def weighted(config):
+    return {name(t["TargetGroupArn"]): t["Weight"] for t in config["TargetGroups"]}
+
+
 def address(target_group_arn):
-    """Where the target group's one node listens, or None."""
+    """Where the target group's one node listens, or None when it has no node or the node no public
+    address (stopped). An AWS API error fails the run instead: it says nothing about the node."""
     try:
+        (group,) = elbv2.describe_target_groups(TargetGroupArns=[target_group_arn])["TargetGroups"]
         (health,) = elbv2.describe_target_health(TargetGroupArn=target_group_arn)["TargetHealthDescriptions"]
         instance = ec2.describe_instances(InstanceIds=[health["Target"]["Id"]])["Reservations"][0]["Instances"][0]
-        return f"https://{instance['PublicIpAddress']}:{health['Target']['Port']}"
-    except Exception as error:
+        return f"{group['Protocol'].lower()}://{instance['PublicIpAddress']}:{health['Target']['Port']}"
+    except (ValueError, IndexError, KeyError) as error:
         print(f"{name(target_group_arn)}: {error!r}")
         return None
 
@@ -79,7 +85,7 @@ def decide(state, active, nodes, now):
     if state["bad"] < FAIL_PROBES:
         return state, None, None
 
-    version = node["version"] or state.get("version")
+    version = state.get("version")
     summary = ", ".join(f"{n}: {x['status']} {x['version'] or 'version unknown'}" for n, x in sorted(nodes.items()))
     for standby, x in sorted(nodes.items()):
         if standby != active and x["status"] == "HEALTHY" and version and x["version"] == version:
@@ -97,10 +103,11 @@ def decide(state, active, nodes, now):
 
 def handler(event, context):
     before = forward()
-    active = [name(t["TargetGroupArn"]) for t in before["TargetGroups"] if t["Weight"] > 0]
-    if len(active) != 1:
-        print(f"{len(active)} target groups have weight: leaving the listener alone")
+    with_weight = [name(t["TargetGroupArn"]) for t in before["TargetGroups"] if t["Weight"] > 0]
+    if len(with_weight) != 1:
+        print(f"{len(with_weight)} target groups have weight: leaving the listener alone")
         return
+    (active,) = with_weight
     urls = {name(t["TargetGroupArn"]): address(t["TargetGroupArn"]) for t in before["TargetGroups"]}
     state = json.loads(ssm.get_parameter(Name=STATE_PARAM)["Parameter"]["Value"])
     started = time.time()
@@ -110,11 +117,11 @@ def handler(event, context):
             time.sleep(max(0, started + tick * PROBE_SECONDS - time.time()))
             nodes = dict(zip(urls, pool.map(probe, urls.values())))
             old = state
-            state, switch_to, alert = decide(old, active[0], nodes, int(time.time()))
+            state, switch_to, alert = decide(old, active, nodes, int(time.time()))
             if state == old and not alert:
                 continue
-            print(json.dumps({"active": active[0], "nodes": nodes, "state": state, "switchTo": switch_to}))
-            if (switch_to or alert) and forward() != before:
+            print(json.dumps({"active": active, "nodes": nodes, "state": state, "switchTo": switch_to}))
+            if (switch_to or alert) and weighted(forward()) != weighted(before):
                 print("the listener changed during the run: leaving it to the next run")
                 return
 
@@ -123,9 +130,9 @@ def handler(event, context):
                     {"TargetGroupArn": t["TargetGroupArn"], "Weight": int(name(t["TargetGroupArn"]) == switch_to)}
                     for t in before["TargetGroups"]
                 ]
+                before, active = {**before, "TargetGroups": weights}, switch_to
                 elbv2.modify_listener(
-                    ListenerArn=LISTENER_ARN,
-                    DefaultActions=[{"Type": "forward", "ForwardConfig": {**before, "TargetGroups": weights}}],
+                    ListenerArn=LISTENER_ARN, DefaultActions=[{"Type": "forward", "ForwardConfig": before}]
                 )
             if alert:
                 title = f"{ENV_NAME} node failover"
@@ -133,5 +140,3 @@ def handler(event, context):
                 message = {"version": "1.0", "source": "custom", "content": {"title": title, "description": alert}}
                 sns.publish(TopicArn=TOPIC_ARN, Subject=title, Message=json.dumps(message))
             ssm.put_parameter(Name=STATE_PARAM, Value=json.dumps(state), Type="String", Overwrite=True)
-            if switch_to:
-                return
