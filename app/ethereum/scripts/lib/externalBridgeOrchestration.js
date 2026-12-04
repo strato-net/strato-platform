@@ -393,6 +393,7 @@ function generate(context, outputDirectory, options = {}) {
     const bridgeEnvironment = {
       NODE_URL: services.nodeUrl, EXTERNAL_ASSET_BRIDGE_ADDRESS: context.settings.externalAssetBridge,
       TOKEN_ROUTER: context.settings.tokenRouter, USDST_ADDRESS: rollout.bridgeConfig.externalAssetBridge.usdst, PRICE_ORACLE_ADDRESS: rollout.bridgeConfig.externalAssetBridge.priceOracle,
+      STRATO_TOKEN_ADDRESS: reference("STRATO_TOKEN_ADDRESS"),
       SAFE_ADDRESS: chain.safeAddress,
       [`CHAIN_${rollout.chainId}_RPC_URL`]: reference(services.rpcUrlEnv),
       [`CHAIN_${rollout.chainId}_DEPOSIT_CONFIRMATIONS`]: services.confirmations,

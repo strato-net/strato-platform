@@ -302,7 +302,7 @@ async function vote(context, artifacts, inspection, approval, options = {}) {
       const previous = journal[item.id];
       if (!previous.hashes?.length) throw new Error(`Uncertain prior submission for ${item.id}; reconcile chain evidence before retrying`);
       const results = await (options.receipts || (async (hashes) => {
-        const { rest } = require(require.resolve("blockapps-rest", { paths: [CONTRACTS] }));
+        const { rest } = require(path.join(CONTRACTS, "deploy/strato"));
         return rest.getBlocResults({ token }, hashes, { config, isAsync: true });
       }))(previous.hashes);
       if (!Array.isArray(results) || results.length !== previous.hashes.length || results.some((result) => result.status !== "Success" || !previous.hashes.includes(result.hash)) || new Set(results.map((result) => result.hash)).size !== results.length) throw new Error(`Prior vote ${item.id} is pending, failed, or unavailable; reconcile before retrying`);

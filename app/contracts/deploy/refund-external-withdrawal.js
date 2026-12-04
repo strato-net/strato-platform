@@ -15,7 +15,7 @@
 require('dotenv').config();
 const config = require('./config');
 const auth = require('./auth');
-const { rest, util } = require('blockapps-rest');
+const { rest, util } = require('./strato');
 const { Contract, JsonRpcProvider, AbiCoder, keccak256, toUtf8Bytes } = require('ethers');
 
 const DEFAULT_ADMIN_REGISTRY = '000000000000000000000000000000000000100c';
