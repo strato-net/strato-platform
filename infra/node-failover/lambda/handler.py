@@ -31,6 +31,9 @@ sns = boto3.client("sns")
 # certificate cannot match.
 TLS = ssl._create_unverified_context()
 
+# The probe still running for each node address, kept across rounds and warm invocations.
+asking = {}
+
 
 def name(target_group_arn):
     return target_group_arn.split("/")[1]
@@ -71,20 +74,39 @@ def probe(url):
 def probe_all(urls):
     """Every node's answer, asked at once. urlopen's timeout bounds each socket read, not the whole
     answer, so a node still sending at the deadline counts as DOWN. Its thread is left to finish on
-    its own: it is a daemon and nothing waits for it."""
+    its own: it is a daemon, nothing waits for it and its late answer is dropped. Until it finishes
+    the node is not asked again and stays DOWN, so a node holds at most one thread and socket."""
     answers = {}
 
     def ask(node, url):
         answers[node] = probe(url)
 
-    threads = [threading.Thread(target=ask, args=item, daemon=True) for item in urls.items()]
-    for thread in threads:
-        thread.start()
+    threads = []
+    for node, url in urls.items():
+        if url in asking and asking[url].is_alive():
+            continue
+        asking[url] = threading.Thread(target=ask, args=(node, url), daemon=True)
+        asking[url].start()
+        threads.append(asking[url])
     deadline = time.monotonic() + ANSWER_SECONDS
     for thread in threads:
         thread.join(max(0, deadline - time.monotonic()))
     late = {"status": "DOWN", "version": None, "error": f"no whole answer within {ANSWER_SECONDS} s"}
     return {node: answers.get(node, late) for node in urls}
+
+
+def send(alerts):
+    """Publishes the alerts in order and returns those that could not be sent."""
+    for i, alert in enumerate(alerts):
+        title = f"{ENV_NAME} node failover"
+        # The shape AWS Chatbot renders in Slack; plain text on a topic is dropped by it.
+        message = {"version": "1.0", "source": "custom", "content": {"title": title, "description": alert}}
+        try:
+            sns.publish(TopicArn=TOPIC_ARN, Subject=title, Message=json.dumps(message))
+        except Exception as error:
+            print(f"alert not sent: {error!r}")
+            return alerts[i:]
+    return []
 
 
 def decide(state, active, nodes, now):
@@ -137,6 +159,9 @@ def handler(event, context):
     (active,) = with_weight
     urls = {name(t["TargetGroupArn"]): address(t["TargetGroupArn"]) for t in before["TargetGroups"]}
     state = json.loads(ssm.get_parameter(Name=STATE_PARAM)["Parameter"]["Value"])
+    # Alerts that could not be sent yet. They are kept with the state and tried again at every
+    # probe, so an SNS failure loses no alert and stops neither the probing nor a switch.
+    unsent = state.pop("unsent", [])
     started = time.time()
 
     for tick in range(60 // PROBE_SECONDS):
@@ -144,7 +169,7 @@ def handler(event, context):
         nodes = probe_all(urls)
         old = state
         state, switch_to, alert = decide(old, active, nodes, int(time.time()))
-        if state == old and not alert:
+        if state == old and not alert and not unsent:
             continue
         print(json.dumps({"active": active, "nodes": nodes, "state": state, "switchTo": switch_to}))
         if (switch_to or alert) and weighted(forward()) != weighted(before):
@@ -160,9 +185,9 @@ def handler(event, context):
             elbv2.modify_listener(
                 ListenerArn=LISTENER_ARN, DefaultActions=[{"Type": "forward", "ForwardConfig": before}]
             )
-        if alert:
-            title = f"{ENV_NAME} node failover"
-            # The shape AWS Chatbot renders in Slack; plain text on a topic is dropped by it.
-            message = {"version": "1.0", "source": "custom", "content": {"title": title, "description": alert}}
-            sns.publish(TopicArn=TOPIC_ARN, Subject=title, Message=json.dumps(message))
-        ssm.put_parameter(Name=STATE_PARAM, Value=json.dumps(state), Type="String", Overwrite=True)
+        # The newest ten: the state parameter holds 4 KB.
+        unsent = send(unsent + [alert] if alert else unsent)[-10:]
+        record = {**state, "unsent": unsent} if unsent else state
+        ssm.put_parameter(Name=STATE_PARAM, Value=json.dumps(record), Type="String", Overwrite=True)
+    if unsent:  # counts as a failed run, so the -failing alarm sees alerts that keep failing
+        raise RuntimeError(f"{len(unsent)} alerts not sent yet: {unsent}")

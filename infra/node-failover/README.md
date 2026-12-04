@@ -41,8 +41,10 @@ renders in Slack.
 | `RESOLVED` | The active node has answered `HEALTHY` `failProbes` times in a row after a `CRITICAL`. A node that fails on and off gets no `RESOLVED` and its `CRITICAL` repeats only every `repeatSeconds`. |
 
 A standby node that is down or on another version raises nothing while the
-active node is good. The alarm `node-failover-<env>-failing` reports to the
-same topic when the function itself fails five minutes in a row.
+active node is good. An alert that cannot be published is kept in the state,
+the newest ten at most, and tried again at every probe; a run that ends with one still unsent counts as
+failed. The alarm `node-failover-<env>-failing` reports to the same topic when
+the function itself fails five minutes in a row.
 
 ## Switching by hand
 
@@ -63,7 +65,7 @@ aws events enable-rule --name node-failover-<env>
 
 Parameter `/node-failover/<env>/state` holds the active node, its version, the
 count of bad probes, the time of the last `CRITICAL` and, after it, the count
-of `HEALTHY` probes. Whenever that
+of `HEALTHY` probes, and the alerts not sent yet. Whenever that
 changes, the function logs what every node answered to
 `/aws/lambda/node-failover-<env>`.
 
