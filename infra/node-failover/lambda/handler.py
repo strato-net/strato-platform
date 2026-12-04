@@ -72,16 +72,23 @@ def decide(state, active, nodes, now):
 
     state keeps: active (the node with the weight), version (the active node's, from its last
     HEALTHY answer), bad (probes in a row it was not HEALTHY), alerted (when the standing alert
-    last went out).
+    last went out), good (probes in a row it was HEALTHY since then).
     """
     if state.get("active") != active:  # first run, or the weight was moved by hand: follow it quietly
         state = {"active": active}
     node = nodes[active]
     if node["status"] == "HEALTHY":
-        alert = f"RESOLVED: active node {active} is HEALTHY again." if "alerted" in state else None
-        return {"active": active, "version": node["version"]}, None, alert
+        healthy = {"active": active, "version": node["version"]}
+        if "alerted" not in state:
+            return healthy, None, None
+        # A node that fails on and off stays alerted, so its alert repeats only every REPEAT_SECONDS.
+        good = state.get("good", 0) + 1
+        if good < FAIL_PROBES:
+            return {**healthy, "alerted": state["alerted"], "good": good}, None, None
+        return healthy, None, f"RESOLVED: active node {active} is HEALTHY again."
 
     state = {**state, "bad": state.get("bad", 0) + 1}
+    state.pop("good", None)
     if state["bad"] < FAIL_PROBES:
         return state, None, None
 
