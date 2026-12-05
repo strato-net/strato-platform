@@ -66,6 +66,7 @@ import type { WalletTxProgressEvent } from "@/lib/axios";
 import { isTxPending, isTxSubmitted } from "@/utils/transactionStatus";
 import { captureApi } from "@/lib/analytics";
 import { requestWalletConnection } from "@/lib/auth";
+import { isRemoteMetaMask } from "@/lib/utils";
 
 /** Step 3 card APY row: fixed slot so cards match height with/without APY and vs skeleton */
 const STEP3_APY_ROW_CLASS = "mt-0.5 flex min-h-[18px] items-center";
@@ -409,6 +410,8 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
   const [duplicateDeposit, setDuplicateDeposit] = useState<{ hash: string; symbol: string }>();
   // Bumped when the progress modal closes, detaching a running deposit from the UI
   const depositFlowRef = useRef(0);
+  const [walletTap, setWalletTap] = useState<{ send?: () => void; expired?: boolean }>();
+  const walletTapTimerRef = useRef<ReturnType<typeof setTimeout>>();
   const walletStatusRef = useRef<BridgeWalletStatusHandle>(null);
   const [metalProgressOpen, setMetalProgressOpen] = useState(false);
   const [metalSteps, setMetalSteps] = useState<MetalBuyStep[]>([]);
@@ -753,7 +756,7 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
         return;
       }
       if (chainId !== expectedChainId) {
-        if (!connector || typeof connector.getChainId !== "function") {
+        if (isRemoteMetaMask(connector) || !connector || typeof connector.getChainId !== "function") {
           setNetworkError(`Please switch to ${selectedNetwork}`);
           return;
         }
@@ -1014,6 +1017,28 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
     const live = () => depositFlowRef.current === flow;
     const showStep = (step: DepositStep) => { if (live()) setCurrentStep(step); };
 
+    // A phone browser opens the MetaMask app only for a request started inside a
+    // tap handler, so send() must be called synchronously from the button click.
+    const fromTap = <T,>(send: () => Promise<T>, deadline?: bigint): Promise<T> =>
+      !isRemoteMetaMask(connector) ? send() : new Promise<T>((resolve) => {
+        if (!live()) return;
+        const expiresAt = deadline ? Number(deadline) * 1000 : Infinity;
+        let tapped = false;
+        setWalletTap({
+          send: () => {
+            if (tapped) return;
+            if (Date.now() >= expiresAt) return setWalletTap({ expired: true });
+            tapped = true;
+            clearTimeout(walletTapTimerRef.current);
+            setWalletTap(undefined);
+            resolve(send());
+          },
+        });
+        if (deadline) {
+          walletTapTimerRef.current = setTimeout(() => setWalletTap({ expired: true }), expiresAt - Date.now());
+        }
+      });
+
     // Deposits are signed directly through wagmi rather than the STRATO
     // backend, so they never pass the axios interceptor and need explicit
     // instrumentation.
@@ -1119,7 +1144,7 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
         }
 
         showStep("confirm_tx");
-        const txHash = await writeContractAsync({
+        const txHash = await fromTap(() => writeContractAsync({
           address: representationBridge as `0x${string}`,
           abi: STRATO_NATIVE_REPRESENTATION_BRIDGE_ABI,
           functionName: "requestRedemption",
@@ -1130,7 +1155,7 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
           ],
           chainId: activeChainIdNumber,
           account: externalSenderHex,
-        });
+        }));
 
         recordSubmitted(txHash, {
           type: 'bridge',
@@ -1200,14 +1225,15 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
             description: "Approving Permit2 to spend your tokens...",
           });
 
-          const approveTx = await writeContractAsync({
+          const approveChain = await resolveViemChain(activeChainId);
+          const approveTx = await fromTap(() => writeContractAsync({
             address: ensureHexPrefix(selectedToken.externalToken),
             abi: ERC20_ABI,
             functionName: "approve",
             args: [PERMIT2_ADDRESS as `0x${string}`, BigInt(2) ** BigInt(256) - BigInt(1)],
-            chain: await resolveViemChain(activeChainId),
+            chain: approveChain,
             account: externalSenderHex,
-          });
+          }));
 
           const approveSuccess = await waitForTransaction(approveTx, activeChainId);
           if (!approveSuccess) {
@@ -1224,13 +1250,13 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
         showStep("sign_permit");
         
         // Build permit (this involves message signing, not a transaction)
-        permitData = await buildPermit({
+        permitData = await fromTap(() => buildPermit({
           tokenAddress: selectedToken.externalToken,
           amount: depositAmount,
           spender: depositRouter,
           chainId: activeChainId,
           owner: externalSender,
-        });
+        }));
         
         // Move to confirm_tx step after permit is signed
         showStep("confirm_tx");
@@ -1256,7 +1282,7 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
       const chain = await resolveViemChain(activeChainId);
       let txHash: `0x${string}`;
       if (isNative) {
-        txHash = await writeContractAsync({
+        txHash = await fromTap(() => writeContractAsync({
           address: depositRouter as `0x${string}`,
           abi: DEPOSIT_ROUTER_ABI,
           functionName: "depositETH",
@@ -1264,13 +1290,13 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
           value: depositAmount,
           chain,
           account: externalSenderHex,
-        });
+        }));
       } else {
         if (!permitData) {
           throw new Error("Permit data is required for ERC20 deposits");
         }
         if (actionIntent) {
-          txHash = await writeContractAsync({
+          txHash = await fromTap(() => writeContractAsync({
             address: depositRouter as `0x${string}`,
             abi: DEPOSIT_ROUTER_ABI,
             functionName: "depositWithAction",
@@ -1288,9 +1314,9 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
             ],
             chain,
             account: externalSenderHex,
-          });
+          }), permitData.deadline);
         } else {
-          txHash = await writeContractAsync({
+          txHash = await fromTap(() => writeContractAsync({
             address: depositRouter as `0x${string}`,
             abi: DEPOSIT_ROUTER_ABI,
             functionName: "deposit",
@@ -1305,7 +1331,7 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
             ],
             chain,
             account: externalSenderHex,
-          });
+          }), permitData.deadline);
         }
       }
 
@@ -1784,8 +1810,12 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
           isNative={progressIsNative}
           isRedemption={progressIsRedemption}
           error={progressError}
+          onWalletTap={walletTap?.send}
+          signatureExpired={walletTap?.expired}
           onClose={() => {
             depositFlowRef.current++;
+            clearTimeout(walletTapTimerRef.current);
+            setWalletTap(undefined);
             setIsLoading(false);
             setProgressModalOpen(false);
             setCurrentStep("confirm_tx");

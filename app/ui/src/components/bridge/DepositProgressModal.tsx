@@ -21,6 +21,8 @@ interface DepositProgressModalProps {
   isNative?: boolean;
   isRedemption?: boolean;
   error?: string;
+  onWalletTap?: () => void;
+  signatureExpired?: boolean;
   onClose?: () => void;
 }
 
@@ -33,6 +35,8 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
   isNative = true,
   isRedemption = false,
   error,
+  onWalletTap,
+  signatureExpired,
   onClose,
 }) => {
   const [collapsedSteps, setCollapsedSteps] = useState<Set<number>>(new Set());
@@ -130,6 +134,7 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
 
   const isDone = currentStep === "complete" || isUnknown || isError;
   const awaitingWallet = currentStep === "approve" || currentStep === "sign_permit" || currentStep === "confirm_tx";
+  const awaitingTap = !!onWalletTap || !!signatureExpired;
 
   return (
     <Modal
@@ -187,7 +192,7 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
           </div>
         )}
 
-        {awaitingWallet && (
+        {awaitingWallet && !awaitingTap && (
           <p className="text-xs text-muted-foreground">
             Don&apos;t see the request? Open your wallet app. You can close this window; a transaction you approve later still appears in Recent Transactions.
           </p>
@@ -292,6 +297,16 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
                       >
                         {step.description}
                       </p>
+                      {isActive && awaitingTap && (
+                        <button
+                          onClick={signatureExpired ? onClose : onWalletTap}
+                          className="mt-3 w-full px-4 py-3 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors"
+                        >
+                          {signatureExpired
+                            ? "Signature expired, start again"
+                            : `${step.key === "approve" ? "Approve" : step.key === "sign_permit" ? "Sign" : "Confirm"} in MetaMask`}
+                        </button>
+                      )}
                       {txHash && chainId && step.key === "waiting_tx" && (
                         <div className="mt-2">
                           <a
