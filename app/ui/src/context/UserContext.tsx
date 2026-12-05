@@ -4,7 +4,8 @@
 import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useConnectModal } from "@rainbow-me/rainbowkit";
 import { useQuery } from "@tanstack/react-query";
-import { useAccount, useConnections, useDisconnect, useSignMessage, useWalletClient } from "wagmi";
+import { useAccount, useConfig, useConnections, useDisconnect, useSignMessage, useWalletClient } from "wagmi";
+import { connect } from "wagmi/actions";
 import { api, setAppAuthenticated, setConnectedWalletAddress, setWalletSigner } from "@/lib/axios";
 import { isAuthenticated, logout as authLogout, redirectToSignedOutLanding, WALLET_CONNECT_REQUEST_EVENT } from "@/lib/auth";
 import { ADMIN_VOTE_EXECUTED_ISSUES_PER_PAGE, ADMIN_VOTE_OPEN_ISSUES_PER_PAGE } from "@/lib/constants";
@@ -13,6 +14,7 @@ import { trackWalletConnected } from "@/lib/tracking";
 import { capture, identifyUser, resetUser } from "@/lib/analytics";
 import { ensureStratoChainInWallet } from "@/lib/stratoChain";
 import { clearExternalWalletActive } from "@/lib/stratoWallet";
+import { isRemoteMetaMask } from "@/lib/utils";
 import { ensureHexPrefix } from "@/utils/numberUtils";
 import SignInChooser from "@/components/common/SignInChooser";
 
@@ -63,8 +65,15 @@ const UserContext = createContext<UserContextType | undefined>(undefined);
 const isStratoConnector = (connector?: { id?: string; name?: string } | null) =>
   connector?.id === "stratoWallet" || connector?.name === "STRATO Wallet";
 
+type RemoteMetaMaskProvider = {
+  getSelectedAddress(): string | null;
+  once(event: "accountsChanged", listener: () => void): void;
+  removeListener(event: "accountsChanged", listener: () => void): void;
+};
+
 export const UserProvider = ({ children }: { children: React.ReactNode }) => {
   const account = useAccount();
+  const config = useConfig();
   const { openConnectModal } = useConnectModal();
   const [signInOpen, setSignInOpen] = useState(false);
   const { disconnect } = useDisconnect();
@@ -432,6 +441,29 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
     window.addEventListener(WALLET_CONNECT_REQUEST_EVENT, openWalletConnect);
     return () => window.removeEventListener(WALLET_CONNECT_REQUEST_EVENT, openWalletConnect);
   }, [account.isConnected]);
+
+  // A sign-in through the MetaMask app stays "connecting" after the wallet has
+  // approved while connect() waits on its network-switch request. Once the SDK
+  // holds the account (it may arrive after the tab is visible again), a second
+  // connect() returns it without asking the wallet. Do not use isAuthorized()
+  // or reconnect() here: neither is passive while approval is pending.
+  useEffect(() => {
+    const recheckWalletSession = () => {
+      if (document.visibilityState !== "visible" || config.state.status !== "connecting") return;
+      const connector = config.connectors.find(isRemoteMetaMask);
+      connector
+        ?.getProvider()
+        .then((provider) => {
+          const sdkProvider = provider as RemoteMetaMaskProvider;
+          if (sdkProvider.getSelectedAddress()) return connect(config, { connector });
+          sdkProvider.removeListener("accountsChanged", recheckWalletSession);
+          sdkProvider.once("accountsChanged", recheckWalletSession);
+        })
+        .catch(() => {});
+    };
+    document.addEventListener("visibilitychange", recheckWalletSession);
+    return () => document.removeEventListener("visibilitychange", recheckWalletSession);
+  }, [config]);
 
   useEffect(() => {
     const connected = account.isConnected && account.address;

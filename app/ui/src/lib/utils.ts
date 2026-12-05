@@ -43,3 +43,11 @@ export function formatNumberForMobile(numStr: string): string {
     return num.toFixed(2);
   }
 }
+
+// True when MetaMask is connected as a separate app that the page has to bring
+// to the front (a phone browser with no MetaMask inside it). The handling keyed
+// on this is enabled for MetaMask only; if another wallet shows the same failure
+// (a wallet prompt that never appears), consider enabling it for that wallet too.
+export const isRemoteMetaMask = (connector?: { id?: string } | null): boolean =>
+  connector?.id === "metaMaskSDK" &&
+  !(window as { ethereum?: { isMetaMask?: boolean } }).ethereum?.isMetaMask;
