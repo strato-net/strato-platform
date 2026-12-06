@@ -15,6 +15,11 @@ const whole = (key: string, fallback: string, min: number, max: number): number 
   return v;
 };
 const envName = c("envName");
+// A probe can take 3 seconds: at a shorter interval the run outlasts its timeout, and at 3 a node
+// whose probe is just ending misses the next one. A run lasts a minute: an interval that does not
+// divide it skips the probes before the next run.
+const probeSeconds = whole("probeSeconds", "5", 4, 60);
+if (60 % probeSeconds) throw new Error("probeSeconds must divide 60: 4, 5, 6, 10, 12, 15, 20, 30 or 60");
 Tags.of(app).add("ManagedBy", "strato-platform/infra");
 
 new NodeFailoverStack(app, `node-failover-${envName}`, {
@@ -22,9 +27,7 @@ new NodeFailoverStack(app, `node-failover-${envName}`, {
   envName,
   listenerArn: c("listenerArn"),
   topicArn: c("topicArn"),
-  // A round of probes can take 3 seconds and a run lasts a minute: a shorter interval would make
-  // the run outlast its timeout, a longer one would leave it nothing to probe.
-  probeSeconds: whole("probeSeconds", "5", 3, 60),
+  probeSeconds,
   failProbes: whole("failProbes", "3", 1, 60),
   repeatSeconds: whole("repeatSeconds", "900", 60, 86400),
 });

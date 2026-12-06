@@ -87,6 +87,7 @@ npx cdk deploy -c envName=testnet \
 On the first deploy `-not-running` reports once, and reports OK after the
 first run, a few minutes later.
 
-Optional: `-c probeSeconds=5 -c failProbes=3 -c repeatSeconds=900`, whole
-numbers: `probeSeconds` from 3 to 60, `failProbes` from 1 to 60,
-`repeatSeconds` from 60 to 86400.
+Optional: `-c probeSeconds=5 -c failProbes=3 -c repeatSeconds=900`.
+`probeSeconds` divides the minute and is longer than a probe: 4, 5, 6, 10, 12,
+15, 20, 30 or 60. `failProbes` is a whole number from 1 to 60, `repeatSeconds`
+from 60 to 86400.
