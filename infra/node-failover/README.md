@@ -41,10 +41,12 @@ renders in Slack.
 | `RESOLVED` | The active node has answered `HEALTHY` `failProbes` times in a row after a `CRITICAL`. A node that fails on and off gets no `RESOLVED` and its `CRITICAL` repeats only every `repeatSeconds`. |
 
 A standby node that is down or on another version raises nothing while the
-active node is good. An alert that cannot be published is kept in the state,
-the newest ten at most, and tried again at every probe; a run that ends with one still unsent counts as
-failed. The alarm `node-failover-<env>-failing` reports to the same topic when
-the function itself fails five minutes in a row.
+active node is good. An alert is saved in the state before it is published; one
+that cannot be published stays there and is tried again at every probe. When the
+waiting alerts no longer fit in the parameter's 4 KB, the oldest are dropped. A
+run that ends with one still unsent counts as failed. The alarm
+`node-failover-<env>-failing` reports to the same topic when the function
+itself fails five minutes in a row.
 
 ## Switching by hand
 
@@ -78,4 +80,6 @@ npx cdk deploy -c envName=testnet \
   -c topicArn=arn:aws:sns:...
 ```
 
-Optional: `-c probeSeconds=5 -c failProbes=3 -c repeatSeconds=900`.
+Optional: `-c probeSeconds=5 -c failProbes=3 -c repeatSeconds=900`, whole
+numbers: `probeSeconds` from 3 to 60, `failProbes` from 1 to 60,
+`repeatSeconds` from 60 to 86400.

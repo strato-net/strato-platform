@@ -12,6 +12,7 @@ import time
 import urllib.request
 
 import boto3
+from botocore.config import Config
 
 LISTENER_ARN = os.environ["LISTENER_ARN"]
 TOPIC_ARN = os.environ["TOPIC_ARN"]
@@ -21,11 +22,14 @@ PROBE_SECONDS = int(os.environ["PROBE_SECONDS"])  # the nodes are asked this oft
 FAIL_PROBES = int(os.environ["FAIL_PROBES"])  # answers in a row that are missing or not HEALTHY before acting
 REPEAT_SECONDS = int(os.environ["REPEAT_SECONDS"])  # a standing "not switched" alert repeats this often
 ANSWER_SECONDS = 3  # a node that has not sent its whole answer by then counts as DOWN
+STATE_BYTES = 4096  # the most a standard parameter holds
 
 elbv2 = boto3.client("elbv2")
 ec2 = boto3.client("ec2")
 ssm = boto3.client("ssm")
-sns = boto3.client("sns")
+# An alert that fails is tried again at the next probe, so one short attempt is enough and a slow
+# SNS cannot eat the time the run needs for probing and saving its state.
+sns = boto3.client("sns", config=Config(connect_timeout=2, read_timeout=3, retries={"total_max_attempts": 1}))
 
 # A node is asked by its IP address, as the load balancer's health check asks it, so the
 # certificate cannot match.
@@ -109,6 +113,19 @@ def send(alerts):
     return []
 
 
+def save(state, unsent):
+    """Writes the state with the alerts not sent yet and returns those kept: the oldest are dropped
+    while the whole does not fit in the parameter."""
+    while True:
+        record = json.dumps({**state, "unsent": unsent} if unsent else state)
+        if not unsent or len(record.encode()) <= STATE_BYTES:
+            break
+        print(f"no room in the state, dropped: {unsent[0]}")
+        unsent = unsent[1:]
+    ssm.put_parameter(Name=STATE_PARAM, Value=record, Type="String", Overwrite=True)
+    return unsent
+
+
 def decide(state, active, nodes, now):
     """The new state, the node to switch to (or None) and the alert to send (or None).
 
@@ -185,9 +202,9 @@ def handler(event, context):
             elbv2.modify_listener(
                 ListenerArn=LISTENER_ARN, DefaultActions=[{"Type": "forward", "ForwardConfig": before}]
             )
-        # The newest ten: the state parameter holds 4 KB.
-        unsent = send(unsent + [alert] if alert else unsent)[-10:]
-        record = {**state, "unsent": unsent} if unsent else state
-        ssm.put_parameter(Name=STATE_PARAM, Value=json.dumps(record), Type="String", Overwrite=True)
+        if alert:
+            # Saved before it is published, so neither a switch nor its alert depends on SNS.
+            unsent = save(state, unsent + [alert])
+        unsent = save(state, send(unsent))
     if unsent:  # counts as a failed run, so the -failing alarm sees alerts that keep failing
         raise RuntimeError(f"{len(unsent)} alerts not sent yet: {unsent}")
