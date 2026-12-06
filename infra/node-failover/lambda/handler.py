@@ -35,6 +35,8 @@ sns = boto3.client("sns", config=Config(connect_timeout=2, read_timeout=3, retri
 # certificate cannot match and is not checked: an answer is as trustworthy as the network path.
 TLS = ssl._create_unverified_context()
 
+ICONS = {"SWITCHED": ":warning:", "CRITICAL": ":rotating_light:", "RESOLVED": ":white_check_mark:"}
+
 # The probe still running for each node and address, kept across rounds and warm invocations.
 asking = {}
 
@@ -101,9 +103,15 @@ def probe_all(urls):
 
 def send(alert):
     """Publishes the alert; False when it could not be sent."""
-    title = f"{ENV_NAME} node failover"
+    kind, _, text = alert.partition(": ")
+    title = f"{ICONS[kind]} {kind} | {ENV_NAME} node failover"
     # The shape AWS Chatbot renders in Slack; plain text on a topic is dropped by it.
-    message = {"version": "1.0", "source": "custom", "content": {"title": title, "description": alert}}
+    message = {
+        "version": "1.0",
+        "source": "custom",
+        "content": {"textType": "client-markdown", "title": title, "description": text},
+        "metadata": {"enableCustomActions": False},
+    }
     try:
         sns.publish(TopicArn=TOPIC_ARN, Subject=title, Message=json.dumps(message))
         return True
@@ -151,17 +159,19 @@ def decide(state, active, nodes, now):
         return state, None, None
 
     version = state.get("version")
-    summary = ", ".join(f"{n}: {x['status']} {x['version'] or 'version unknown'}" for n, x in sorted(nodes.items()))
+    summary = "\n".join(
+        f"• {n}: *{x['status']}* {x['version'] or 'version unknown'}" for n, x in sorted(nodes.items())
+    )
     for standby, x in sorted(nodes.items()):
         if standby != active and x["status"] == "HEALTHY" and version and x["version"] == version:
-            alert = f"SWITCHED: active node {active} is {node['status']}, the weight moved to {standby}. {summary}"
+            alert = f"SWITCHED: active node {active} is {node['status']}, the weight moved to *{standby}*.\n{summary}"
             return {"active": standby, "version": version}, standby, alert
 
     if now - state.get("alerted", 0) < REPEAT_SECONDS:
         return state, None, None
     alert = (
         f"CRITICAL: active node {active} is {node['status']} and no other node is HEALTHY on its version "
-        f"({version or 'unknown'}). Not switched. {summary}"
+        f"({version or 'unknown'}). *Not switched.*\n{summary}"
     )
     return {**state, "alerted": now}, None, alert
 
