@@ -27,7 +27,7 @@ STATE_BYTES = 4096  # the most a standard parameter holds
 elbv2 = boto3.client("elbv2")
 ec2 = boto3.client("ec2")
 ssm = boto3.client("ssm")
-# An alert that fails is tried again at the next probe, so one short attempt is enough and a slow
+# An alert that fails is tried again by the next run, so one short attempt is enough and a slow
 # SNS cannot eat the time the run needs for probing and saving its state.
 sns = boto3.client("sns", config=Config(connect_timeout=2, read_timeout=3, retries={"total_max_attempts": 1}))
 
@@ -99,18 +99,17 @@ def probe_all(urls):
     return {node: answers.get(node, late) for node in urls}
 
 
-def send(alerts):
-    """Publishes the alerts in order and returns those that could not be sent."""
-    for i, alert in enumerate(alerts):
-        title = f"{ENV_NAME} node failover"
-        # The shape AWS Chatbot renders in Slack; plain text on a topic is dropped by it.
-        message = {"version": "1.0", "source": "custom", "content": {"title": title, "description": alert}}
-        try:
-            sns.publish(TopicArn=TOPIC_ARN, Subject=title, Message=json.dumps(message))
-        except Exception as error:
-            print(f"alert not sent: {error!r}")
-            return alerts[i:]
-    return []
+def send(alert):
+    """Publishes the alert; False when it could not be sent."""
+    title = f"{ENV_NAME} node failover"
+    # The shape AWS Chatbot renders in Slack; plain text on a topic is dropped by it.
+    message = {"version": "1.0", "source": "custom", "content": {"title": title, "description": alert}}
+    try:
+        sns.publish(TopicArn=TOPIC_ARN, Subject=title, Message=json.dumps(message))
+        return True
+    except Exception as error:
+        print(f"alert not sent: {error!r}")
+        return False
 
 
 def save(state, unsent):
@@ -168,6 +167,7 @@ def decide(state, active, nodes, now):
 
 
 def handler(event, context):
+    started = time.time()
     before = forward()
     with_weight = [name(t["TargetGroupArn"]) for t in before["TargetGroups"] if t["Weight"] > 0]
     if len(with_weight) != 1:
@@ -176,17 +176,20 @@ def handler(event, context):
     (active,) = with_weight
     urls = {name(t["TargetGroupArn"]): address(t["TargetGroupArn"]) for t in before["TargetGroups"]}
     state = json.loads(ssm.get_parameter(Name=STATE_PARAM)["Parameter"]["Value"])
-    # Alerts that could not be sent yet. They are kept with the state and tried again at every
-    # probe, so an SNS failure loses no alert and stops neither the probing nor a switch.
+    # Alerts not sent yet, kept with the state. One is published per probe, and none for the rest
+    # of the run once SNS has failed: the next run tries again. So SNS can hold up the probing by
+    # one short attempt per probe at most, and a failing SNS only once a run.
     unsent = state.pop("unsent", [])
-    started = time.time()
+    sns_up = True
 
     for tick in range(60 // PROBE_SECONDS):
         time.sleep(max(0, started + tick * PROBE_SECONDS - time.time()))
+        if time.time() - started >= 60:  # slow probes: the next run goes on from the saved state
+            break
         nodes = probe_all(urls)
         old = state
         state, switch_to, alert = decide(old, active, nodes, int(time.time()))
-        if state == old and not alert and not unsent:
+        if state == old and not alert and not (unsent and sns_up):
             continue
         print(json.dumps({"active": active, "nodes": nodes, "state": state, "switchTo": switch_to}))
         if (switch_to or alert) and weighted(forward()) != weighted(before):
@@ -205,6 +208,10 @@ def handler(event, context):
         if alert:
             # Saved before it is published, so neither a switch nor its alert depends on SNS.
             unsent = save(state, unsent + [alert])
-        unsent = save(state, send(unsent))
-    if unsent:  # counts as a failed run, so the -failing alarm sees alerts that keep failing
+        if unsent and sns_up:
+            sns_up = send(unsent[0])
+            if sns_up:
+                unsent = unsent[1:]
+        unsent = save(state, unsent)
+    if not sns_up:  # counts as a failed run, so the -failing alarm sees alerts that keep failing
         raise RuntimeError(f"{len(unsent)} alerts not sent yet: {unsent}")

@@ -42,11 +42,12 @@ renders in Slack.
 
 A standby node that is down or on another version raises nothing while the
 active node is good. An alert is saved in the state before it is published; one
-that cannot be published stays there and is tried again at every probe. When the
-waiting alerts no longer fit in the parameter's 4 KB, the oldest are dropped. A
-run that ends with one still unsent counts as failed. The alarm
-`node-failover-<env>-failing` reports to the same topic when the function
-itself fails five minutes in a row.
+that cannot be published stays there and the next run tries again. Alerts go
+out one per probe, and none for the rest of a run after one has failed, so SNS
+cannot hold up the probing. When the waiting alerts no longer fit in the
+parameter's 4 KB, the oldest are dropped. A run in which an alert could not be
+published counts as failed. The alarm `node-failover-<env>-failing` reports to
+the same topic when the function itself fails five minutes in a row.
 
 ## Switching by hand
 
