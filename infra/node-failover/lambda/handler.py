@@ -35,7 +35,7 @@ sns = boto3.client("sns", config=Config(connect_timeout=2, read_timeout=3, retri
 # certificate cannot match.
 TLS = ssl._create_unverified_context()
 
-# The probe still running for each node address, kept across rounds and warm invocations.
+# The probe still running for each node and address, kept across rounds and warm invocations.
 asking = {}
 
 
@@ -87,11 +87,11 @@ def probe_all(urls):
 
     threads = []
     for node, url in urls.items():
-        if url in asking and asking[url].is_alive():
+        if (node, url) in asking and asking[node, url].is_alive():
             continue
-        asking[url] = threading.Thread(target=ask, args=(node, url), daemon=True)
-        asking[url].start()
-        threads.append(asking[url])
+        asking[node, url] = threading.Thread(target=ask, args=(node, url), daemon=True)
+        asking[node, url].start()
+        threads.append(asking[node, url])
     deadline = time.monotonic() + ANSWER_SECONDS
     for thread in threads:
         thread.join(max(0, deadline - time.monotonic()))
@@ -207,7 +207,12 @@ def handler(event, context):
             )
         if alert:
             # Saved before it is published, so neither a switch nor its alert depends on SNS.
-            unsent = save(state, unsent + [alert])
+            try:
+                unsent = save(state, unsent + [alert])
+            except Exception:
+                if switch_to:  # unrecorded, the moved weight looks like a manual move to the next run
+                    send(alert)
+                raise
         if unsent and sns_up:
             sns_up = send(unsent[0])
             if sns_up:

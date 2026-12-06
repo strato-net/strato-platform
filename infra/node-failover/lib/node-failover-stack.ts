@@ -90,5 +90,20 @@ export class NodeFailoverStack extends Stack {
       evaluationPeriods: 5,
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     }).addAlarmAction(new cloudwatchActions.SnsAction(topic));
+
+    // A function that does not run records no error: a schedule that is off, or a function that
+    // is throttled, would otherwise go unseen too. It reports OK as well: it is in alarm until the
+    // first run after a deploy and while the schedule is disabled on purpose.
+    const notRunning = new cloudwatch.Alarm(this, "NotRunning", {
+      alarmName: `${name}-not-running`,
+      alarmDescription: `The ${name} function has not run for five minutes: nothing is watching the active node.`,
+      metric: fn.metricInvocations({ period: Duration.minutes(1), statistic: "Sum" }),
+      threshold: 1,
+      comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+      evaluationPeriods: 5,
+      treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+    });
+    notRunning.addAlarmAction(new cloudwatchActions.SnsAction(topic));
+    notRunning.addOkAction(new cloudwatchActions.SnsAction(topic));
   }
 }

@@ -46,8 +46,10 @@ that cannot be published stays there and the next run tries again. Alerts go
 out one per probe, and none for the rest of a run after one has failed, so SNS
 cannot hold up the probing. When the waiting alerts no longer fit in the
 parameter's 4 KB, the oldest are dropped. A run in which an alert could not be
-published counts as failed. The alarm `node-failover-<env>-failing` reports to
-the same topic when the function itself fails five minutes in a row.
+published counts as failed. Two alarms report to the same topic:
+`node-failover-<env>-failing` when the function fails five minutes in a row,
+and `node-failover-<env>-not-running` when it has not run for five minutes or
+more, and again when it runs.
 
 ## Switching by hand
 
@@ -57,7 +59,8 @@ active one and sends nothing. This is the release procedure: upgrade a
 standby node, move the weight to it, upgrade the others.
 
 To stop the function for a while, disable its schedule, and enable it again
-afterwards:
+afterwards. `-not-running` reports a few minutes after the schedule is
+disabled, and reports OK once it is enabled again:
 
 ```sh
 aws events disable-rule --name node-failover-<env>
@@ -80,6 +83,9 @@ npx cdk deploy -c envName=testnet \
   -c listenerArn=arn:aws:elasticloadbalancing:... \
   -c topicArn=arn:aws:sns:...
 ```
+
+On the first deploy `-not-running` reports once, and reports OK after the
+first run, a few minutes later.
 
 Optional: `-c probeSeconds=5 -c failProbes=3 -c repeatSeconds=900`, whole
 numbers: `probeSeconds` from 3 to 60, `failProbes` from 1 to 60,
