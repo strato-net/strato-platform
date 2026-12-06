@@ -32,7 +32,7 @@ ssm = boto3.client("ssm")
 sns = boto3.client("sns", config=Config(connect_timeout=2, read_timeout=3, retries={"total_max_attempts": 1}))
 
 # A node is asked by its IP address, as the load balancer's health check asks it, so the
-# certificate cannot match.
+# certificate cannot match and is not checked: an answer is as trustworthy as the network path.
 TLS = ssl._create_unverified_context()
 
 # The probe still running for each node and address, kept across rounds and warm invocations.
@@ -201,7 +201,8 @@ def handler(event, context):
                 {"TargetGroupArn": t["TargetGroupArn"], "Weight": int(name(t["TargetGroupArn"]) == switch_to)}
                 for t in before["TargetGroups"]
             ]
-            before, active = {**before, "TargetGroups": weights}, switch_to
+            # Target group stickiness goes off: it would keep clients on the failed node.
+            before, active = {"TargetGroups": weights, "TargetGroupStickinessConfig": {"Enabled": False}}, switch_to
             elbv2.modify_listener(
                 ListenerArn=LISTENER_ARN, DefaultActions=[{"Type": "forward", "ForwardConfig": before}]
             )

@@ -15,6 +15,10 @@ that stops answering is replaced 10 to 18 seconds later.
 ## Rules
 
 - A node is good when `/health` answers with `healthStatus: HEALTHY`.
+- The answer is not authenticated: a node is asked by its address and its
+  certificate is not checked, as the load balancer's own health check does not
+  check it. Someone on the network path between the function and a node could
+  fake an answer; requests still reach only the registered nodes.
 - The active node has failed after `failProbes` probes in a row (default 3)
   that got no whole answer within 3 seconds or an answer other than `HEALTHY`. One
   `HEALTHY` answer resets the count.
@@ -23,6 +27,8 @@ that stops answering is replaced 10 to 18 seconds later.
   such nodes the first target group by name is taken.
 - With no such node nothing moves. That includes an active node that has not
   been `HEALTHY` since it got the weight: it has no such version yet.
+- A switch also turns off target group stickiness on the listener, if it was
+  on: it would keep clients on the failed node until their cookie expires.
 - The weight never moves back by itself.
 - A listener with no weight, or with weight on more than one target group, is
   left alone.
