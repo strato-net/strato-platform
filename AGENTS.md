@@ -35,7 +35,7 @@
 
 ## Infrastructure topology
 
-- `infra/TOPOLOGY.md` holds the diagram (Mermaid) and the reachability tables of one HA deployment. A change under `infra/` that adds or removes a stack, a service, a container, a port, a CloudFront path or a security-group rule updates that file in the same change.
+- `infra/ha-node/TOPOLOGY.md` holds the diagram (Mermaid) and the reachability tables of one HA deployment. A change under `infra/ha-node/` that adds or removes a stack, a service, a container, a port, a CloudFront path or a security-group rule updates that file in the same change.
 
 ## Cirrus row limit: stay at 10,000 or below
 

@@ -4,7 +4,7 @@ What `scripts/ha.sh` deploys for one environment, where each part sits and
 which part can reach which. `<env>` is the environment's name; every stack is
 called `ha-<env>-...`.
 
-Keep this file in step with the code: a change under `infra/` that adds or
+Keep this file in step with the code: a change under `infra/ha-node/` that adds or
 removes a stack, a service, a container, a port, a CloudFront path or a
 security-group rule updates the diagram and the tables here in the same
 change. Where to check each kind of fact:
