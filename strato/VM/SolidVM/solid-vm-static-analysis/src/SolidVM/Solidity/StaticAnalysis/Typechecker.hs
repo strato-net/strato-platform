@@ -27,7 +27,7 @@ import Data.Foldable (traverse_)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import qualified Data.Map.Strict as M
-import Data.Maybe (catMaybes, fromMaybe, isNothing)
+import Data.Maybe (catMaybes, fromMaybe, isNothing, listToMaybe, mapMaybe)
 import qualified Data.Set as S
 import Data.Source
 import Data.String (IsString, fromString)
@@ -528,18 +528,6 @@ certType' x = Static (SVMType.Mapping Nothing (SVMType.String Nothing) (SVMType.
 
 topType' :: SourceAnnotation Text -> Type'
 topType' = Top S.empty
-
-simpleType' :: SourceAnnotation Text -> Type'
-simpleType' x =
-  Sum $
-    stringType' x
-      :| [ addressType' x,
-           intType' x,
-           boolType' x,
-           bytesType' x,
-           decimalType' x,
-           enumType' x
-         ]
 
 -- arrayType' :: SourceAnnotation Text -> Type'
 -- arrayType' x = Static (SVMType.Array (SVMType.UnknownLabel "*") Nothing) x
@@ -1267,14 +1255,14 @@ functionHelper test cc c funcName f@Func {..} =
                     args =
                       ( \(it, n) ->
                           ( n,
-                            VarDefEntry (Just $ indexedTypeType it) Nothing n _funcContext
+                            VarDefEntry (Just $ indexedTypeType it) (indexedTypeLocation it) n _funcContext
                           )
                       )
                         <$> (catMaybes $ sequence . swap <$> _funcArgs)
                     vals =
                       ( \(it, n) ->
                           ( n,
-                            VarDefEntry (Just $ indexedTypeType it) Nothing n _funcContext
+                            VarDefEntry (Just $ indexedTypeType it) (indexedTypeLocation it) n _funcContext
                           )
                       )
                         <$> (catMaybes $ sequence . swap <$> _funcVals)
@@ -1317,14 +1305,14 @@ functionHelper test cc c funcName f@Func {..} =
                         args =
                           ( \(it, n) ->
                               ( n,
-                                VarDefEntry (Just $ indexedTypeType it) Nothing n _funcContext
+                                VarDefEntry (Just $ indexedTypeType it) (indexedTypeLocation it) n _funcContext
                               )
                           )
                             <$> (catMaybes $ sequence . swap <$> _funcArgs)
                         vals =
                           ( \(it, n) ->
                               ( n,
-                                VarDefEntry (Just $ indexedTypeType it) Nothing n _funcContext
+                                VarDefEntry (Just $ indexedTypeType it) (indexedTypeLocation it) n _funcContext
                               )
                           )
                             <$> (catMaybes $ sequence . swap <$> _funcVals)
@@ -1348,14 +1336,14 @@ functionHelper test cc c funcName f@Func {..} =
                   args =
                     ( \(it, n) ->
                         ( n,
-                          VarDefEntry (Just $ indexedTypeType it) Nothing n _funcContext
+                          VarDefEntry (Just $ indexedTypeType it) (indexedTypeLocation it) n _funcContext
                         )
                     )
                       <$> (catMaybes $ sequence . swap <$> _funcArgs)
                   vals =
                     ( \(it, n) ->
                         ( n,
-                          VarDefEntry (Just $ indexedTypeType it) Nothing n _funcContext
+                          VarDefEntry (Just $ indexedTypeType it) (indexedTypeLocation it) n _funcContext
                         )
                     )
                       <$> (catMaybes $ sequence . swap <$> _funcVals)
@@ -1505,9 +1493,6 @@ addressArgs x =
            bytesType' x,
            contractType' x
          ]
-
-deleteArgs :: SourceAnnotation Text -> Type'
-deleteArgs x = simpleType' x -- sumType' (simpleType' x) . Sum $ Static (SVMType.Struct Nothing "") x :| [arrayType' x]
 
 boolArgs :: SourceAnnotation Text -> Type'
 boolArgs x =
@@ -2276,9 +2261,23 @@ tcExpr (Unitary x "--" a) = intType' x ~> (mutable <$> tcExpr a)
 tcExpr (Unitary x "!" a) = boolType' x ~> tcExpr a
 tcExpr (Unitary x "delete" a) = do
   t <- mutable <$> tcExpr a
-  t' <- typecheck (deleteArgs x) t
-  pure $ case t' of
-    Bottom{} -> t'
+  declared <- case a of
+    Variable _ name -> gets $ listToMaybe . mapMaybe (M.lookup name . snd) . NE.toList
+    _ -> pure Nothing
+  declaredType <- traverse (varDefsToType' x) declared
+  let arrayOrStruct = \case
+        Static SVMType.Array{} _ -> True
+        Static SVMType.Struct{} _ -> True
+        Sum ts -> any arrayOrStruct ts
+        _ -> False
+  pure $ case (t, fromMutable t, declared) of
+    (Bottom{}, _, _) -> t
+    -- A mapping keeps no list of its keys, so there is nothing to clear.
+    (_, Static SVMType.Mapping{} _, _) -> bottom $ "Cannot delete a mapping" <$ x
+    -- A storage reference names a place; it has no empty value of its own.
+    -- An array or struct variable not declared memory may be one.
+    (_, _, Just VarDefEntry {_vardefLocation = location})
+      | location == Just Storage || (isNothing location && any (arrayOrStruct . fromMutable) declaredType) -> bottom $ "Cannot delete a storage reference" <$ x
     _ -> Unit x
 tcExpr (Unitary _ _ a) = tcExpr a
 tcExpr (Ternary x a b c) =

@@ -33,6 +33,7 @@ module Blockchain.Forks
     caughtFailureForkBlock,
     isCaughtFailureForkActive,
     isMemoryReferenceForkActive,
+    isCopyRulesForkActive,
     argReferenceForkBlock,
     isArgReferenceForkActive,
     codelessImportForkBlock,
@@ -306,6 +307,30 @@ memoryReferenceForkBlock net
 isMemoryReferenceForkActive :: Integer -> Bool
 isMemoryReferenceForkActive blockNum =
   blockNum >= memoryReferenceForkBlock (Conf.networkID $ networkConfig ethConf)
+
+-- | Block from which data is copied or shared by Solidity's rules, decided by
+-- the declared type and location of what is assigned.
+--
+-- Before it, the decision followed what a read happened to return. A place in
+-- storage that held nothing read as a reference to itself whatever its type,
+-- so an unset number could be copied as a reference; a struct assigned from
+-- storage to storage was not copied; a memory variable assigned from storage
+-- stayed tied to it; delete cleared one slot. From it: a value type is always
+-- copied as a value; storage to storage, storage to memory and memory to
+-- storage make an independent copy; memory to memory is shared; a storage
+-- local names its place; what passes between contracts is a copy; delete
+-- clears everything inside. It needs 'isMemoryReferenceForkActive' at the same
+-- height or earlier. Unscheduled until each network coordinates activation.
+copyRulesForkBlock :: Integer -> Integer
+copyRulesForkBlock net
+  | net == heliumNetworkID = forkNotScheduled
+  | net == upquarkNetworkID = forkNotScheduled
+  | net == forktestNetworkID = forktestForkBlock
+  | otherwise = 0
+
+isCopyRulesForkActive :: Integer -> Bool
+isCopyRulesForkActive blockNum =
+  blockNum >= copyRulesForkBlock (Conf.networkID $ networkConfig ethConf)
 
 -- | A storage reference handed to another contract is read from the caller's
 -- storage at the call. References nested in a variadic argument, and

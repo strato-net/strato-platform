@@ -32,6 +32,12 @@ module Blockchain.SolidVM.SetGet
     getBytes,
     getBytesVal,
     deleteVar,
+    isReferenceType,
+    declaredType,
+    fromStorage,
+    toMemory,
+    inMemory,
+    placeIn,
     toBasic,
     fromBasic,
     showSM,
@@ -49,7 +55,7 @@ import qualified Blockchain.Data.BlockHeader as BlockHeader
 import Blockchain.Data.Util
 import Blockchain.DB.SolidStorageDB
 import qualified Blockchain.SolidVM.Builtins.Operations.Metered as Metered
-import Blockchain.SolidVM.GasInfo (MonadBuiltinGas)
+import Blockchain.SolidVM.GasInfo (MonadBuiltinGas (..))
 import Blockchain.SolidVM.Builtins.Size.Values (basicSize, chargeNested)
 import qualified Blockchain.SolidVM.Environment as Env
 import Blockchain.SolidVM.Exception
@@ -61,6 +67,9 @@ import Control.Monad
 import Control.Applicative ((<|>))
 import Control.Lens ((^.))
 import Control.Monad.IO.Class
+import Data.Bool (bool)
+import Data.List (unsnoc)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import qualified Data.ByteString.Char8 as BC
 import qualified Data.ByteString.Base16 as B16
 import qualified Data.ByteString.UTF8 as UTF8
@@ -110,20 +119,45 @@ toBasic currentBlockNum = \case
 
 setVar :: MonadSM m => Variable -> Value -> m ()
 setVar (Constant dst) src = setVal dst src
-setVar (Variable _ var) val = Metered.localWrite >> (liftIO . writeIORef var =<< memoryValue val)
+setVar (Variable t var) val = setMemory t var val
+setVar (TypedVariable t (Variable _ var)) val = enforceUnsignedType t val >>= setMemory t var
+setVar typed@(TypedVariable t (Constant (SReference path))) val = copyRulesForkActive >>= \case
+  True -> writePlace (Just t) path val
+  False -> enforceUnsignedType t val >>= setVar (untyped typed)
+  where
+    untyped (TypedVariable _ inner) = inner
+    untyped other = other
 setVar (TypedVariable t var) val = enforceUnsignedType t val >>= setVar var
 
--- | A value as memory holds it. An array built from plain values is given a
--- cell per element before it is stored, so that every name it is then assigned
--- to refers to the same elements. Nothing is done before
+-- | Give a variable in memory a value. A variable that names a place in
+-- storage is given another place to name; any other holds what 'toMemory'
+-- makes of the value.
+setMemory :: MonadSM m => SVMType.Type -> IORef Value -> Value -> m ()
+setMemory t var val = do
+  Metered.localWrite
+  held <- liftIO $ readIORef var
+  forked <- copyRulesForkActive
+  names <- if forked && t /= undeterminedType
+    then (\contract (_, cc) -> isReferenceType cc contract t) <$> getCurrentContract <*> getCurrentCodeCollection
+    else pure False
+  liftIO . writeIORef var =<< case (held, val) of
+    (SReference _, SReference _) -> pure val
+    (SReference _, _) | names -> throw (TypeError "a storage reference can only be given another place in storage" $ T.unpack (renderValueShallow val))
+    (_, SReference _) | forked, t /= undeterminedType -> toMemory t val
+    _ -> memoryValue val
+
+-- | A value as memory holds it. An array or struct built from plain values is
+-- given a cell for each part before it is stored, so that every name it is
+-- then assigned to refers to the same parts. Nothing is done before
 -- 'memoryReferenceForkActive'.
 memoryValue :: MonadSM m => Value -> m Value
 memoryValue value = case value of
-  SArray t cells | Just first <- cells V.!? 0, plain first -> memoryReferenceForkActive >>= \case
-    True -> SArray t <$> traverse (\cell -> if plain cell then createVar =<< plainValue cell else pure cell) cells
-    False -> pure value
+  SArray t cells | Just first <- cells V.!? 0, plain first -> shared $ SArray t <$> traverse cell cells
+  SStruct name fields | any plain fields -> copyRulesForkActive >>= bool (pure value) (SStruct name <$> traverse cell fields)
   _ -> pure value
   where
+    shared build = memoryReferenceForkActive >>= bool (pure value) build
+    cell part = if plain part then createVar =<< memoryValue =<< plainValue part else pure part
     plain (Constant _) = True
     plain (TypedVariable _ var) = plain var
     plain (Variable _ _) = False
@@ -175,9 +209,14 @@ typedStructField parent name field var = do
   maybe (pure var) (`typedVariable` var) typ
 
 storageValueType :: MonadSM m => MS.StoragePath -> m (Maybe SVMType.Type)
-storageValueType (MS.StoragePath pieces) = do
+storageValueType path = do
   contract <- getCurrentContract
   (_, cc) <- getCurrentCodeCollection
+  pure $ declaredType cc contract path
+
+-- | The type a contract declares for a place in its storage.
+declaredType :: CC.CodeCollection -> CC.Contract -> MS.StoragePath -> Maybe SVMType.Type
+declaredType cc contract (MS.StoragePath pieces) =
   let descend _ t [] = Just t
       descend owner (SVMType.UserDefined _ actual) rest = descend owner actual rest
       descend owner (SVMType.Mapping _ key element _ _) (MS.Index index : rest) = do
@@ -195,11 +234,192 @@ storageValueType (MS.StoragePath pieces) = do
         typ <- lookup (stringToLabel $ BC.unpack field) [(n, CC.fieldTypeType f) | (n, f, _) <- defs]
         descend owner typ rest
       descend _ _ _ = Nothing
-  pure $ case pieces of
-    MS.Field name : rest -> do
-      def <- M.lookup (stringToLabel $ BC.unpack name) (contract ^. CC.storageDefs)
-      descend contract (def ^. CC.varType) rest
-    _ -> Nothing
+   in case pieces of
+        MS.Field name : rest -> do
+          def <- M.lookup (stringToLabel $ BC.unpack name) (contract ^. CC.storageDefs)
+          descend contract (def ^. CC.varType) rest
+        _ -> Nothing
+
+-- | How a value of a type is laid out in storage.
+data Layout
+  = -- | One slot holds the whole value: a number, bool, address, string, bytes, enum or contract.
+    Single
+  | -- | An array: a place for each element, and a length unless the type fixes it.
+    Elements SVMType.Type (Maybe Int)
+  | -- | A struct: a place for each field. The names in the field types are resolved in the contract.
+    Fields CC.Contract [(SolidString, SVMType.Type)]
+  | -- | A mapping: a place for each key. The keys in use are not recorded, so it cannot be read, copied or cleared as a whole.
+    Entries
+
+layout :: CC.CodeCollection -> CC.Contract -> SVMType.Type -> Layout
+layout cc contract = \case
+  SVMType.UserDefined _ actual -> layout cc contract actual
+  SVMType.Array element size -> Elements element (fromIntegral <$> size)
+  SVMType.Mapping {} -> Entries
+  SVMType.Struct _ name -> layout cc contract (SVMType.UnknownLabel name)
+  SVMType.UnknownLabel name
+    | prefix : names <- T.splitOn "." name, not (null names), Just owner <- M.lookup prefix (cc ^. CC.contracts) ->
+        layout cc owner (SVMType.UnknownLabel $ T.intercalate "." names)
+    | Just defs <- M.lookup name (contract ^. CC.structs) <|> M.lookup name (cc ^. CC.flStructs) ->
+        Fields contract [(field, CC.fieldTypeType fieldType) | (field, fieldType, _) <- defs]
+  _ -> Single
+
+-- | Whether a value of the type lives in storage as a place holding its
+-- parts, and in memory as an object that names can share: an array, a struct
+-- or a mapping.
+isReferenceType :: CC.CodeCollection -> CC.Contract -> SVMType.Type -> Bool
+isReferenceType cc contract t = case layout cc contract t of
+  Single -> False
+  _ -> True
+
+elementPath :: MS.StoragePath -> Int -> MS.StoragePath
+elementPath path i = path `MS.snoc` MS.Index (BC.pack $ show i)
+
+fieldPath :: MS.StoragePath -> SolidString -> MS.StoragePath
+fieldPath path field = path `MS.snoc` MS.Field (BC.pack $ labelToString field)
+
+lengthPath :: MS.StoragePath -> MS.StoragePath
+lengthPath path = path `MS.snoc` MS.Field "length"
+
+-- | The value one slot holds: what was stored there, or the initial value of
+-- the type when nothing was.
+readSlot :: MonadSM m => Address -> CC.CodeCollection -> CC.Contract -> SVMType.Type -> MS.StoragePath -> m Value
+readSlot address cc contract t path = do
+  stored <- Metered.storageRead path basicSize (getSolidStorageKeyVal' address path)
+  value <- case stored of
+    MS.BDefault -> createDefaultValue cc contract t
+    _ -> pure $ fromBasic stored
+  coerceUnsignedValue contract cc t value
+
+-- | Put a value in one slot of the running contract.
+writeSlot :: MonadSM m => MS.StoragePath -> MS.BasicValue -> m ()
+writeSlot path basic = do
+  frame <- getCurrentCallInfo
+  when (readOnly frame) $ throw (InvalidWrite "Invalid write during read-only access" $ format path)
+  Metered.storageWrite path (basicSize basic)
+  markDiffForAction (currentAddress frame) path basic
+  putSolidStorageKeyVal' (currentAddress frame) path basic
+
+arrayLength :: MonadSM m => Address -> MS.StoragePath -> Maybe Int -> m Int
+arrayLength _ _ (Just fixed) = pure fixed
+arrayLength address path Nothing = do
+  stored <- Metered.storageRead (lengthPath path) basicSize (getSolidStorageKeyVal' address (lengthPath path))
+  fromIntegral <$> getIntVal (fromBasic stored)
+
+-- | Visiting an element is paid for before it is done: the length of an array
+-- in storage is whatever its contract set it to.
+visit :: MonadSM m => m ()
+visit = chargeBuiltinGas 1
+
+-- | Copy what a place in storage holds into memory. The copy is a new array or
+-- struct: it does not change when the place does. A mapping cannot be copied,
+-- nor can an array of mappings; a mapping inside a struct is left out.
+fromStorage :: MonadSM m => Address -> CC.CodeCollection -> CC.Contract -> SVMType.Type -> MS.StoragePath -> m Value
+fromStorage address cc contract t path = case layout cc contract t of
+  Single -> readSlot address cc contract t path
+  Entries -> throw (TypeError "a mapping cannot be copied out of storage" $ format path)
+  Elements element fixed -> do
+    count <- arrayLength address path fixed
+    SArray element . V.fromList <$> forM [0 .. count - 1] (\i -> visit >> (createVar =<< fromStorage address cc contract element (elementPath path i)))
+  Fields owner fields -> do
+    loaded <- forM [(field, fieldType) | (field, fieldType) <- fields, copied owner fieldType] $ \(field, fieldType) ->
+      (field,) <$> (createVar =<< fromStorage address cc owner fieldType (fieldPath path field))
+    pure $ SStruct (structName t) (M.fromList loaded)
+  where
+    copied owner fieldType = case layout cc owner fieldType of
+      Entries -> False
+      _ -> True
+    structName = \case
+      SVMType.UserDefined _ actual -> structName actual
+      SVMType.Struct _ name -> name
+      SVMType.UnknownLabel name -> name
+      _ -> ""
+
+-- | Replace what a place in storage holds with a copy of a value: an array or
+-- struct from memory, another place in storage, or a plain value. Whatever the
+-- place held and the value does not is cleared.
+toStorage :: MonadSM m => CC.CodeCollection -> CC.Contract -> SVMType.Type -> MS.StoragePath -> Value -> m ()
+toStorage cc contract t path value = case (layout cc contract t, value) of
+  (Entries, _) -> throw (TypeError "a mapping cannot be assigned" $ format path)
+  (_, SReference source)
+    | source == path -> pure ()
+    | otherwise -> do
+        address <- currentAddress <$> getCurrentCallInfo
+        toStorage cc contract t path =<< fromStorage address cc contract t source
+  (Single, _) -> do
+    checked <- coerceUnsignedValue contract cc t value
+    blockNumber <- BlockHeader.number . Env.blockHeader <$> getEnv
+    case checked of
+      SString text -> writeSlot path . MS.BString $ UTF8.fromString text
+      _ -> maybe (throw (TypeError "this value cannot be stored in one slot" $ T.unpack (renderValueShallow value))) (writeSlot path) (toBasic blockNumber checked)
+  (_, SNULL) -> clearStorage cc contract t path
+  (Elements element fixed, SArray _ cells) -> do
+    address <- currentAddress <$> getCurrentCallInfo
+    before <- arrayLength address path fixed
+    when (isNothing fixed) $ writeSlot (lengthPath path) . MS.BInteger . fromIntegral $ V.length cells
+    V.imapM_ (\i cell -> visit >> (toStorage cc contract element (elementPath path i) =<< getVar cell)) cells
+    forM_ [V.length cells .. before - 1] $ \i -> visit >> clearStorage cc contract element (elementPath path i)
+  (Fields owner fields, SStruct _ given) -> forM_ fields $ \(field, fieldType) -> case layout cc owner fieldType of
+    Entries -> pure ()
+    _ -> toStorage cc owner fieldType (fieldPath path field) =<< maybe (createDefaultValueWith visit cc owner fieldType) getVar (M.lookup field given)
+  _ -> throw (TypeError "this value cannot be stored as the declared type" $ format (path, renderValueShallow value))
+
+-- | Return a place in storage to the initial value of its type, with
+-- everything inside it. A mapping is left as it is.
+clearStorage :: MonadSM m => CC.CodeCollection -> CC.Contract -> SVMType.Type -> MS.StoragePath -> m ()
+clearStorage cc contract t path = case layout cc contract t of
+  Single -> writeSlot path MS.BDefault
+  Entries -> pure ()
+  Elements element fixed -> do
+    address <- currentAddress <$> getCurrentCallInfo
+    count <- arrayLength address path fixed
+    forM_ [0 .. count - 1] $ \i -> visit >> clearStorage cc contract element (elementPath path i)
+    when (isNothing fixed) $ writeSlot (lengthPath path) MS.BDefault
+  Fields owner fields -> forM_ fields $ \(field, fieldType) -> clearStorage cc owner fieldType (fieldPath path field)
+
+-- | What a memory variable of a type holds after it is given a value. A place
+-- in storage holding an array or struct is copied; an array or struct that is
+-- already in memory is shared, and its parts are given cells so that every
+-- name it has sees a write to it.
+toMemory :: MonadSM m => SVMType.Type -> Value -> m Value
+toMemory t = \case
+  value@(SReference path) -> do
+    address <- currentAddress <$> getCurrentCallInfo
+    contract <- getCurrentContract
+    (_, cc) <- getCurrentCodeCollection
+    case layout cc contract t of
+      -- A mapping exists only in storage: a variable of that type names it.
+      Entries -> pure value
+      _ -> fromStorage address cc contract t path
+  value -> memoryValue value
+
+-- | A value as it is outside storage: a place holding an array or struct
+-- becomes a copy of what it holds. Used wherever a value is put into a memory
+-- array or struct, encoded, hashed or emitted. The place is read by the type
+-- the running contract declares for it, or failing that the type of what it
+-- is being put into, when that is known.
+inMemory :: MonadSM m => Maybe SVMType.Type -> Value -> m Value
+inMemory into value = case value of
+  SReference path -> copyRulesForkActive >>= \case
+    False -> pure value
+    True -> (<|> mfilter (/= undeterminedType) into) <$> storageValueType path >>= maybe (pure value) (`toMemory` value)
+  _ -> pure value
+
+-- | The place reached from another by a field, an index or its length. When
+-- the running contract declares no type for it, as in a library function
+-- handed a place of its caller's, it carries the type it was reached through.
+placeIn :: MonadSM m => Variable -> MS.StoragePath -> Maybe SolidString -> m Variable
+placeIn parent path member = do
+  let place = Constant (SReference path)
+  forked <- copyRulesForkActive
+  declared <- storageValueType path
+  if not forked || isJust declared
+    then pure place
+    else case (parent, member) of
+      (TypedVariable (SVMType.Array _ Nothing) _, Just "length") -> typedVariable (SVMType.Int Nothing Nothing) place
+      (TypedVariable _ _, Just field) -> typedStructField parent "" field place
+      (TypedVariable _ _, Nothing) -> typedElement parent place
+      _ -> pure place
 
 setVal :: MonadSM m => Value -> Value -> m ()
 -- If val is a simple value, assign it. If it
@@ -207,23 +427,6 @@ setVal :: MonadSM m => Value -> Value -> m ()
 
 setVal (SUserDefined a _ _) (SUserDefined _ _ _) =
   throw (UnsupportedFeature "user defined type assignment" (labelToString a))
-setVal (SReference dst) (SReference src) = do
-  len <- getInt (Constant $ SReference $ src `MS.snoc` MS.Field "length")
-  setVal (SReference $ dst `MS.snoc` MS.Field "length") $ SInteger len
-  forM_ [0 .. len - 1] $ \i -> do
-    let i' = BC.pack $ show i
-    setVal (SReference $ dst `MS.snoc` MS.Index i')
-      =<< getVar (Constant $ SReference $ src `MS.snoc` MS.Index i')
-setVal (SReference dst) (SStruct _ fs) = do
-  forM_ (M.toList fs) $ \(f, var) -> do
-    setVal (SReference $ dst `MS.snoc` MS.Field (BC.pack $ labelToString f)) =<< weakGetVar var
-setVal (SReference dst) (SArray _ fs) = do
-  let len = length fs
-  setVal (SReference $ dst `MS.snoc` MS.Field "length") $ SInteger $ fromIntegral len
-  forM_ [0 .. len - 1] $ \i -> do
-    let i' = BC.pack $ show i
-    elementVal <- getVar $ fs V.! i
-    setVal (SReference $ dst `MS.snoc` MS.Index i') elementVal
 setVal (STuple dstVector) (STuple srcVector) =
   if V.length dstVector /= V.length srcVector
     then throw (TypeError "you are trying to set the value of a tuple to another tuple of the wrong length:\n" (format (V.toList dstVector) ++ "\n" ++ format (V.toList srcVector)))
@@ -231,30 +434,75 @@ setVal (STuple dstVector) (STuple srcVector) =
       let zipped = V.zip dstVector srcVector
       --We get the values first so in the case of (x,y) = (y,x) we can still set the variables to the correct values
       zipped' <- forM zipped $ \(dstItem, srcItemVar) -> do
-        srcItemVal <- getVar srcItemVar
+        -- An array or struct in memory is handed on as it is, so that both names share it.
+        srcItemVal <- weakGetVar srcItemVar >>= \case
+          SReference {} -> getVar srcItemVar
+          held -> pure held
         return (dstItem, srcItemVal)
       forM_ zipped' $ \(dstItem, srcItemVal) -> do
         setVar dstItem srcItemVal
-setVal dst@(SReference path) src = do
-  checked <- storageValueType path >>= maybe (pure src) (`enforceUnsignedType` src)
-  cci <- getCurrentCallInfo
-  let ro = readOnly cci
-      addr = currentAddress cci
-  when ro $ throw (InvalidWrite "Invalid write during read-only access" $ "src: " ++ T.unpack (renderValueShallow src) ++ ", dst: " ++ T.unpack (renderValueShallow dst))
-  basicSrc <- case checked of
-    SString s -> pure . Just . MS.BString . UTF8.fromString $ s
-    _ -> do
-      currentBlockNum <- BlockHeader.number . Env.blockHeader <$> getEnv
-      pure $ toBasic currentBlockNum checked
-  case basicSrc of
-    Nothing -> throw (TypeError "non basic solidity type cannot be stored atomically" $ T.unpack (renderValueShallow src))
-    Just b -> do
-      Metered.storageWrite path (basicSize b)
-      markDiffForAction addr path b
-      putSolidStorageKeyVal' addr path b
+setVal (SReference path) src = copyRulesForkActive >>= \case
+  False -> writeBeforeCopyRules path src
+  True -> writePlace Nothing path src
 setVal (SIntegral dst) (SIntegral _) = throw (ImmutableError "Cannot assign immutable or constants after assigned ->" (show dst)) -- typeError "Cannot assign immutables after assigned" ("src = " ++ show src ++ ", dst = " ++ show dst)
 setVal (SNULL) _ = return ()
 setVal dst src = throw (TypeError "unknown case called in setVal (Probably tried to change the value of a constant):" ("src = " ++ T.unpack (renderValueShallow src) ++ ", dst = " ++ T.unpack (renderValueShallow dst)))
+
+-- | Write a value into a place by the place's declared type: the one the
+-- running contract declares, or failing that the one it was reached through.
+-- Making an array shorter clears what is cut off.
+writePlace :: MonadSM m => Maybe SVMType.Type -> MS.StoragePath -> Value -> m ()
+writePlace reached path@(MS.StoragePath pieces) src = do
+  contract <- getCurrentContract
+  (_, cc) <- getCurrentCodeCollection
+  declared <- (<|> reached) <$> storageValueType path
+  case unsnoc pieces of
+    Just (parent, MS.Field "length") | Just (SVMType.Array element Nothing) <- declaredType cc contract (MS.StoragePath parent), SIntegral wanted <- src -> do
+      address <- currentAddress <$> getCurrentCallInfo
+      before <- arrayLength address (MS.StoragePath parent) Nothing
+      forM_ [fromIntegral wanted .. before - 1] $ \i -> visit >> clearStorage cc contract element (elementPath (MS.StoragePath parent) i)
+    _ -> pure ()
+  toStorage cc contract (fromMaybe (typeOfValue src) declared) path src
+
+-- | How a place in storage was written before 'copyRulesForkActive': by the
+-- shape of the value it was handed, whatever the declared type. Kept only so
+-- that blocks before the fork replay as they ran.
+writeBeforeCopyRules :: MonadSM m => MS.StoragePath -> Value -> m ()
+writeBeforeCopyRules dst = \case
+  SReference src -> do
+    len <- getInt (Constant $ SReference $ src `MS.snoc` MS.Field "length")
+    setVal (SReference $ dst `MS.snoc` MS.Field "length") $ SInteger len
+    forM_ [0 .. len - 1] $ \i -> do
+      let i' = BC.pack $ show i
+      setVal (SReference $ dst `MS.snoc` MS.Index i')
+        =<< getVar (Constant $ SReference $ src `MS.snoc` MS.Index i')
+  SStruct _ fs ->
+    forM_ (M.toList fs) $ \(f, var) ->
+      setVal (SReference $ dst `MS.snoc` MS.Field (BC.pack $ labelToString f)) =<< weakGetVar var
+  SArray _ fs -> do
+    let len = length fs
+    setVal (SReference $ dst `MS.snoc` MS.Field "length") $ SInteger $ fromIntegral len
+    forM_ [0 .. len - 1] $ \i -> do
+      let i' = BC.pack $ show i
+      elementVal <- getVar $ fs V.! i
+      setVal (SReference $ dst `MS.snoc` MS.Index i') elementVal
+  src -> do
+    checked <- storageValueType dst >>= maybe (pure src) (`enforceUnsignedType` src)
+    cci <- getCurrentCallInfo
+    let ro = readOnly cci
+        addr = currentAddress cci
+    when ro $ throw (InvalidWrite "Invalid write during read-only access" $ "src: " ++ T.unpack (renderValueShallow src) ++ ", dst: " ++ T.unpack (renderValueShallow (SReference dst)))
+    basicSrc <- case checked of
+      SString text -> pure . Just . MS.BString . UTF8.fromString $ text
+      _ -> do
+        currentBlockNum <- BlockHeader.number . Env.blockHeader <$> getEnv
+        pure $ toBasic currentBlockNum checked
+    case basicSrc of
+      Nothing -> throw (TypeError "non basic solidity type cannot be stored atomically" $ T.unpack (renderValueShallow src))
+      Just b -> do
+        Metered.storageWrite dst (basicSize b)
+        markDiffForAction addr dst b
+        putSolidStorageKeyVal' addr dst b
 
 getStorageValue :: (HasSolidStorageDB m, MonadBuiltinGas m) => Address -> MS.StoragePath -> m Value
 getStorageValue addr key = do
@@ -283,11 +531,24 @@ getIntForBoundsCheck variable = getInt variable
 
 --fromm variable to value
 getVar :: MonadSM m => Variable -> m Value
+getVar (TypedVariable t (Constant (SReference key))) = copyRulesForkActive >>= \case
+  True -> readPlace (Just t) key
+  False -> do
+    value <- getVar (Constant (SReference key))
+    case value of
+      SArray _ _ -> pure value
+      SMap _ _ _ -> pure value
+      SStruct _ _ -> pure value
+      _ -> enforceUnsignedType t value
 getVar (Constant (SReference key)) = do
-  ca <- currentAddress <$> getCurrentCallInfo
-  value <- getStorageValue ca key
-  typ <- storageValueType key
-  maybe (pure value) (`enforceUnsignedType` value) typ
+  address <- currentAddress <$> getCurrentCallInfo
+  copyRulesForkActive >>= \case
+    True -> readPlace Nothing key
+    -- Before the fork a slot holding nothing read as a reference to itself, whatever its type.
+    False -> do
+      value <- getStorageValue address key
+      typ <- storageValueType key
+      maybe (pure value) (`enforceUnsignedType` value) typ
 getVar (Constant (SStruct s ma)) = do
   resolved <-
     mapM
@@ -310,7 +571,10 @@ getVar (Constant (STuple vct)) = do
   resolved <-
     V.mapM
       ( \var -> do
-          v <- getVar var
+          -- An array or struct in memory is handed on as it is, so that whoever receives it shares it.
+          v <- weakGetVar var >>= \case
+            SReference {} -> getVar var
+            held -> pure held
           return $ Constant v
       )
       vct
@@ -337,10 +601,24 @@ getVar (TypedVariable t v) = do
     SStruct _ _ -> pure value
     _ -> enforceUnsignedType t value
 
+-- | Read a place by its declared type: the one the running contract declares,
+-- or failing that the one it was reached through. A value type gives its
+-- value; an array, struct or mapping gives the place.
+readPlace :: MonadSM m => Maybe SVMType.Type -> MS.StoragePath -> m Value
+readPlace reached key = do
+  address <- currentAddress <$> getCurrentCallInfo
+  contract <- getCurrentContract
+  (_, cc) <- getCurrentCodeCollection
+  (<|> reached) <$> storageValueType key >>= \case
+    Just t -> case layout cc contract t of
+      Single -> readSlot address cc contract t key
+      _ -> pure $ SReference key
+    Nothing -> getStorageValue address key
+
 -- | Fully evaluate a value: every nested cell and storage reference is
 -- resolved, so the result holds only 'Constant's and can leave the VM.
 forceValue :: MonadSM m => Value -> m Value
-forceValue value = chargeNested value >> forceValueWith getVar value
+forceValue value = chargeNested value >> forceValueWith (inMemory Nothing <=< getVar) value
 
 forceValueWith :: MonadSM m => (Variable -> m Value) -> Value -> m Value
 forceValueWith load = \case
@@ -436,8 +714,18 @@ getBytesVal v' = case toNull v' of
   SNULL -> pure BC.empty
   v -> throw (TypeError "getAddress" $ T.unpack (renderValueShallow v))
 
+-- | delete: a place in storage is cleared; a memory variable is given the
+-- initial value of its type.
 deleteVar :: MonadSM m => Variable -> m ()
-deleteVar (Constant (SReference path)) = do
+deleteVar variable = copyRulesForkActive >>= \case
+  False -> deleteBeforeCopyRules variable
+  True -> deleteByType variable
+
+-- | How delete worked before 'copyRulesForkActive': one slot of storage was
+-- cleared, and nothing else could be deleted. Kept only so that blocks before
+-- the fork replay as they ran.
+deleteBeforeCopyRules :: MonadSM m => Variable -> m ()
+deleteBeforeCopyRules (Constant (SReference path)) = do
   cci <- getCurrentCallInfo
   let ro = readOnly cci
       addr = currentAddress cci
@@ -445,7 +733,40 @@ deleteVar (Constant (SReference path)) = do
   markDiffForAction addr path $ MS.BDefault
   Metered.storageWrite path (basicSize MS.BDefault)
   putSolidStorageKeyVal' addr path $ MS.BDefault
-deleteVar v = throw (UnsupportedFeature "delete of a local variable" $ format v)
+deleteBeforeCopyRules v = throw (UnsupportedFeature "delete of a local variable" $ format v)
+
+deleteByType :: MonadSM m => Variable -> m ()
+deleteByType variable = do
+  contract <- getCurrentContract
+  (_, cc) <- getCurrentCodeCollection
+  case variable of
+    Constant (SReference path) -> storageValueType path >>= \case
+      Just t -> clearStorage cc contract t path
+      Nothing -> writeSlot path MS.BDefault
+    TypedVariable t (Constant (SReference path)) -> (<|> Just t) <$> storageValueType path >>= \case
+      Just declared -> clearStorage cc contract declared path
+      Nothing -> writeSlot path MS.BDefault
+    TypedVariable t inner -> notAPlace inner >> (setVar inner =<< createDefaultValueWith visit cc contract t)
+    Variable t _ | t /= undeterminedType -> notAPlace variable >> (setVar variable =<< createDefaultValueWith visit cc contract t)
+    Variable _ _ -> notAPlace variable >> (setVar variable . defaultOfKind =<< getVar variable)
+    _ -> throw (UnsupportedFeature "delete of a constant" $ format variable)
+  where
+    -- delete assigns to the variable; a storage reference cannot be assigned a new value.
+    notAPlace held = weakGetVar held >>= \case
+      SReference _ -> throw (TypeError "delete of a storage reference" "delete what it refers to instead")
+      _ -> pure ()
+    defaultOfKind = \case
+      SIntegral _ -> SInteger 0
+      SBool _ -> SBool False
+      SAddress _ payable -> SAddress 0 payable
+      SString _ -> SString ""
+      SBytes _ -> SBytes BC.empty
+      SDecimal _ -> SDecimal 0
+      SEnumVal name member _ -> SEnumVal name member 0
+      SContract name _ -> SContract name 0
+      SArray t _ -> SArray t V.empty
+      SMap k v _ -> SMap k v M.empty
+      _ -> SNULL
 
 -- | Trace/debug text for a value: force it, then use the one renderer.
 showSM :: MonadSM m => Value -> m String

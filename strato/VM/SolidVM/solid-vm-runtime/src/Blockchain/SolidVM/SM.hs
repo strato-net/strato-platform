@@ -25,6 +25,7 @@ module Blockchain.SolidVM.SM
   ( parseOptionsForCurrentBlock,
     rlpForkValues,
     memoryReferenceForkActive,
+    copyRulesForkActive,
     CallInfo (..),
     SState (..),
     SM,
@@ -98,7 +99,7 @@ import Blockchain.EthConf (ethConf)
 import qualified Blockchain.EthConf.Model as Conf
 import qualified Blockchain.SolidVM.Environment as Env
 import Blockchain.SolidVM.CodeCollectionDB
-import Blockchain.Forks (isOperatorPrecedenceForkActive, isConstructorPublicationForkActive, isRlpEncodeForkActive, isCaughtFailureForkActive, isArgReferenceForkActive, isCodelessImportForkActive, isMemoryReferenceForkActive)
+import Blockchain.Forks (isOperatorPrecedenceForkActive, isConstructorPublicationForkActive, isRlpEncodeForkActive, isCaughtFailureForkActive, isArgReferenceForkActive, isCodelessImportForkActive, isMemoryReferenceForkActive, isCopyRulesForkActive)
 import Blockchain.SolidVM.Exception
 import Blockchain.Data.VmTrace
 import Blockchain.SolidVM.GasInfo
@@ -1290,6 +1291,12 @@ rlpForkValues vs = do
 memoryReferenceForkActive :: (Functor m, Mod.Accessible Env.Environment m) => m Bool
 memoryReferenceForkActive =
   isMemoryReferenceForkActive . blockHeaderBlockNumber . Env.blockHeader <$> Mod.access (Mod.Proxy @Env.Environment)
+
+-- | Whether data is copied by Solidity's rules at the block being executed.
+-- See 'isCopyRulesForkActive'.
+copyRulesForkActive :: (Functor m, Mod.Accessible Env.Environment m) => m Bool
+copyRulesForkActive =
+  isCopyRulesForkActive . blockHeaderBlockNumber . Env.blockHeader <$> Mod.access (Mod.Proxy @Env.Environment)
 
 getCodeAndCollection :: MonadSM m => Address -> m (CC.Contract, Keccak256, CC.CodeCollection)
 getCodeAndCollection = getCodeAndCollectionWithTypeCheck True
