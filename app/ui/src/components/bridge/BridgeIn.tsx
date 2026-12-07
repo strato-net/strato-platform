@@ -66,7 +66,7 @@ import type { WalletTxProgressEvent } from "@/lib/axios";
 import { isTxPending, isTxSubmitted } from "@/utils/transactionStatus";
 import { captureApi } from "@/lib/analytics";
 import { requestWalletConnection } from "@/lib/auth";
-import { isRemoteMetaMask } from "@/lib/utils";
+import { isAccountNotPermittedOnNetwork, isRemoteMetaMask } from "@/lib/utils";
 
 /** Step 3 card APY row: fixed slot so cards match height with/without APY and vs skeleton */
 const STEP3_APY_ROW_CLASS = "mt-0.5 flex min-h-[18px] items-center";
@@ -412,6 +412,8 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
   const depositFlowRef = useRef(0);
   const [walletTap, setWalletTap] = useState<{ send?: () => void; expired?: boolean }>();
   const walletTapTimerRef = useRef<ReturnType<typeof setTimeout>>();
+  const [walletNeedsReapproval, setWalletNeedsReapproval] = useState(false);
+  const reapprovingRef = useRef(false);
   const walletStatusRef = useRef<BridgeWalletStatusHandle>(null);
   const [metalProgressOpen, setMetalProgressOpen] = useState(false);
   const [metalSteps, setMetalSteps] = useState<MetalBuyStep[]>([]);
@@ -1012,6 +1014,7 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
 
     setIsLoading(true);
     setProgressError(undefined);
+    setWalletNeedsReapproval(false);
 
     const flow = ++depositFlowRef.current;
     const live = () => depositFlowRef.current === flow;
@@ -1401,6 +1404,10 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
     } catch (error: unknown) {
       const gasChain = await resolveViemChain(currentNetwork.chainId).catch(() => null);
       const bridgeError = normalizeError(error, gasChain?.nativeCurrency.symbol);
+      const accountNotPermitted = connector?.id === "metaMaskSDK" && isAccountNotPermittedOnNetwork(error);
+      if (accountNotPermitted) {
+        bridgeError.userMessage = `MetaMask has not allowed this account on ${selectedNetwork} yet. Re-approve the connection and your deposit will be sent again.`;
+      }
       // TEMPORARY (private#277): show the raw error chain in the modal. Remove before merge.
       type RawError = { name?: string; code?: unknown; shortMessage?: string; message?: string; details?: string; data?: unknown; cause?: unknown };
       const rawParts: string[] = [];
@@ -1423,6 +1430,7 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
       if (live()) {
         setCurrentStep("error");
         setProgressError(`${bridgeError.userMessage} ${rawError}`);
+        setWalletNeedsReapproval(accountNotPermitted);
       }
       captureApi("bridge_in", "failed", {
         transport: "wagmi",
@@ -1440,6 +1448,36 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
       if (inPageWallet && baseWalletRequest) inPageWallet.request = baseWalletRequest;
       if (live()) setIsLoading(false);
     }
+  };
+
+  // MetaMask puts the account on the network only through its own approval
+  // screen, so this must run from the button's tap.
+  const reapproveWallet = async () => {
+    if (reapprovingRef.current || !connector || !expectedChainId) return;
+    reapprovingRef.current = true;
+    const flow = depositFlowRef.current;
+    try {
+      const provider = (await connector.getProvider()) as {
+        request: (args: { method: string; params: unknown[] }) => Promise<unknown>;
+      };
+      await provider.request({
+        method: "wallet_requestPermissions",
+        params: [{
+          eth_accounts: {},
+          "endowment:permitted-chains": {
+            caveats: [{ type: "restrictNetworkSwitching", value: [`0x${expectedChainId.toString(16)}`] }],
+          },
+        }],
+      });
+    } catch (error) {
+      // TEMPORARY (private#277): show why the re-approval did not go through. Remove before merge.
+      const failed = error as { code?: unknown; message?: string };
+      setProgressError((shown) => `${shown ?? ""} [reapprove] ${failed?.code} ${failed?.message}`);
+      return;
+    } finally {
+      reapprovingRef.current = false;
+    }
+    if (depositFlowRef.current === flow) handleBridge();
   };
 
   const networkNames = availableNetworks.map((n) => n.chainName).join(" or ");
@@ -1855,10 +1893,13 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
           error={progressError}
           onWalletTap={walletTap?.send}
           signatureExpired={walletTap?.expired}
+          onReapprove={walletNeedsReapproval ? reapproveWallet : undefined}
           onClose={() => {
             depositFlowRef.current++;
             clearTimeout(walletTapTimerRef.current);
             setWalletTap(undefined);
+            setWalletNeedsReapproval(false);
+            reapprovingRef.current = false;
             setIsLoading(false);
             setProgressModalOpen(false);
             setCurrentStep("confirm_tx");

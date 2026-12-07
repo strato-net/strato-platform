@@ -51,3 +51,22 @@ export function formatNumberForMobile(numStr: string): string {
 export const isRemoteMetaMask = (connector?: { id?: string } | null): boolean =>
   connector?.id === "metaMaskSDK" &&
   !(window as { ethereum?: { isMetaMask?: boolean } }).ethereum?.isMetaMask;
+
+// True when the wallet refused a request because the connected account is not
+// permitted on the request's network. MetaMask mobile permits a network that a
+// page adds after connecting without any account on it, then refuses every
+// request there before showing a prompt (MetaMask/metamask-mobile#40127).
+// viem retries a refused eth_sendTransaction as wallet_sendTransaction, which
+// MetaMask hands to its network provider, so the refusal also arrives as an
+// internal error (-32603) carrying that provider's "unknown method" answer.
+export const isAccountNotPermittedOnNetwork = (error: unknown): boolean => {
+  type WalletError = { code?: unknown; message?: string; details?: string; data?: unknown; cause?: unknown };
+  let current = error as WalletError | undefined;
+  for (let depth = 0; current && depth < 8; depth++) {
+    if (`${current.message} ${current.details}`.includes("must provide an Ethereum address")) return true;
+    const upstream = current.code === -32603 ? (current.data as { code?: unknown } | undefined)?.code : undefined;
+    if (upstream === -32601 || upstream === -32604 || upstream === -32004) return true;
+    current = current.cause as WalletError | undefined;
+  }
+  return false;
+};

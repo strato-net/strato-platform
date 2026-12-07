@@ -23,6 +23,7 @@ interface DepositProgressModalProps {
   error?: string;
   onWalletTap?: () => void;
   signatureExpired?: boolean;
+  onReapprove?: () => void;
   onClose?: () => void;
 }
 
@@ -37,6 +38,7 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
   error,
   onWalletTap,
   signatureExpired,
+  onReapprove,
   onClose,
 }) => {
   const [collapsedSteps, setCollapsedSteps] = useState<Set<number>>(new Set());
@@ -181,6 +183,14 @@ const DepositProgressModal: React.FC<DepositProgressModalProps> = ({
         {error && (
           <div className="p-4 bg-red-500/10 border border-red-500/30 rounded-lg">
             <p className="text-sm text-red-500">{error}</p>
+            {onReapprove && (
+              <button
+                onClick={onReapprove}
+                className="mt-3 w-full px-4 py-3 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors"
+              >
+                Re-approve in MetaMask
+              </button>
+            )}
           </div>
         )}
 
