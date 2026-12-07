@@ -251,7 +251,7 @@ export class DepositQuarantineService {
     return Object.values(await this.load()).sort((a, b) => a.firstSeenAt - b.firstSeenAt || a.id.localeCompare(b.id));
   }
 
-  async reconcileRaw(id: string, actor: string, reason: string, now = Date.now()): Promise<void> {
+  async reconcileRaw(id: string, actor: string, reason: string, now = Date.now()): Promise<RawDepositQuarantine> {
     const normalizedActor = actor.trim();
     const normalizedReason = reason.trim();
     if (!id || !normalizedActor || normalizedActor.length > 128 ||
@@ -272,6 +272,7 @@ export class DepositQuarantineService {
         actor: normalizedActor, reason: normalizedReason,
       });
       await this.persist(journal);
+      return record;
     });
     this.queue = run.catch(() => undefined);
     return run;

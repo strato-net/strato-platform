@@ -8,6 +8,7 @@ import bodyParser from "body-parser";
 import { logInfo, logError } from "./utils/logger";
 import { validateBridgeConfig } from "./utils/configValidator";
 import {
+  getEabScannerHealth,
   reconcileExternalDeposits,
   startMultiChainDepositPolling,
 } from "./polling/alchemyPolling";
@@ -22,8 +23,9 @@ import { getDepositStatusByIdentity } from "./services/cirrusService";
 import { prepareBridgeOperation } from "./services/bridgeReviewService";
 import { processingIssueService } from "./services/processingIssueService";
 import { nativeBlockTrackingService } from "./services/nativeBlockTrackingService";
-import { NativeRedemptionHealth } from "./types";
-import { getExternalBridgeVerifierUrls } from "./config";
+import { EabScannerHealth, NativeRedemptionHealth } from "./types";
+import { config, getExternalBridgeVerifierUrls } from "./config";
+import { depositQuarantineService } from "./services/depositQuarantineService";
 
 const app = express();
 const port = process.env.PORT || 3003;
@@ -77,6 +79,63 @@ app.post("/operations/reviews/prepare", async (req, res) => {
   }
 });
 
+app.get("/operations/reviews/quarantine", async (_req, res) => {
+  try {
+    const [native, eab] = await Promise.all([
+      nativeBlockTrackingService.listQuarantinedLogs(),
+      depositQuarantineService.list(),
+    ]);
+    res.json({
+      items: [
+        ...native.map(({ chainId, entry }) => ({
+          source: "native", chainId, ...entry, id: `${chainId}:${entry.id}`,
+        })),
+        ...eab.filter(record => record.type === "raw").map(record => ({
+          source: "eab", ...record,
+        })),
+      ],
+    });
+  } catch {
+    res.status(503).json({ error: "Quarantine records are unavailable" });
+  }
+});
+
+app.post("/operations/reviews/quarantine/:source/:id/reconcile", async (req, res) => {
+  const { source, id } = req.params;
+  const { actor, reason } = req.body || {};
+  if (!["native", "eab"].includes(source) || !id || id.length > 256 ||
+      typeof actor !== "string" || !actor.trim() || actor.trim().length > 128 ||
+      typeof reason !== "string" || !reason.trim() || reason.trim().length > 512) {
+    res.status(400).json({ error: "Invalid quarantine reconciliation" });
+    return;
+  }
+  try {
+    let entry;
+    let context;
+    if (source === "native") {
+      entry = await nativeBlockTrackingService.reconcileQuarantinedLogById(id, actor, reason);
+      const chainId = id.slice(0, id.indexOf(":"));
+      context = {
+        source: "native", chainId, bridge: config.nativeBridge.address!,
+        reference: entry.id, stage: "redemption-quarantine",
+      } as const;
+    } else {
+      entry = await depositQuarantineService.reconcileRaw(id, actor, reason);
+      context = {
+        source: "eab", chainId: String(entry.externalChainId), bridge: config.externalAssetBridge.address!,
+        reference: entry.id, stage: "deposit-quarantine",
+      } as const;
+    }
+    try { await processingIssueService.resolve(context); }
+    catch (error) {
+      logError("BridgeQuarantine", error as Error, { operation: "resolveProcessingIssue", source, quarantineId: id });
+    }
+    res.json({ source, id, entry });
+  } catch (error) {
+    res.status(409).json({ error: (error as Error).message });
+  }
+});
+
 app.get("/health", async (req, res) => {
   const deploymentChainId = typeof req.query?.deploymentChainId === "string" &&
     /^\d+$/.test(req.query.deploymentChainId) ? req.query.deploymentChainId : undefined;
@@ -85,6 +144,7 @@ app.get("/health", async (req, res) => {
     return;
   }
   let nativeRedemptions: Record<string, NativeRedemptionHealth>;
+  let eabScanners: Record<string, EabScannerHealth>;
   try { nativeRedemptions = await nativeBlockTrackingService.getHealth(); }
   catch {
     const health = healthMonitor.snapshot();
@@ -92,7 +152,14 @@ app.get("/health", async (req, res) => {
       checks: { ...health.checks, nativeRedemptionJournal: "failed" } });
     return;
   }
-  const health = healthMonitor.snapshot(nativeRedemptions);
+  try { eabScanners = await getEabScannerHealth(); }
+  catch {
+    const health = healthMonitor.snapshot(nativeRedemptions);
+    res.status(503).json({ ...health, status: false, message: 'pong',
+      checks: { ...health.checks, eabScannerJournal: "failed" } });
+    return;
+  }
+  const health = healthMonitor.snapshot(nativeRedemptions, eabScanners);
   const errorLogPresent = await healthMonitor.errorFileExists();
   if (!deploymentChainId) {
     res.status(health.status ? 200 : 503).json({ ...health, message: 'pong', errorLogPresent });

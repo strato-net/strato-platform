@@ -160,15 +160,45 @@ export class NativeBlockTrackingService {
       const pending = state.pendingRedemptions || [];
       const ages = pending.map(entry => entry.observedAt === undefined ? null : Math.max(0, now - entry.observedAt));
       const lag = state.confirmedHead === undefined ? null : Math.max(0, state.confirmedHead - state.block);
+      const quarantined = (state.quarantinedLogs || []).filter(entry =>
+        !entry.history.some(status => status.status === "replayed" || status.status === "reconciled"));
       return [chain, {
+        localBlock: state.block,
+        onchainBlock: state.lastObservedOnchainBlock ?? null,
         forwardBlock: state.block, confirmedHead: state.confirmedHead ?? null, forwardLag: lag,
+        caughtUp: lag === 0,
         forwardStalled: lag !== null && lag > 0 && state.forwardProgressAt !== undefined && now - state.forwardProgressAt > HEALTH_POLL_TIMEOUT_MS,
         auditCursor: state.reconciliationBlock,
         auditStalled: state.auditProgressAt !== undefined && now - state.auditProgressAt > HEALTH_POLL_TIMEOUT_MS,
         pendingCount: pending.length,
         oldestPendingAgeMs: !ages.length || ages.some(age => age === null) ? null : ages.reduce<number>((oldest, age) => Math.max(oldest, age!), 0),
+        quarantineCount: quarantined.length,
+        oldestQuarantineAgeMs: quarantined.length
+          ? Math.max(...quarantined.map(entry => Math.max(0, now - entry.firstSeenAt)))
+          : null,
       }];
     }));
+  }
+
+  async listQuarantinedLogs(): Promise<Array<{ chainId: number; entry: NativeQuarantinedLog }>> {
+    await this.queue;
+    return Object.entries(await this.load()).flatMap(([chain, state]) =>
+      (state.quarantinedLogs || []).map(entry => ({ chainId: Number(chain), entry })));
+  }
+
+  async reconcileQuarantinedLogById(
+    externalId: string,
+    actor: string,
+    reason: string,
+    now = Date.now(),
+  ): Promise<NativeQuarantinedLog> {
+    const separator = externalId.indexOf(":");
+    const chainId = Number(externalId.slice(0, separator));
+    const id = externalId.slice(separator + 1);
+    if (separator <= 0 || !Number.isSafeInteger(chainId) || chainId <= 0 || !id) {
+      throw new Error("Invalid native quarantine ID");
+    }
+    return this.reconcileQuarantinedLog(chainId, id, actor, reason, now);
   }
 
   async reconcileQuarantinedLog(

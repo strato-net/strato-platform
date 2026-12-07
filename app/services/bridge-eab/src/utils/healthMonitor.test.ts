@@ -68,6 +68,30 @@ test("hung polls, missing scheduled polls, and websocket chain work become unhea
   assert.equal(health.snapshot().status, true);
 });
 
+test("scanner health requires fixed-head catch-up and no unresolved raw quarantine", () => {
+  const health = new HealthMonitor();
+  health.markReady();
+  health.beginPoll("scanners", 1000);
+  health.finishPoll("scanners");
+  const native = {
+    localBlock: 90, onchainBlock: 80, forwardBlock: 90, confirmedHead: 100,
+    forwardLag: 10, caughtUp: false, forwardStalled: false, auditCursor: 1,
+    auditStalled: false, pendingCount: 0, oldestPendingAgeMs: null,
+    quarantineCount: 1, oldestQuarantineAgeMs: 100,
+  };
+  const eab = {
+    localBlock: 100, onchainBlock: 90, confirmedHead: 100, forwardLag: 0,
+    caughtUp: true, forwardStalled: false, auditCursor: 5,
+    quarantineCount: 0, oldestQuarantineAgeMs: null,
+  };
+  const snapshot = health.snapshot({ "1": native }, { "2": eab });
+  assert.equal(snapshot.status, false);
+  assert.equal(snapshot.checks["nativeRedemptionCatchup:1"], "catching_up");
+  assert.equal(snapshot.checks["nativeRedemptionQuarantine:1"], "unresolved");
+  assert.equal(snapshot.checks["eabDepositCatchup:2"], "ok");
+  assert.equal(snapshot.checks["eabDepositQuarantine:2"], "ok");
+});
+
 test("a logged policy rejection and historical error file preserve healthy polling", async (t) => {
   const writes: string[] = [];
   t.mock.method(fs, "appendFile", async (_file, content) => { writes.push(String(content)); });
@@ -171,8 +195,14 @@ test("a rejected external chain scan makes the polling health fail", async (t) =
   }]]));
   t.mock.method(cirrus, "getBridgeInfo", async () => ({} as any));
   t.mock.method(recovery, "reconcileRecordedDepositReviews", async () => {});
-  t.mock.method(depositStateService, "listReviews", async () => { throw new Error("deposit state unavailable"); });
+  let observed!: () => void;
+  const rejected = new Promise<void>(resolve => { observed = resolve; });
+  t.mock.method(depositStateService, "listReviews", async () => {
+    observed();
+    throw new Error("deposit state unavailable");
+  });
   startMultiChainDepositPolling();
+  await rejected;
   await flush();
   assert.equal(healthMonitor.snapshot().checks.externalDeposits, "failed");
 });
@@ -236,7 +266,11 @@ test("health exposes durable native backlog age and cursor stagnation, then reco
   assert.ok(handlerSource, "exercise the actual HTTP health handler");
   const handler = runInNewContext(ts.transpileModule(`(${handlerSource})`, {
     compilerOptions: { target: ts.ScriptTarget.ES2020 },
-  }).outputText, { healthMonitor: health, nativeBlockTrackingService: journal });
+  }).outputText, {
+    healthMonitor: health,
+    nativeBlockTrackingService: journal,
+    getEabScannerHealth: async () => ({}),
+  });
   let code = 0, body: any;
   const response = { status(value: number) { code = value; return this; }, json(value: any) { body = value; } };
   await handler({}, response);

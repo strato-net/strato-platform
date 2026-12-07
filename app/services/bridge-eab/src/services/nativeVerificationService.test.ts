@@ -796,6 +796,7 @@ test("native malformed logs are durable, clamp only the on-chain cursor, and rem
   const rpc = await import("./rpcService");
   const cirrus = await import("./cirrusService");
   const bridge = await import("./bridgeService");
+  const { processingIssueService } = await import("./processingIssueService");
   const { nativeBlockTrackingService: cursor } = await import("./nativeBlockTrackingService");
   const { pollChainNativeRedemptions } = await import("../polling/nativeRedemptionPolling");
   const hash = "0x" + "a".repeat(64);
@@ -832,6 +833,10 @@ test("native malformed logs are durable, clamp only the on-chain cursor, and rem
   assert.equal(state.quarantinedLogs?.length, 1);
   assert.deepEqual(known.map(entry => entry.externalRedemptionId), ["2"]);
   assert.equal(nativeCursorAdvances.at(-1)?.block, 99, "unresolved raw evidence clamps the on-chain cursor");
+  const quarantineIssues = await processingIssueService.list("active", 0, 10);
+  assert.equal(quarantineIssues.total, 1,
+    "unresolved quarantine raises a durable processing issue");
+  assert.equal(quarantineIssues.items[0].issues[0].code, "QUARANTINE_REVIEW");
   assert.ok(writeOrder.indexOf("save:1") < writeOrder.indexOf("advance:99"),
     "quarantine and local progress are durable before the on-chain cursor");
 
@@ -843,6 +848,8 @@ test("native malformed logs are durable, clamp only the on-chain cursor, and rem
   assert.equal(nativeCursorAdvances.at(-1)?.block, 3000, "reconciliation releases only the cursor clamp");
   assert.equal(state.quarantinedLogs?.[0].history.some(status => status.status === "replayed"), false,
     "reconciled malformed evidence remains available for retry");
+  assert.equal((await processingIssueService.list("active", 0, 10)).total, 0,
+    "reconciliation clears the quarantine processing issue");
 });
 
 test("native quarantine replay survives restart and records newly supported evidence", async t => {
@@ -1248,8 +1255,10 @@ test("native quarantine reconciliation is immutable and survives stale checkpoin
     history: [{ id: "initial", status: "quarantined", at: 10, reason: "invalid payload" }],
   };
   await service.saveCheckpoint(1, { block: 200, reconciliationBlock: 1, quarantinedLogs: [quarantine] });
+  assert.equal((await service.getHealth())["1"].quarantineCount, 1);
+  assert.equal((await service.listQuarantinedLogs())[0].chainId, 1);
   const stale = await service.getCheckpoint(1);
-  await service.reconcileQuarantinedLog(1, quarantine.id, " deployment operator ", " reviewed junk ", 20);
+  await service.reconcileQuarantinedLogById(`1:${quarantine.id}`, " deployment operator ", " reviewed junk ", 20);
   await service.saveCheckpoint(1, stale);
   const persisted = await service.getCheckpoint(1);
   assert.deepEqual(persisted.quarantinedLogs?.[0].history.map(status => status.status),
@@ -1257,6 +1266,7 @@ test("native quarantine reconciliation is immutable and survives stale checkpoin
   const reconciliation = persisted.quarantinedLogs?.[0].history[1];
   assert.equal(reconciliation?.status === "reconciled" && reconciliation.actor, "deployment operator");
   assert.equal(reconciliation?.status === "reconciled" && reconciliation.reason, "reviewed junk");
+  assert.equal((await service.getHealth())["1"].quarantineCount, 0);
   await assert.rejects(
     service.reconcileQuarantinedLog(1, quarantine.id, "operator", "again", 30),
     /already reconciled/,

@@ -8,6 +8,7 @@ import { nativeBlockTrackingService } from "../services/nativeBlockTrackingServi
 import { NativeDepositInfo, NativePendingRedemption, NativeQuarantinedLog, NativeRawRedemptionLog, NativeScanCheckpoint } from "../types";
 import { logError, logInfo } from "../utils/logger";
 import { healthMonitor } from "../utils/healthMonitor";
+import { processingIssue } from "../utils/processingIssues";
 
 import { ensureHexPrefix } from "../utils/utils";
 import { matchesNativeDeposit, parseNativeDepositLog } from "../utils/nativeRedemption";
@@ -30,6 +31,14 @@ const quarantineEvidence = (entry: NativeQuarantinedLog) =>
 
 const quarantineReleased = (entry: NativeQuarantinedLog) =>
   entry.history.some(status => status.status === "reconciled" || status.status === "replayed");
+
+const nativeQuarantineContext = (chainId: number, entry: NativeQuarantinedLog) => ({
+  source: "native" as const,
+  chainId: String(chainId),
+  bridge: config.nativeBridge.address!,
+  reference: entry.id,
+  stage: "redemption-quarantine",
+});
 
 export const pollChainNativeRedemptions = async (chainId: number) => {
   if (!Number.isSafeInteger(chainId) || chainId <= 0) throw new Error("Invalid native scan chain ID");
@@ -253,6 +262,18 @@ export const pollChainNativeRedemptions = async (chainId: number) => {
         await commit({ lastObservedOnchainBlock: safeTarget, lastOnchainCursorUpdatedAt: now });
       } catch (error) { failures.push(error); }
     }
+  }
+  for (const entry of quarantined.values()) {
+    const context = nativeQuarantineContext(chainId, entry);
+    try {
+      if (quarantineReleased(entry)) await processingIssueService.resolve(context);
+      else if (await processingIssueService.due(context)) {
+        await processingIssueService.record(context, Object.assign(
+          new Error(`Quarantined native redemption log requires reconciliation: ${entry.reason}`),
+          { issues: [processingIssue("QUARANTINE_REVIEW", { operation: "reconcileNativeQuarantine" })] },
+        ));
+      }
+    } catch (error) { failures.push(error); }
   }
   if (failures.length) throw failures[0];
 };

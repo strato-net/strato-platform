@@ -126,11 +126,18 @@ test("AUTO_ROUTE retries missing Cirrus metadata then submits a named-enum route
   const strato = await import("../utils/stratoHelper");
   const { depositStateService: state } = await import("./depositStateService");
   const { blockTrackingService: blocks } = await import("./blockTrackingService");
+  const { depositQuarantineService: quarantine } = await import("./depositQuarantineService");
   const logger = await import("../utils/logger");
   const { reconcileExternalDeposits } = await import("../polling/alchemyPolling");
   const oldAppUrl = config.api.appUrl;
+  const oldConfirmations = process.env.CHAIN_11155111_DEPOSIT_CONFIRMATIONS;
+  process.env.CHAIN_11155111_DEPOSIT_CONFIRMATIONS = "1";
   config.api.appUrl = "https://app.example";
-  t.after(() => { config.api.appUrl = oldAppUrl; });
+  t.after(() => {
+    config.api.appUrl = oldAppUrl;
+    if (oldConfirmations === undefined) delete process.env.CHAIN_11155111_DEPOSIT_CONFIRMATIONS;
+    else process.env.CHAIN_11155111_DEPOSIT_CONFIRMATIONS = oldConfirmations;
+  });
   const router = "a".repeat(40), target = "b".repeat(40), output = "c".repeat(40), token = "0".repeat(40);
   const deposit = { externalChainId: 11155111, depositRouter: `0x${router}`, depositId: "4",
     externalSender: `0x${output}`, externalToken: `0x${token}`, externalTokenAmount: "100",
@@ -172,6 +179,14 @@ test("AUTO_ROUTE retries missing Cirrus metadata then submits a named-enum route
   const settled = t.mock.method(state, "markSettled", async () => undefined);
   const failed = t.mock.method(state, "markSettlementFailed", async () => undefined);
   t.mock.method(blocks, "getEffectiveLastProcessedBlock", async () => 15);
+  t.mock.method(blocks, "getEffectiveOnchainBlock", async () => 15);
+  t.mock.method(blocks, "recordScanProgress", async () => undefined);
+  t.mock.method(blocks, "getLastOnchainCursorUpdatedAt", async () => Date.now());
+  t.mock.method(quarantine, "listRawForRetry", async () => []);
+  t.mock.method(quarantine, "oldestUnresolvedRawBlock", async () => undefined);
+  t.mock.method(quarantine, "markRawTransactionReplayed", async () => undefined);
+  t.mock.method(quarantine, "markDepositReviewHandoff", async () => undefined);
+  t.mock.method(quarantine, "list", async () => []);
   t.mock.method(logger, "logError", async () => undefined);
   t.mock.method(attestation, "attestDepositSettlement", async () => undefined);
   t.mock.method(voucher, "mintVouchersForDeposits", async () => undefined);

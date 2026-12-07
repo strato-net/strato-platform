@@ -138,7 +138,7 @@ Release confirmation waits return HTTP 409 with `decision: "pending_confirmation
 - `DEPOSIT_SETTLEMENT_RETRY_GRACE_MS` - Time a verified deposit settlement may retry before terminal quarantine/review (defaults to `900000`)
 - `DEPOSIT_REVIEW_RECORD_RETRY_MS` - Minimum interval between STRATO review-recording attempts (defaults to `60000`; persisted reviews retry independently of log reconciliation)
 - `DEPOSIT_WEBHOOK_TOKEN` - Required in every environment for deposit webhook authentication
-- `DEPOSIT_OPERATIONS_TOKEN` - Required in every environment to confirm reviewed deposits through the operator endpoint
+- `DEPOSIT_OPERATIONS_TOKEN` - Required in every environment for reviewed-deposit and quarantine operations
 - `VOUCHER_CONTRACT_ADDRESS` - Voucher contract address (defaults to `0x000000000000000000000000000000000000100e`)
 - `STRATO_TOKEN_ADDRESS` - STRATO token counted toward fee capacity after FeeRouter activation
 - `TRANSACTION_APPROVER_EMAILS` - Comma-separated list of emails for transaction alerts
@@ -151,6 +151,8 @@ Release confirmation waits return HTTP 409 with `decision: "pending_confirmation
 Each chain poll reconciles STRATO pending reviews through Cirrus. Missing observations are reconstructed from external receipts and checked against the recorded identity, amounts, recipient and action. Recovered records remain in review; they are never automatically approved. Automatic and manual confirmation can perform the same reconstruction and still require current STRATO review status, a digest-bound AdminRegistry approval, custody verification and verifier attestations. Unavailable or inconsistent receipts are retried without approving the deposit.
 
 This does not recover old unrecorded reviews if an earlier service version already advanced the cursor beyond them. Preserve existing cache files during rollout; those cases need an explicit historical replay. A corrupt committed JSON file still fails closed and must be preserved for investigation before recovery. No additional database is required.
+
+`/health` reports local, on-chain, audit, and captured confirmed-head cursors for Native and EAB scanners. A completed scanner is unhealthy while catching up or while an unreconciled raw-log quarantine remains. Parsed deposits already handed to on-chain review do not count as scanner quarantine. Authenticated operators can list raw evidence with `GET /operations/reviews/quarantine` and append a reconciliation with `POST /operations/reviews/quarantine/:source/:id/reconcile` using bounded `actor` and `reason` fields. Reconciliation releases health and cursor clamping but preserves the evidence and its retry lifecycle.
 
 ### Processing blockers, retries, and operational emails
 

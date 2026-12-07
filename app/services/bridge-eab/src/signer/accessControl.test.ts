@@ -38,13 +38,17 @@ test("health is public while verifier operations require bearer authentication",
   assert.ok(health >= 0 && health < accessControl && accessControl < signing);
 });
 
-test("processing records are behind operations authentication and a read-only nginx route", () => {
+test("processing and quarantine operations are authenticated and method-limited by nginx", () => {
   const source = readFileSync(resolve(__dirname, "../../src/index.ts"), "utf8");
   const access = source.indexOf('app.use("/operations/reviews", serviceTokenAccessControl(process.env.DEPOSIT_OPERATIONS_TOKEN))');
   const read = source.indexOf('app.get("/operations/reviews/processing-issues"');
-  assert.ok(access >= 0 && read > access);
+  const quarantineRead = source.indexOf('app.get("/operations/reviews/quarantine"');
+  const quarantineReconcile = source.indexOf('app.post("/operations/reviews/quarantine/:source/:id/reconcile"');
+  assert.ok(access >= 0 && read > access && quarantineRead > access && quarantineReconcile > access);
   const nginx = readFileSync(resolve(__dirname, "../../nginx/nginx.tpl.conf"), "utf8");
   assert.match(nginx, /location = \/operations\/reviews\/processing-issues\s*\{\s*limit_except GET \{ deny all; \}/);
+  assert.match(nginx, /location = \/operations\/reviews\/quarantine\s*\{\s*limit_except GET \{ deny all; \}/);
+  assert.match(nginx, /location ~ \^\/operations\/reviews\/quarantine\/\(native\|eab\)\/\[\^\/\]\+\/reconcile\$\s*\{\s*limit_except POST \{ deny all; \}/);
   let status = 0;
   serviceTokenAccessControl(undefined)({} as any, { status: (value: number) => { status = value; return { json() {} }; } } as any, () => assert.fail("unconfigured auth cannot allow access"));
   assert.equal(status, 503);

@@ -380,14 +380,31 @@ export interface NativeQuarantinedLog {
 }
 
 export interface NativeRedemptionHealth {
+  localBlock: number;
+  onchainBlock: number | null;
   forwardBlock: number;
   confirmedHead: number | null;
   forwardLag: number | null;
+  caughtUp: boolean;
   forwardStalled: boolean;
   auditCursor: number;
   auditStalled: boolean;
   pendingCount: number;
   oldestPendingAgeMs: number | null;
+  quarantineCount: number;
+  oldestQuarantineAgeMs: number | null;
+}
+
+export interface EabScannerHealth {
+  localBlock: number;
+  onchainBlock: number | null;
+  confirmedHead: number | null;
+  forwardLag: number | null;
+  caughtUp: boolean;
+  forwardStalled: boolean;
+  auditCursor: number;
+  quarantineCount: number;
+  oldestQuarantineAgeMs: number | null;
 }
 
 export interface NativeVerificationRpc {

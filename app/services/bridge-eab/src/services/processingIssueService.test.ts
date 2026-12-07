@@ -237,6 +237,16 @@ test("policy changes alert immediately and governance review uses its existing n
   assert.equal(f.sent.length, 2);
 });
 
+test("unresolved quarantine alerts immediately because it has no separate review notification", async t => {
+  const f = await fixture(t);
+  await f.service.record(context(), issue("QUARANTINE_REVIEW", { operation: "reconcileNativeQuarantine" }));
+  await f.service.notify(f.send);
+  assert.equal(f.sent.length, 1);
+  await f.service.record(context("2"), issue("QUARANTINE_REVIEW", { operation: "reconcileNativeQuarantine" }));
+  await f.service.notify(f.send);
+  assert.equal(f.sent.length, 2, "a second quarantined log on the same chain and bridge alerts on its own");
+});
+
 test("retry delays are bounded and history pruning never drops active blockers", async t => {
   const f = await fixture(t);
   for (let i = 0; i < 15; i++) {

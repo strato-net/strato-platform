@@ -292,7 +292,7 @@ export interface BridgeReviewGovernance {
 
 export type ProcessingIssueCode = "MINT_CAPACITY" | "WITHDRAWAL_CAPACITY" | "FUNDING_REQUIRED" |
   "MANUAL_REVIEW" | "POLICY_RESTRICTED" | "DEPENDENCY_UNAVAILABLE" | "CONFIRMATIONS_PENDING" | "INDEXING_PENDING" |
-  "PAUSED" | "CONFIGURATION" | "UNKNOWN";
+  "PAUSED" | "CONFIGURATION" | "QUARANTINE_REVIEW" | "UNKNOWN";
 
 export interface ProcessingIssue {
   code: ProcessingIssueCode;

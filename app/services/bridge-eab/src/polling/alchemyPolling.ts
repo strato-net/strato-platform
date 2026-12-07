@@ -1,5 +1,6 @@
 import { processingIssueService, depositProcessingContext } from "../services/processingIssueService";
 import { healthMonitor } from "../utils/healthMonitor";
+import { processingIssue } from "../utils/processingIssues";
 import { reconcileRecordedDepositReviews } from "../services/depositRecoveryService";
 import {
   config,
@@ -37,6 +38,7 @@ import {
   ActionDepositArgs,
   ChainInfo,
   DepositArgs,
+  EabScannerHealth,
   NonEmptyArray,
   RouteDepositArgs,
 } from "../types";
@@ -243,6 +245,58 @@ const recordReviewOnce = async (
   }
 };
 
+export const syncEabQuarantineIssues = async (externalChainId?: number): Promise<void> => {
+  for (const record of await depositQuarantineService.list()) {
+    if (record.type !== "raw" ||
+        (externalChainId !== undefined && record.externalChainId !== externalChainId)) continue;
+    const context = {
+      source: "eab" as const,
+      chainId: String(record.externalChainId),
+      bridge: config.externalAssetBridge.address!,
+      reference: record.id,
+      stage: "deposit-quarantine",
+    };
+    const released = record.history.some(status => status.status === "replayed" || status.status === "reconciled");
+    if (released) await processingIssueService.resolve(context);
+    else if (await processingIssueService.due(context)) {
+      await processingIssueService.record(context, Object.assign(
+        new Error(`Quarantined external deposit log requires reconciliation: ${record.reason}`),
+        { issues: [processingIssue("QUARANTINE_REVIEW", { operation: "reconcileDepositQuarantine" })] },
+      ));
+    }
+  }
+};
+
+export const getEabScannerHealth = async (): Promise<Record<string, EabScannerHealth>> => {
+  const [health, auditCursors, quarantines] = await Promise.all([
+    blockTrackingService.getHealth(),
+    depositAuditCursor.getAll(),
+    depositQuarantineService.list(),
+  ]);
+  const raw = quarantines.filter(record => record.type === "raw");
+  const now = Date.now();
+  for (const chainId of new Set([
+    ...Object.keys(health).map(Number),
+    ...Object.keys(auditCursors).map(Number),
+    ...raw.map(record => record.externalChainId),
+  ])) {
+    const chain = String(chainId);
+    const unresolved = raw.filter(record => record.externalChainId === chainId &&
+      !record.history.some(status => status.status === "replayed" || status.status === "reconciled"));
+    health[chain] ||= {
+      localBlock: 0, onchainBlock: null, confirmedHead: null, forwardLag: null,
+      caughtUp: false, forwardStalled: false, auditCursor: 0,
+      quarantineCount: 0, oldestQuarantineAgeMs: null,
+    };
+    health[chain].auditCursor = auditCursors[chain] || 0;
+    health[chain].quarantineCount = unresolved.length;
+    health[chain].oldestQuarantineAgeMs = unresolved.length
+      ? Math.max(...unresolved.map(record => Math.max(0, now - record.firstSeenAt)))
+      : null;
+  }
+  return health;
+};
+
 const pollChainForDepositsUnlocked = async (chainInfo: ChainInfo) => {
   const externalChainId = chainInfo.externalChainId;
   let depositActivity = false;
@@ -298,6 +352,7 @@ const pollChainForDepositsUnlocked = async (chainInfo: ChainInfo) => {
     reviewRetryMs,
   ) || depositActivity;
   const currentBlock = await getCurrentBlockNumber(externalChainId);
+  const confirmedHead = Math.max(0, currentBlock - getDepositConfirmationPolicy(externalChainId));
   try {
     depositActivity = await auditDepositDiscovery(
       externalChainId, depositRouters, currentBlock, reviewRetryMs,
@@ -571,9 +626,12 @@ const pollChainForDepositsUnlocked = async (chainInfo: ChainInfo) => {
     scanTarget,
     oldestBlockedBlock,
   );
-  if (scanTarget > await blockTrackingService.getLastProcessedBlock(externalChainId)) {
-    await blockTrackingService.updateLastProcessedBlockLocally(externalChainId, scanTarget);
-  }
+  await blockTrackingService.recordScanProgress(
+    externalChainId,
+    scanTarget,
+    confirmedHead,
+    effectiveOnchainBlock,
+  );
   const heartbeatDue = Date.now() - await blockTrackingService.getLastOnchainCursorUpdatedAt(externalChainId) >=
     getBridgeCursorHeartbeatMs();
   if (shouldAdvanceEabCursor(cursorTarget, effectiveOnchainBlock, depositActivity, heartbeatDue)) {
@@ -584,6 +642,7 @@ const pollChainForDepositsUnlocked = async (chainInfo: ChainInfo) => {
     externalChainId,
     Math.max(0, cursorTarget - getDepositReconciliationDepth()),
   );
+  await syncEabQuarantineIssues(externalChainId);
 };
 
 const pollingChains = new Set<number>();
@@ -689,6 +748,7 @@ export const startMultiChainDepositPolling = () => {
     if (!healthMonitor.beginPoll("externalDeposits", interval)) return;
     try {
       const [chains, info] = await Promise.all([getEnabledChains(), getBridgeInfo()]);
+      await syncEabQuarantineIssues();
       if (!chains.size) return logInfo("AlchemyPolling", "No enabled chains");
       if (info?.withdrawalsPaused) logInfo("AlchemyPolling", "Withdrawals are paused");
       if (info?.depositsPaused) return logInfo("AlchemyPolling", "Deposits are paused");

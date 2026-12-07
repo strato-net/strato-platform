@@ -2,8 +2,9 @@ import { promises as fs } from 'fs';
 import path from 'path';
 import { randomUUID } from 'crypto';
 import { logInfo, logError } from '../utils/logger';
-import { config } from '../config';
+import { config, HEALTH_POLL_TIMEOUT_MS } from '../config';
 import { execute } from '../utils/stratoHelper';
+import { EabScannerHealth } from '../types';
 
 const BLOCK_TRACKING_FILE = 'lastProcessedBlocks.json';
 const DATA_DIR = path.join(process.cwd(), 'data');
@@ -13,6 +14,8 @@ interface BlockTrackingEntry {
   block: number;
   lastOnchainBlock?: number;
   lastOnchainCursorUpdatedAt?: number;
+  confirmedHead?: number;
+  forwardProgressAt?: number;
 }
 
 type BlockTrackingData = Record<string, BlockTrackingEntry>;
@@ -30,7 +33,7 @@ export class BlockTrackingService {
         const entry = typeof value === "number" ? { block: value } : value;
         if (!/^\d+$/.test(chainId) || !entry ||
             !Number.isSafeInteger(entry.block) || entry.block < 0 ||
-            [entry.lastOnchainBlock, entry.lastOnchainCursorUpdatedAt]
+            [entry.lastOnchainBlock, entry.lastOnchainCursorUpdatedAt, entry.confirmedHead, entry.forwardProgressAt]
               .some(item => item !== undefined && (!Number.isSafeInteger(item) || item < 0))) {
           throw new Error("Invalid block tracking journal");
         }
@@ -84,6 +87,54 @@ export class BlockTrackingService {
     });
     this.queue = run.catch(() => undefined);
     return run;
+  }
+
+  async recordScanProgress(
+    chainId: number,
+    blockNumber: number,
+    confirmedHead: number,
+    observedOnchainBlock: number,
+    now = Date.now(),
+  ): Promise<void> {
+    if (![chainId, blockNumber, confirmedHead, observedOnchainBlock, now].every(Number.isSafeInteger) ||
+        chainId <= 0 || [blockNumber, confirmedHead, observedOnchainBlock, now].some(value => value < 0)) {
+      throw new Error("Invalid EAB scan progress");
+    }
+    const run = this.queue.then(async () => {
+      const data = await this.loadBlockData();
+      const key = chainId.toString();
+      const previous = data[key];
+      data[key] = {
+        ...previous,
+        block: blockNumber,
+        confirmedHead,
+        lastOnchainBlock: Math.max(previous?.lastOnchainBlock || 0, observedOnchainBlock),
+        forwardProgressAt: !previous || blockNumber > previous.block ? now : previous.forwardProgressAt,
+      };
+      await this.saveBlockData(data);
+    });
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  async getHealth(): Promise<Record<string, EabScannerHealth>> {
+    await this.queue;
+    const now = Date.now();
+    return Object.fromEntries(Object.entries(await this.loadBlockData()).map(([chain, state]) => {
+      const lag = state.confirmedHead === undefined ? null : Math.max(0, state.confirmedHead - state.block);
+      return [chain, {
+        localBlock: state.block,
+        onchainBlock: state.lastOnchainBlock ?? null,
+        confirmedHead: state.confirmedHead ?? null,
+        forwardLag: lag,
+        caughtUp: lag === 0,
+        forwardStalled: lag !== null && lag > 0 && state.forwardProgressAt !== undefined &&
+          now - state.forwardProgressAt > HEALTH_POLL_TIMEOUT_MS,
+        auditCursor: 0,
+        quarantineCount: 0,
+        oldestQuarantineAgeMs: null,
+      }];
+    }));
   }
 
   async getEffectiveLastProcessedBlock(chainId: number, blockchainLastBlock: number): Promise<number> {

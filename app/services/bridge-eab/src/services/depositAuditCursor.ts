@@ -25,6 +25,11 @@ export class DepositAuditCursor {
     return (await this.load())[String(chainId)] || 0;
   }
 
+  async getAll(): Promise<Record<string, number>> {
+    await this.queue;
+    return this.load();
+  }
+
   async set(chainId: number, block: number): Promise<void> {
     if (!Number.isSafeInteger(chainId) || chainId <= 0 || !Number.isSafeInteger(block) || block < 0) {
       throw new Error("Invalid deposit audit cursor");

@@ -16,7 +16,8 @@ const groupKey = (record: ProcessingRecord) => JSON.stringify([record.context.so
     issue.details.account || record.context.account,
     ["DEPENDENCY_UNAVAILABLE", "FUNDING_REQUIRED"].includes(issue.code) ? "" : record.context.token,
     // Unknown failures have no proven common cause: keep them transaction-specific.
-    issue.code === "UNKNOWN" ? record.context.reference : ""]).sort()]);
+    // Each quarantined log needs its own decision, so it alerts on its own.
+    ["UNKNOWN", "QUARANTINE_REVIEW"].includes(issue.code) ? record.context.reference : ""]).sort()]);
 
 export class ProcessingIssueService {
   private queue: Promise<unknown> = Promise.resolve();

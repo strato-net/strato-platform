@@ -12,6 +12,7 @@ const messages: Record<ProcessingIssueCode, string> = {
   INDEXING_PENDING: "Waiting for settlement attestations to be indexed.",
   PAUSED: "Bridge or route processing is paused.",
   CONFIGURATION: "Bridge configuration or authorization evidence needs operator investigation.",
+  QUARANTINE_REVIEW: "A quarantined bridge log is unresolved; replay it or reconcile it through the quarantine operation.",
   UNKNOWN: "An unexpected processing failure needs operator investigation.",
 };
 
