@@ -614,6 +614,20 @@ export const recordNativeDepositBatch = async (
   }
 };
 
+export const advanceNativeRedemptionCursor = async (
+  externalChainId: number,
+  externalBridge: string,
+  lastProcessedBlock: number,
+): Promise<void> => {
+  if (!config.nativeBridge.address) throw new Error("Native bridge address not configured");
+  await execute({
+    contractName: "StratoNativeBridge",
+    contractAddress: config.nativeBridge.address,
+    method: "advanceRedemptionLastProcessedBlock",
+    args: { externalChainId, externalBridge, lastProcessedBlock },
+  });
+};
+
 export const confirmNativeDepositBatch = async (
   deposits: NonEmptyArray<ConfirmNativeDepositArgs>
 ) => {

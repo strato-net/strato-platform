@@ -274,6 +274,209 @@ contract Describe_StratoNativeBridge {
         require(nativeBridge.INSTANT_WITHDRAWAL_DELAY_SECONDS() == 1234, "Deprecated storage should remain writable");
     }
 
+    function it_owner_initializes_and_operator_advances_redemption_cursor() {
+        adminRegistry.castVoteOnIssue(
+            address(nativeBridge),
+            "setRedemptionLastProcessedBlock",
+            externalChainId,
+            externalBridge,
+            100
+        );
+        require(
+            nativeBridge.redemptionLastProcessedBlocks(externalChainId, externalBridge) == 100,
+            "Owner should initialize redemption cursor"
+        );
+
+        relayer.do(
+            nativeBridgeAddress,
+            "advanceRedemptionLastProcessedBlock",
+            externalChainId,
+            externalBridge,
+            150
+        );
+        require(
+            nativeBridge.redemptionLastProcessedBlocks(externalChainId, externalBridge) == 150,
+            "Bridge operator should advance redemption cursor"
+        );
+    }
+
+    function it_redemption_cursor_requires_owner_initialization() {
+        bool reverted = false;
+        try relayer.do(
+            nativeBridgeAddress,
+            "advanceRedemptionLastProcessedBlock",
+            externalChainId,
+            externalBridge,
+            100
+        ) {
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "Bridge operator should not initialize redemption cursor");
+
+        reverted = false;
+        try user1.do(
+            nativeBridgeAddress,
+            "setRedemptionLastProcessedBlock",
+            externalChainId,
+            externalBridge,
+            100
+        ) {
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "Non-owner should not initialize redemption cursor");
+    }
+
+    function it_redemption_cursor_rejects_operator_rollback_and_noop() {
+        adminRegistry.castVoteOnIssue(
+            address(nativeBridge),
+            "setRedemptionLastProcessedBlock",
+            externalChainId,
+            externalBridge,
+            100
+        );
+        relayer.do(
+            nativeBridgeAddress,
+            "advanceRedemptionLastProcessedBlock",
+            externalChainId,
+            externalBridge,
+            150
+        );
+
+        bool reverted = false;
+        try relayer.do(
+            nativeBridgeAddress,
+            "advanceRedemptionLastProcessedBlock",
+            externalChainId,
+            externalBridge,
+            100
+        ) {
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "Bridge operator should not lower redemption cursor");
+
+        reverted = false;
+        try relayer.do(
+            nativeBridgeAddress,
+            "advanceRedemptionLastProcessedBlock",
+            externalChainId,
+            externalBridge,
+            150
+        ) {
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "Bridge operator should not emit a no-op cursor update");
+    }
+
+    function it_owner_lowers_redemption_cursor_only_while_deposits_paused() {
+        adminRegistry.castVoteOnIssue(
+            address(nativeBridge),
+            "setRedemptionLastProcessedBlock",
+            externalChainId,
+            externalBridge,
+            150
+        );
+
+        bool reverted = false;
+        try adminRegistry.castVoteOnIssue(
+            address(nativeBridge),
+            "setRedemptionLastProcessedBlock",
+            externalChainId,
+            externalBridge,
+            100
+        ) {
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "Owner should not lower redemption cursor while deposits are open");
+
+        nativeBridge.setPause(true, false);
+        adminRegistry.castVoteOnIssue(
+            address(nativeBridge),
+            "setRedemptionLastProcessedBlock",
+            externalChainId,
+            externalBridge,
+            100
+        );
+        require(
+            nativeBridge.redemptionLastProcessedBlocks(externalChainId, externalBridge) == 100,
+            "Paused owner correction should lower redemption cursor"
+        );
+
+        reverted = false;
+        try adminRegistry.castVoteOnIssue(
+            address(nativeBridge),
+            "setRedemptionLastProcessedBlock",
+            externalChainId,
+            externalBridge,
+            200
+        ) {
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "Owner correction should not raise redemption cursor");
+    }
+
+    function it_operator_cannot_advance_redemption_cursor_while_deposits_paused() {
+        adminRegistry.castVoteOnIssue(
+            address(nativeBridge),
+            "setRedemptionLastProcessedBlock",
+            externalChainId,
+            externalBridge,
+            100
+        );
+        nativeBridge.setPause(true, false);
+
+        bool reverted = false;
+        try relayer.do(
+            nativeBridgeAddress,
+            "advanceRedemptionLastProcessedBlock",
+            externalChainId,
+            externalBridge,
+            150
+        ) {
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "Bridge operator should not advance redemption cursor while deposits are paused");
+        require(
+            nativeBridge.redemptionLastProcessedBlocks(externalChainId, externalBridge) == 100,
+            "Paused redemption cursor should remain unchanged"
+        );
+    }
+
+    function it_redemption_cursor_is_isolated_by_chain_and_bridge() {
+        address replacementBridge = address(0x4444);
+        adminRegistry.castVoteOnIssue(
+            address(nativeBridge),
+            "setRedemptionLastProcessedBlock",
+            externalChainId,
+            externalBridge,
+            100
+        );
+        adminRegistry.castVoteOnIssue(
+            address(nativeBridge),
+            "setRedemptionLastProcessedBlock",
+            externalChainId + 1,
+            externalBridge,
+            200
+        );
+        adminRegistry.castVoteOnIssue(
+            address(nativeBridge),
+            "setRedemptionLastProcessedBlock",
+            externalChainId,
+            replacementBridge,
+            300
+        );
+
+        require(nativeBridge.redemptionLastProcessedBlocks(externalChainId, externalBridge) == 100, "Primary cursor should remain isolated");
+        require(nativeBridge.redemptionLastProcessedBlocks(externalChainId + 1, externalBridge) == 200, "Chain cursor should remain isolated");
+        require(nativeBridge.redemptionLastProcessedBlocks(externalChainId, replacementBridge) == 300, "Bridge cursor should remain isolated");
+    }
+
     function it_owner_can_configure_token_bridge_directions_and_cap() {
         adminRegistry.castVoteOnIssue(address(nativeBridge), "setTokenBridgeConfig", nativeTokenAddress, true, true, 250e18);
 

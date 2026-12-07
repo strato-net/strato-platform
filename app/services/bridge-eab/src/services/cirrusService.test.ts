@@ -486,6 +486,37 @@ test("native redemption chains paginate disabled routes independently of EAB", a
   assert.deepEqual(calls.map(call => call.params.offset), [0, 2, 4, 6]);
 });
 
+test("native redemption cursor state is scoped by chain and representation bridge", async t => {
+  const { cirrus } = await import("../utils/api");
+  const { getNativeRedemptionCursorState, hasNativeRedemptionCursorRewind } = await import("./cirrusService");
+  let cursorEvent = { externalChainId: "8453", externalBridge: router,
+    previousBlock: "13000", newBlock: "12345" };
+  t.mock.method(cirrus, "get", async (path: string, { params }: any) => {
+    if (path === native) return [{ depositsPaused: true }];
+    if (path === "/event") {
+      assert.equal(params.event_name, "eq.NativeRedemptionLastProcessedBlockUpdated");
+      assert.equal(params["attributes->>externalChainId"], "eq.8453");
+      assert.equal(params["attributes->>externalBridge"], `eq.${router}`);
+      assert.equal(params.order, "id.desc");
+      return [{ attributes: cursorEvent }];
+    }
+    assert.equal(path, `${native}-redemptionLastProcessedBlocks`);
+    assert.equal(params.key, "eq.8453");
+    assert.equal(params.key2, `eq.${router}`);
+    return params.offset === 0 ? [{ value: "12345" }] : [];
+  });
+  assert.deepEqual(await getNativeRedemptionCursorState(8453, `0x${router}`), {
+    lastProcessedBlock: 12345,
+    depositsPaused: true,
+  });
+  assert.equal(await hasNativeRedemptionCursorRewind(8453, `0x${router}`, 12345), true);
+  cursorEvent = { ...cursorEvent, previousBlock: "100", newBlock: "80" };
+  assert.equal(await hasNativeRedemptionCursorRewind(8453, `0x${router}`, 80), true,
+    "multiple owner lowers do not need to start at the relayer's last observation");
+  cursorEvent = { ...cursorEvent, previousBlock: "80", newBlock: "100" };
+  assert.equal(await hasNativeRedemptionCursorRewind(8453, `0x${router}`, 100), false);
+});
+
 test("native redemption chain discovery rejects unsafe or malformed route chain IDs", async t => {
   const { cirrus } = await import("../utils/api");
   const { getNativeRedemptionChainIds } = await import("./cirrusService");

@@ -234,6 +234,72 @@ export const getNativeRedemptionChainIds = async (): Promise<number[]> => {
   }))];
 };
 
+export const getNativeRedemptionCursorState = async (
+  chainId: number,
+  bridge: string,
+): Promise<{ lastProcessedBlock: number; depositsPaused: boolean }> => {
+  if (!nativeBridgeAddress) throw new Error("Native bridge address is not configured");
+  const [cursorRows, bridgeResponse] = await Promise.all([
+    getPaginatedRows(`/${NATIVE_BRIDGE_URL}-redemptionLastProcessedBlocks`, {
+      params: {
+        address: `eq.${nativeBridgeAddress}`,
+        key: `eq.${chainId}`,
+        key2: `eq.${toCirrusAddress(bridge)}`,
+        select: "value",
+        order: "key.asc,key2.asc",
+      },
+    }),
+    cirrus.get<{ depositsPaused: boolean }[]>(`/${NATIVE_BRIDGE_URL}`, {
+      params: {
+        address: `eq.${nativeBridgeAddress}`,
+        select: "depositsPaused",
+        limit: 1,
+      },
+    }),
+  ]);
+  if (!Array.isArray(bridgeResponse) || bridgeResponse.length !== 1 ||
+      typeof bridgeResponse[0]?.depositsPaused !== "boolean") {
+    throw new Error("Unable to read native bridge deposit pause state");
+  }
+  const value = cursorRows[0]?.value;
+  const lastProcessedBlock = value === undefined ? 0 : Number(value);
+  if (!Number.isSafeInteger(lastProcessedBlock) || lastProcessedBlock < 0) {
+    throw new Error(`Invalid native redemption cursor for chain ${chainId}`);
+  }
+  return { lastProcessedBlock, depositsPaused: bridgeResponse[0].depositsPaused };
+};
+
+export const hasNativeRedemptionCursorRewind = async (
+  chainId: number,
+  bridge: string,
+  newBlock: number,
+): Promise<boolean> => {
+  if (!nativeBridgeAddress) throw new Error("Native bridge address is not configured");
+  const rows = await cirrus.get<{ attributes: Record<string, unknown> }[]>("/event", {
+    params: {
+      address: `eq.${nativeBridgeAddress}`,
+      event_name: "eq.NativeRedemptionLastProcessedBlockUpdated",
+      "attributes->>externalChainId": `eq.${chainId}`,
+      "attributes->>externalBridge": `eq.${toCirrusAddress(bridge)}`,
+      select: "id,attributes",
+      order: "id.desc",
+      limit: 1,
+    },
+  });
+  if (!Array.isArray(rows)) throw new Error("Invalid native redemption cursor event response");
+  if (!rows.length) return false;
+  const attributes = rows[0]?.attributes;
+  if (!attributes || typeof attributes !== "object") {
+    throw new Error("Invalid native redemption cursor event");
+  }
+  const previous = String(attributes.previousBlock);
+  const current = String(attributes.newBlock);
+  if (!/^\d+$/.test(previous) || !/^\d+$/.test(current)) {
+    throw new Error("Invalid native redemption cursor event blocks");
+  }
+  return BigInt(current) < BigInt(previous) && BigInt(current) === BigInt(newBlock);
+};
+
 export const getExternalWithdrawalsByStatus = async (
   status: string,
 ): Promise<WithdrawalInfo[]> => {

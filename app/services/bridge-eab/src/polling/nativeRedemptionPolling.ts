@@ -1,8 +1,8 @@
 import { processingIssueService } from "../services/processingIssueService";
-import { config, getNativeRepresentationBridgeAddress, getDepositConfirmationPolicy, NATIVE_REDEMPTION_EVENT_SIGNATURE, NATIVE_ROUTED_REDEMPTION_EVENT_SIGNATURE, NATIVE_SCAN_WINDOW_BLOCKS, getDepositReconciliationDepth } from "../config";
+import { config, getNativeRepresentationBridgeAddress, getNativeRepresentationBridgeDeploymentBlock, getBridgeCursorHeartbeatMs, getNativeScanMaxWindowsPerPoll, getDepositConfirmationPolicy, NATIVE_REDEMPTION_EVENT_SIGNATURE, NATIVE_ROUTED_REDEMPTION_EVENT_SIGNATURE, NATIVE_SCAN_WINDOW_BLOCKS, getDepositReconciliationDepth } from "../config";
 import { getFinalizedBlockNumber, getVerificationBlockNumber, getVerifiedNativeLogs, getVerifiedBlockHash, isChainConfigured } from "../services/rpcService";
-import { getNativeRedemptionChainIds, getRecordedNativeRedemptions } from "../services/cirrusService";
-import { recordNativeDepositBatch } from "../services/bridgeService";
+import { getNativeRedemptionChainIds, getNativeRedemptionCursorState, getRecordedNativeRedemptions, hasNativeRedemptionCursorRewind } from "../services/cirrusService";
+import { advanceNativeRedemptionCursor, recordNativeDepositBatch } from "../services/bridgeService";
 import { nativeBlockTrackingService } from "../services/nativeBlockTrackingService";
 import { NativeDepositInfo, NativePendingRedemption, NativeScanCheckpoint } from "../types";
 import { logError, logInfo } from "../utils/logger";
@@ -19,32 +19,56 @@ export const pollChainNativeRedemptions = async (chainId: number) => {
   }
   if (!isChainConfigured(chainId)) throw new Error(`RPC is not configured for native redemption chain ${chainId}`);
   const bridge = ensureHexPrefix(configuredBridge).toLowerCase();
+  const deploymentBlock = getNativeRepresentationBridgeDeploymentBlock(chainId);
   const depth = getDepositReconciliationDepth();
   if (!Number.isSafeInteger(depth) || depth < 1 || depth >= NATIVE_SCAN_WINDOW_BLOCKS) throw new Error("Invalid native scan overlap");
-  const [verificationHead, finalizedHead] = await Promise.all([
+  const [verificationHead, finalizedHead, cursorState, saved] = await Promise.all([
     getVerificationBlockNumber(chainId),
     getFinalizedBlockNumber(chainId),
+    getNativeRedemptionCursorState(chainId, bridge),
+    nativeBlockTrackingService.getCheckpoint(chainId),
   ]);
   const head = Math.max(0, Math.min(
     verificationHead - getDepositConfirmationPolicy(chainId),
     finalizedHead,
   ));
-  const saved = await nativeBlockTrackingService.getCheckpoint(chainId);
-  if (saved.block > head) {
+  if (cursorState.lastProcessedBlock === 0) {
+    throw new Error(`Native redemption cursor is not initialized for chain ${chainId}`);
+  }
+  if (cursorState.lastProcessedBlock < deploymentBlock) {
+    throw new Error(`Native redemption cursor ${cursorState.lastProcessedBlock} is before deployment block ${deploymentBlock} for chain ${chainId}`);
+  }
+  const observed = saved.lastObservedOnchainBlock;
+  const lowerCursor = observed !== undefined && cursorState.lastProcessedBlock < observed;
+  const eventBackedRewind = lowerCursor && !cursorState.depositsPaused &&
+    await hasNativeRedemptionCursorRewind(chainId, bridge, cursorState.lastProcessedBlock);
+  const ownerRewind = lowerCursor && (cursorState.depositsPaused || eventBackedRewind);
+  const staleLowerRead = lowerCursor && !ownerRewind;
+  const onchainBlock = staleLowerRead ? observed : cursorState.lastProcessedBlock;
+  if (onchainBlock > head) {
+    throw new Error(`Native redemption cursor ${onchainBlock} is ahead of confirmed head ${head} for chain ${chainId}`);
+  }
+  const bridgeChanged = !!saved.bridge && saved.bridge !== bridge;
+  const localAhead = saved.block > head;
+  if (localAhead && !ownerRewind) {
     throw new Error(`Native checkpoint ${saved.block} is ahead of confirmed head ${head} for chain ${chainId}`);
   }
-  const reset = (saved.bridge && saved.bridge !== bridge) ||
-    (saved.hash && await getVerifiedBlockHash(chainId, saved.block) !== saved.hash);
-  // A checkpoint mismatch can be deeper than the overlap: replay from genesis.
-  const state = reset ? { block: 0, reconciliationBlock: 0 } : saved;
+  const localHashMismatch = !ownerRewind && !bridgeChanged && saved.hash && saved.block >= deploymentBlock &&
+    saved.block <= head && await getVerifiedBlockHash(chainId, saved.block) !== saved.hash;
+  const reset = ownerRewind || bridgeChanged || !!localHashMismatch || saved.block < deploymentBlock;
+  const stateBlock = reset ? onchainBlock : Math.max(saved.block, onchainBlock);
+  const stateAuditBlock = reset || saved.reconciliationBlock < deploymentBlock ||
+    saved.reconciliationBlock > stateBlock ? deploymentBlock : saved.reconciliationBlock;
   const identity = (pending: NativePendingRedemption) =>
     `${pending.deposit.externalBridge.toLowerCase()}:${pending.deposit.externalRedemptionId}`;
   const now = Date.now();
   const pending = new Map((saved.pendingRedemptions || []).map(entry => [identity(entry), {
     ...entry, observedAt: entry.observedAt ?? now,
   }]));
-  let checkpoint: NativeScanCheckpoint = { ...saved, ...state, confirmedHead: head,
-    hash: reset ? undefined : saved.hash, bridge,
+  let checkpoint: NativeScanCheckpoint = { ...saved, block: stateBlock,
+    reconciliationBlock: stateAuditBlock, confirmedHead: head,
+    hash: reset || stateBlock !== saved.block ? undefined : saved.hash, bridge,
+    lastObservedOnchainBlock: staleLowerRead ? observed : cursorState.lastProcessedBlock,
     forwardProgressAt: saved.forwardProgressAt ?? now, auditProgressAt: saved.auditProgressAt ?? now };
   const failures: unknown[] = [];
   const commit = async (progress: Partial<NativeScanCheckpoint>) => {
@@ -52,8 +76,6 @@ export const pollChainNativeRedemptions = async (chainId: number) => {
     await nativeBlockTrackingService.saveCheckpoint(chainId, next);
     checkpoint = next;
   };
-  const from = Math.max(0, state.block - depth + 1);
-  const to = Math.min(head, from + NATIVE_SCAN_WINDOW_BLOCKS - 1);
   const scan = async (start: number, end: number) => {
     const before = await getVerifiedBlockHash(chainId, end);
     const logs = await getVerifiedNativeLogs(chainId, start, end, bridge,
@@ -91,23 +113,32 @@ export const pollChainNativeRedemptions = async (chainId: number) => {
     finally { healthMonitor.finishPoll(check); }
   };
   if (!config.nativeBridge.address) throw new Error("Native bridge address not configured");
-  let forward: Awaited<ReturnType<typeof scan>> | undefined;
+  const forwardWindows: { from: number; to: number; result: Awaited<ReturnType<typeof scan>> }[] = [];
   await runScan("nativeRedemptionForward", async () => {
-    const result = await scan(from, to);
-    retain(result.redemptions);
-    await commit({ block: to, hash: result.hash, bridge,
-      forwardProgressAt: to !== checkpoint.block || result.hash !== checkpoint.hash ? now : checkpoint.forwardProgressAt });
-    forward = result;
+    for (let window = 0; window < getNativeScanMaxWindowsPerPoll(); window++) {
+      const from = Math.max(deploymentBlock, checkpoint.block - depth + 1);
+      const to = Math.min(head, from + NATIVE_SCAN_WINDOW_BLOCKS - 1);
+      const result = await scan(from, to);
+      retain(result.redemptions);
+      const advanced = to !== checkpoint.block || result.hash !== checkpoint.hash;
+      await commit({ block: to, hash: result.hash, bridge,
+        forwardProgressAt: advanced ? now : checkpoint.forwardProgressAt });
+      forwardWindows.push({ from, to, result });
+      if (to >= head) break;
+    }
   });
   // Independently sweep old history so omissions outside the overlap remain recoverable.
-  const auditFrom = checkpoint.reconciliationBlock > checkpoint.block ? 0 : checkpoint.reconciliationBlock;
+  const auditFrom = checkpoint.reconciliationBlock > checkpoint.block ?
+    deploymentBlock : Math.max(deploymentBlock, checkpoint.reconciliationBlock);
   const auditTo = Math.min(checkpoint.block, auditFrom + NATIVE_SCAN_WINDOW_BLOCKS - 1);
   await runScan("nativeRedemptionAudit", async () => {
-    const result = forward && auditFrom >= from && auditTo <= to ? forward : await scan(auditFrom, auditTo);
+    const covered = forwardWindows.find(window => auditFrom >= window.from && auditTo <= window.to);
+    const result = covered?.result || await scan(auditFrom, auditTo);
     retain(result.redemptions);
-    await commit({ reconciliationBlock: auditTo >= checkpoint.block ? 0 : auditTo + 1, auditProgressAt: now });
+    await commit({ reconciliationBlock: auditTo >= checkpoint.block ? deploymentBlock : auditTo + 1, auditProgressAt: now });
   });
   let pendingChanged = false;
+  let processedRedemption = false;
   for (const externalBridge of new Set([...pending.values()].map(entry => entry.deposit.externalBridge))) {
     const entries = [...pending.values()].filter(entry => entry.deposit.externalBridge === externalBridge);
     let known: NativeDepositInfo[];
@@ -118,6 +149,7 @@ export const pollChainNativeRedemptions = async (chainId: number) => {
       const context = { source: "native" as const, chainId: String(chainId), bridge: config.nativeBridge.address,
         reference: `${deposit.externalBridge}:${deposit.externalRedemptionId}`, stage: "deposit-recording", token: deposit.representationToken };
       const existing = known.find(d => String(d.externalRedemptionId) === String(deposit.externalRedemptionId));
+      let newlyRecorded = false;
       const recorded = await processingIssueService.run(context, async () => {
         if (entry.block > head || await getVerifiedBlockHash(chainId, entry.block) !== entry.blockHash) {
           throw new Error("Native pending redemption is not confirmed canonical evidence");
@@ -128,12 +160,32 @@ export const pollChainNativeRedemptions = async (chainId: number) => {
           return;
         }
         await recordNativeDepositBatch([deposit]);
+        newlyRecorded = true;
       }, !!existing);
-      if (recorded) { pending.delete(identity(entry)); pendingChanged = true; }
+      if (recorded) {
+        pending.delete(identity(entry));
+        pendingChanged = true;
+        processedRedemption ||= newlyRecorded;
+      }
     }
   }
   try { if (pendingChanged) await commit({}); }
   catch (error) { failures.push(error); }
+  if (!failures.length && !cursorState.depositsPaused) {
+    const earliestPendingBlock = [...pending.values()].reduce(
+      (earliest, entry) => Math.min(earliest, entry.block),
+      Number.POSITIVE_INFINITY,
+    );
+    const safeTarget = Math.min(checkpoint.block,
+      Number.isFinite(earliestPendingBlock) ? earliestPendingBlock - 1 : checkpoint.block);
+    const heartbeatDue = now - (checkpoint.lastOnchainCursorUpdatedAt || 0) >= getBridgeCursorHeartbeatMs();
+    if (safeTarget > onchainBlock && (processedRedemption || heartbeatDue)) {
+      try {
+        await advanceNativeRedemptionCursor(chainId, bridge, safeTarget);
+        await commit({ lastObservedOnchainBlock: safeTarget, lastOnchainCursorUpdatedAt: now });
+      } catch (error) { failures.push(error); }
+    }
+  }
   if (failures.length) throw failures[0];
 };
 

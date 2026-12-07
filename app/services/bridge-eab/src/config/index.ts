@@ -224,6 +224,29 @@ export const getNativeRepresentationBridgeAddress = (
   return process.env[`CHAIN_${chainIdStr}_NATIVE_REPRESENTATION_BRIDGE_ADDRESS`];
 };
 
+export const getNativeRepresentationBridgeDeploymentBlock = (
+  chainId: number | bigint,
+): number => {
+  const value =
+    process.env[`CHAIN_${chainId}_NATIVE_REPRESENTATION_BRIDGE_DEPLOYMENT_BLOCK`] ||
+    process.env.NATIVE_REPRESENTATION_BRIDGE_DEPLOYMENT_BLOCK;
+  const block = Number(value);
+  if (!Number.isSafeInteger(block) || block <= 0) {
+    throw new Error(`Invalid native representation bridge deployment block for chain ${chainId}`);
+  }
+  return block;
+};
+
+export const getBridgeCursorHeartbeatMs = (): number => {
+  const heartbeat = Number(process.env.BRIDGE_CURSOR_HEARTBEAT_MS || 60 * 60_000);
+  if (!Number.isSafeInteger(heartbeat) || heartbeat <= 0) {
+    throw new Error("BRIDGE_CURSOR_HEARTBEAT_MS must be a positive integer");
+  }
+  return heartbeat;
+};
+
+export const getNativeScanMaxWindowsPerPoll = (): number => 30;
+
 export const getExternalBridgeVerifierUrls = (
   chainId: number | bigint,
 ): string[] =>

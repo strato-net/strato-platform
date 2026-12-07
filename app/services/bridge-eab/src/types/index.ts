@@ -339,6 +339,8 @@ export interface NativeScanCheckpoint {
   hash?: string;
   reconciliationBlock: number;
   bridge?: string;
+  lastObservedOnchainBlock?: number;
+  lastOnchainCursorUpdatedAt?: number;
   pendingRedemptions?: NativePendingRedemption[];
   confirmedHead?: number;
   forwardProgressAt?: number;

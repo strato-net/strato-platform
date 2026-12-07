@@ -234,6 +234,13 @@ contract record StratoNativeBridge is Ownable {
     // cancellation refunds return a user's own escrow and are not limited.
     mapping(address => NativeUnlockPolicy) public record unlockPolicies;
     event UnlockPolicyUpdated(address stratoToken, uint256 capacity, uint256 refillRate);
+    mapping(uint256 => mapping(address => uint256)) public record redemptionLastProcessedBlocks;
+    event NativeRedemptionLastProcessedBlockUpdated(
+        uint256 externalChainId,
+        address externalBridge,
+        uint256 previousBlock,
+        uint256 newBlock
+    );
 
     function setUnlockPolicy(address stratoToken, uint256 capacity, uint256 refillRate) external onlyOwner {
         require(stratoToken != address(0) && capacity > 0 && refillRate > 0 && refillRate <= capacity, "SNB: invalid unlock policy");
@@ -242,6 +249,51 @@ contract record StratoNativeBridge is Ownable {
         policy.capacity = capacity;
         policy.refillRate = refillRate;
         emit UnlockPolicyUpdated(stratoToken, capacity, refillRate);
+    }
+
+    function setRedemptionLastProcessedBlock(
+        uint256 externalChainId,
+        address externalBridge,
+        uint256 lastProcessedBlock
+    ) external onlyOwner {
+        require(externalChainId > 0, "SNB: invalid external chain id");
+        require(externalBridge != address(0), "SNB: invalid external bridge");
+        require(lastProcessedBlock > 0, "SNB: invalid processed block");
+
+        uint256 previousBlock = redemptionLastProcessedBlocks[externalChainId][externalBridge];
+        if (previousBlock > 0) {
+            require(depositsPaused, "SNB: deposits not paused");
+            require(lastProcessedBlock < previousBlock, "SNB: cursor not lowered");
+        }
+
+        redemptionLastProcessedBlocks[externalChainId][externalBridge] = lastProcessedBlock;
+        emit NativeRedemptionLastProcessedBlockUpdated(
+            externalChainId,
+            externalBridge,
+            previousBlock,
+            lastProcessedBlock
+        );
+    }
+
+    function advanceRedemptionLastProcessedBlock(
+        uint256 externalChainId,
+        address externalBridge,
+        uint256 lastProcessedBlock
+    ) external onlyBridgeOperator whenDepositsOpen {
+        require(externalChainId > 0, "SNB: invalid external chain id");
+        require(externalBridge != address(0), "SNB: invalid external bridge");
+
+        uint256 previousBlock = redemptionLastProcessedBlocks[externalChainId][externalBridge];
+        require(previousBlock > 0, "SNB: cursor not initialized");
+        require(lastProcessedBlock > previousBlock, "SNB: cursor not advanced");
+
+        redemptionLastProcessedBlocks[externalChainId][externalBridge] = lastProcessedBlock;
+        emit NativeRedemptionLastProcessedBlockUpdated(
+            externalChainId,
+            externalBridge,
+            previousBlock,
+            lastProcessedBlock
+        );
     }
 
     function _refillUnlockBucket(NativeUnlockPolicy policy) internal {

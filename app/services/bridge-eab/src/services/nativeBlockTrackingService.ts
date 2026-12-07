@@ -19,7 +19,8 @@ export class NativeBlockTrackingService {
       if (!/^\d+$/.test(chain) || !state || ![state.block, state.reconciliationBlock].every(n => Number.isSafeInteger(n) && n >= 0) ||
           (state.hash !== undefined && !/^0x[0-9a-f]{64}$/i.test(state.hash)) ||
           (state.bridge !== undefined && !/^0x[0-9a-f]{40}$/i.test(state.bridge))) throw new Error("Invalid native scan journal");
-      if ([state.confirmedHead, state.forwardProgressAt, state.auditProgressAt]
+      if ([state.lastObservedOnchainBlock, state.lastOnchainCursorUpdatedAt,
+        state.confirmedHead, state.forwardProgressAt, state.auditProgressAt]
           .some(value => value !== undefined && (!Number.isSafeInteger(value) || value < 0))) throw new Error("Invalid native scan progress");
       if (state.pendingRedemptions !== undefined) {
         if (!Array.isArray(state.pendingRedemptions)) throw new Error("Invalid native pending redemptions");
