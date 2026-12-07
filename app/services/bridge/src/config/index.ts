@@ -1,8 +1,8 @@
 import { id } from "ethers";
+import { resolveVoucherConfig } from "../services/voucherPolicy";
 
 // Constants
 export const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
-export const STRATO_DECIMALS = 18;
 export const WAD = 10n ** 18n;
 
 export const ERC20_ABI = [
@@ -72,7 +72,10 @@ const config = {
     contractAddress:
       process.env.VOUCHER_CONTRACT_ADDRESS ||
       "000000000000000000000000000000000000100e",
-    mintCount: 25,
+    ...resolveVoucherConfig(
+      process.env.VOUCHER_MINT_COUNT,
+      process.env.VOUCHER_MIN_DEPOSIT_USD,
+    ),
   },
   polling: {
     bridgeInInterval: 1 * 60 * 1000, // 5 minutes (was 100 seconds)
