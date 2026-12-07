@@ -55,9 +55,9 @@ import ProtectedRoute from "./components/ProtectedRoute";
 import GuestAccessibleRoute from "./components/GuestAccessibleRoute";
 import {
   coinbaseWallet,
-  metaMaskWallet,
   walletConnectWallet,
 } from "@rainbow-me/rainbowkit/wallets";
+import { metaMaskWallet } from "@/lib/metaMaskWallet";
 import { stratoWallet } from "@/lib/stratoWallet";
 import { initStratoChain, getStratoChain } from "@/lib/stratoChain";
 import AdminRoute from "./components/AdminRoute";
