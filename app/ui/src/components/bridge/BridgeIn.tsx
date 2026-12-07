@@ -66,7 +66,7 @@ import type { WalletTxProgressEvent } from "@/lib/axios";
 import { isTxPending, isTxSubmitted } from "@/utils/transactionStatus";
 import { captureApi } from "@/lib/analytics";
 import { requestWalletConnection } from "@/lib/auth";
-import { isAccountNotPermittedOnNetwork, isRemoteMetaMask } from "@/lib/utils";
+import { isAccountNotPermittedOnNetwork, isMetaMaskConnector, isRemoteMetaMask } from "@/lib/utils";
 
 /** Step 3 card APY row: fixed slot so cards match height with/without APY and vs skeleton */
 const STEP3_APY_ROW_CLASS = "mt-0.5 flex min-h-[18px] items-center";
@@ -1404,7 +1404,7 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
     } catch (error: unknown) {
       const gasChain = await resolveViemChain(currentNetwork.chainId).catch(() => null);
       const bridgeError = normalizeError(error, gasChain?.nativeCurrency.symbol);
-      const accountNotPermitted = connector?.id === "metaMaskSDK" && isAccountNotPermittedOnNetwork(error);
+      const accountNotPermitted = isMetaMaskConnector(connector) && isAccountNotPermittedOnNetwork(error);
       if (accountNotPermitted) {
         bridgeError.userMessage = `MetaMask has not allowed this account on ${selectedNetwork} yet. Re-approve the connection and your deposit will be sent again.`;
       }
@@ -1425,7 +1425,7 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
         .then((list) => (list as { parentCapability?: string; caveats?: { value?: unknown }[] }[])
           .map((p) => `${p.parentCapability}=${JSON.stringify(p.caveats?.map((c) => c.value))}`).join(" ; "))
         .catch((e: { code?: unknown; message?: string }) => `failed ${e?.code} ${e?.message}`);
-      const rawError = `[wallet] ${walletLog.join(" ;; ") || "no refused request recorded"} [permissions] ${permitted} [debug] ${rawParts.join(" <- ")} [walletChain=${walletChain} connectorChain=${connectorChain} pageChain=${chainId} expected=${expectedChainId} connector=${connector?.id} from=${externalSenderHex}]`
+      const rawError = `[wallet] ${walletLog.join(" ;; ") || "no refused request recorded"} [permissions] ${permitted} [debug] ${rawParts.join(" <- ")} [walletChain=${walletChain} connectorChain=${connectorChain} pageChain=${chainId} expected=${expectedChainId} connector=${connector?.id}/${connector?.type} from=${externalSenderHex}]`
         .replace(/(\S{28})/g, "$1 ");
       if (live()) {
         setCurrentStep("error");

@@ -44,12 +44,18 @@ export function formatNumberForMobile(numStr: string): string {
   }
 }
 
+// wagmi's MetaMask connector. Match on `type`, not `id`: the copy RainbowKit
+// connects with carries RainbowKit's wallet id ("metaMask"), while the one
+// wagmi reconnects with after a reload keeps its own ("metaMaskSDK").
+export const isMetaMaskConnector = (connector?: { type?: string } | null): boolean =>
+  connector?.type === "metaMask";
+
 // True when MetaMask is connected as a separate app that the page has to bring
 // to the front (a phone browser with no MetaMask inside it). The handling keyed
 // on this is enabled for MetaMask only; if another wallet shows the same failure
 // (a wallet prompt that never appears), consider enabling it for that wallet too.
-export const isRemoteMetaMask = (connector?: { id?: string } | null): boolean =>
-  connector?.id === "metaMaskSDK" &&
+export const isRemoteMetaMask = (connector?: { type?: string } | null): boolean =>
+  isMetaMaskConnector(connector) &&
   !(window as { ethereum?: { isMetaMask?: boolean } }).ethereum?.isMetaMask;
 
 // True when the wallet refused a request because the connected account is not
