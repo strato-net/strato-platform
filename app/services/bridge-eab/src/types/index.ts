@@ -342,6 +342,7 @@ export interface NativeScanCheckpoint {
   lastObservedOnchainBlock?: number;
   lastOnchainCursorUpdatedAt?: number;
   pendingRedemptions?: NativePendingRedemption[];
+  quarantinedLogs?: NativeQuarantinedLog[];
   confirmedHead?: number;
   forwardProgressAt?: number;
   auditProgressAt?: number;
@@ -352,6 +353,30 @@ export interface NativePendingRedemption {
   block: number;
   blockHash: string;
   observedAt?: number;
+}
+
+export interface NativeRawRedemptionLog {
+  address: string;
+  blockHash: string;
+  blockNumber: string;
+  transactionHash: string;
+  logIndex: string;
+  topics: string[];
+  data: string;
+}
+
+export type NativeQuarantineStatus =
+  | { id: string; status: "quarantined"; at: number; reason: string }
+  | { id: string; status: "reconciled"; at: number; actor: string; reason: string }
+  | { id: string; status: "replayed"; at: number };
+
+export interface NativeQuarantinedLog {
+  id: string;
+  block: number;
+  firstSeenAt: number;
+  reason: string;
+  log: NativeRawRedemptionLog;
+  history: NativeQuarantineStatus[];
 }
 
 export interface NativeRedemptionHealth {

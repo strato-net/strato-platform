@@ -42,6 +42,7 @@ const log = (routed: boolean, id = 1) => ({
   ...iface.encodeEventLog(iface.getEvent(routed ? "RedemptionRequestedWithRoute" : "RedemptionRequested")!,
     [address("1"), 100, address("2"), address("3"), id, ...(routed ? [address("4"), 95] : [])]),
   address: address("5"), transactionHash: `0x${"6".repeat(64)}`,
+  logIndex: `0x${id.toString(16)}`,
 });
 
 test("native mint recovery shrinks capped log ranges without skipping matching mints", async t => {
@@ -791,6 +792,99 @@ test("native rediscovery of an existing redemption waits for the heartbeat", asy
   assert.equal(nativeCursorAdvances.length, 0);
 });
 
+test("native malformed logs are durable, clamp only the on-chain cursor, and remain retryable after reconciliation", async t => {
+  const rpc = await import("./rpcService");
+  const cirrus = await import("./cirrusService");
+  const bridge = await import("./bridgeService");
+  const { nativeBlockTrackingService: cursor } = await import("./nativeBlockTrackingService");
+  const { pollChainNativeRedemptions } = await import("../polling/nativeRedemptionPolling");
+  const hash = "0x" + "a".repeat(64);
+  const malformed = { ...log(false, 1), blockNumber: "0x64", blockHash: hash, data: "0x" };
+  const valid = { ...log(false, 2), blockNumber: "0xc8", blockHash: hash };
+  nativeCursorState = { lastProcessedBlock: 1, depositsPaused: false };
+  process.env.CHAIN_1_NATIVE_REPRESENTATION_BRIDGE_ADDRESS = address("5");
+  process.env.CHAIN_1_DEPOSIT_CONFIRMATIONS = "12";
+  process.env.BRIDGE_CURSOR_HEARTBEAT_MS = "1";
+  t.mock.method(rpc, "isChainConfigured", () => true);
+  t.mock.method(rpc, "getVerificationBlockNumber", async () => 3012);
+  t.mock.method(rpc, "getFinalizedBlockNumber", async () => 3000);
+  t.mock.method(rpc, "getVerifiedBlockHash", async () => hash);
+  t.mock.method(rpc, "getVerifiedNativeLogs", async (_chain, from, to) =>
+    [malformed, valid].filter(entry => Number(BigInt(entry.blockNumber)) >= from && Number(BigInt(entry.blockNumber)) <= to));
+  const known: any[] = [];
+  const writeOrder: string[] = [];
+  t.mock.method(cirrus, "getRecordedNativeRedemptions", async () => known);
+  t.mock.method(bridge, "recordNativeDepositBatch", async entries => { known.push(entries[0]); });
+  t.mock.method(bridge, "advanceNativeRedemptionCursor", async (chainId, externalBridge, block) => {
+    writeOrder.push(`advance:${block}`);
+    nativeCursorAdvances.push({ chainId, bridge: externalBridge, block });
+    nativeCursorState.lastProcessedBlock = block;
+  });
+  let state: import("../types").NativeScanCheckpoint = { block: 1, reconciliationBlock: 1 };
+  t.mock.method(cursor, "getCheckpoint", async () => state);
+  t.mock.method(cursor, "saveCheckpoint", async (_chain, next) => {
+    writeOrder.push(`save:${next.quarantinedLogs?.length || 0}`);
+    state = next;
+  });
+
+  await pollChainNativeRedemptions(1);
+  assert.equal(state.block, 2000, "local discovery continues beyond malformed evidence");
+  assert.equal(state.quarantinedLogs?.length, 1);
+  assert.deepEqual(known.map(entry => entry.externalRedemptionId), ["2"]);
+  assert.equal(nativeCursorAdvances.at(-1)?.block, 99, "unresolved raw evidence clamps the on-chain cursor");
+  assert.ok(writeOrder.indexOf("save:1") < writeOrder.indexOf("advance:99"),
+    "quarantine and local progress are durable before the on-chain cursor");
+
+  state.quarantinedLogs![0].history.push({
+    id: "reconciliation", status: "reconciled", at: Date.now(), actor: "operator", reason: "not a redemption",
+  });
+  state.lastOnchainCursorUpdatedAt = 0;
+  await pollChainNativeRedemptions(1);
+  assert.equal(nativeCursorAdvances.at(-1)?.block, 3000, "reconciliation releases only the cursor clamp");
+  assert.equal(state.quarantinedLogs?.[0].history.some(status => status.status === "replayed"), false,
+    "reconciled malformed evidence remains available for retry");
+});
+
+test("native quarantine replay survives restart and records newly supported evidence", async t => {
+  const rpc = await import("./rpcService");
+  const cirrus = await import("./cirrusService");
+  const bridge = await import("./bridgeService");
+  const { nativeBlockTrackingService: cursor } = await import("./nativeBlockTrackingService");
+  const { pollChainNativeRedemptions } = await import("../polling/nativeRedemptionPolling");
+  const hash = "0x" + "a".repeat(64);
+  const evidence = { ...log(false, 7), blockNumber: "0x64", blockHash: hash };
+  const raw = {
+    address: evidence.address, blockHash: hash, blockNumber: evidence.blockNumber,
+    transactionHash: evidence.transactionHash, logIndex: evidence.logIndex,
+    topics: evidence.topics, data: evidence.data,
+  };
+  nativeCursorState = { lastProcessedBlock: 1, depositsPaused: false };
+  process.env.CHAIN_1_NATIVE_REPRESENTATION_BRIDGE_ADDRESS = address("5");
+  process.env.CHAIN_1_DEPOSIT_CONFIRMATIONS = "12";
+  t.mock.method(rpc, "isChainConfigured", () => true);
+  t.mock.method(rpc, "getVerificationBlockNumber", async () => 3012);
+  t.mock.method(rpc, "getFinalizedBlockNumber", async () => 3000);
+  t.mock.method(rpc, "getVerifiedBlockHash", async () => hash);
+  t.mock.method(rpc, "getVerifiedNativeLogs", async () => []);
+  t.mock.method(cirrus, "getRecordedNativeRedemptions", async () => []);
+  const recorded = t.mock.method(bridge, "recordNativeDepositBatch", async () => undefined);
+  t.mock.method(bridge, "advanceNativeRedemptionCursor", async () => undefined);
+  let state: import("../types").NativeScanCheckpoint = {
+    block: 3000, hash, reconciliationBlock: 1, bridge: address("5"),
+    lastObservedOnchainBlock: 1,
+    quarantinedLogs: [{
+      id: `${"6".repeat(64)}:7`, block: 100, firstSeenAt: 1, reason: "unsupported",
+      log: raw, history: [{ id: "initial", status: "quarantined", at: 1, reason: "unsupported" }],
+    }],
+  };
+  t.mock.method(cursor, "getCheckpoint", async () => state);
+  t.mock.method(cursor, "saveCheckpoint", async (_chain, next) => { state = next; });
+  await pollChainNativeRedemptions(1);
+  assert.equal(recorded.mock.callCount(), 1);
+  assert.equal(state.quarantinedLogs?.[0].history.at(-1)?.status, "replayed");
+  assert.deepEqual(state.pendingRedemptions, []);
+});
+
 test("native discovery advances past blocked burns and retries them after restart", async t => {
   const rpc = await import("./rpcService");
   const cirrus = await import("./cirrusService");
@@ -953,6 +1047,16 @@ test("native forward and historical progress commit independently through scan a
       const known: any[] = [];
       t.mock.method(cirrus, "getRecordedNativeRedemptions", async () => known);
       t.mock.method(bridge, "recordNativeDepositBatch", async entries => { known.push(entries[0]); });
+      if (failure === "malformed history") {
+        await pollChainNativeRedemptions(1);
+        assert.equal(state.block, 4936);
+        assert.equal(state.quarantinedLogs?.length, 1);
+        assert.equal(state.quarantinedLogs?.[0].block, 100);
+        assert.deepEqual(known.map(entry => entry.externalRedemptionId), ["2"],
+          "a malformed old log does not block a later valid redemption");
+        assert.equal(healthMonitor.snapshot().checks["nativeRedemptionAudit:1"], "ok");
+        return;
+      }
       await assert.rejects(pollChainNativeRedemptions(1), /redemption log|disagreement|audit write failed/);
       if (failure === "forward disagreement") {
         assert.equal(state.block, 3000);
@@ -1122,6 +1226,41 @@ test("native journal migrates numeric cursors, survives restart and rejects corr
   }
   await writeFile(file, '{broken');
   await assert.rejects(new NativeBlockTrackingService(file).getCheckpoint(1));
+});
+
+test("native quarantine reconciliation is immutable and survives stale checkpoint saves", async t => {
+  const { NativeBlockTrackingService } = await import("./nativeBlockTrackingService");
+  const dir = issueTempDir(issuePath(issueTmpdir(), "native-quarantine-"));
+  t.after(() => removeIssueDir(dir, { recursive: true, force: true }));
+  const service = new NativeBlockTrackingService(issuePath(dir, "cursor.json"));
+  const hash = "0x" + "a".repeat(64);
+  const evidence = { ...log(false, 1), blockNumber: "0x64", blockHash: hash };
+  const quarantine: import("../types").NativeQuarantinedLog = {
+    id: `${"6".repeat(64)}:1`,
+    block: 100,
+    firstSeenAt: 10,
+    reason: "invalid payload",
+    log: {
+      address: evidence.address, blockHash: hash, blockNumber: evidence.blockNumber,
+      transactionHash: evidence.transactionHash, logIndex: evidence.logIndex,
+      topics: evidence.topics, data: "0x",
+    },
+    history: [{ id: "initial", status: "quarantined", at: 10, reason: "invalid payload" }],
+  };
+  await service.saveCheckpoint(1, { block: 200, reconciliationBlock: 1, quarantinedLogs: [quarantine] });
+  const stale = await service.getCheckpoint(1);
+  await service.reconcileQuarantinedLog(1, quarantine.id, " deployment operator ", " reviewed junk ", 20);
+  await service.saveCheckpoint(1, stale);
+  const persisted = await service.getCheckpoint(1);
+  assert.deepEqual(persisted.quarantinedLogs?.[0].history.map(status => status.status),
+    ["quarantined", "reconciled"]);
+  const reconciliation = persisted.quarantinedLogs?.[0].history[1];
+  assert.equal(reconciliation?.status === "reconciled" && reconciliation.actor, "deployment operator");
+  assert.equal(reconciliation?.status === "reconciled" && reconciliation.reason, "reviewed junk");
+  await assert.rejects(
+    service.reconcileQuarantinedLog(1, quarantine.id, "operator", "again", 30),
+    /already reconciled/,
+  );
 });
 
 test("native RPC log agreement detects omitted events, accepts ordering differences, and checks block hashes", async t => {

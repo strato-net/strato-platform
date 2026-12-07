@@ -1,15 +1,35 @@
+import { randomUUID } from "node:crypto";
 import { processingIssueService } from "../services/processingIssueService";
 import { config, getNativeRepresentationBridgeAddress, getNativeRepresentationBridgeDeploymentBlock, getBridgeCursorHeartbeatMs, getNativeScanMaxWindowsPerPoll, getDepositConfirmationPolicy, NATIVE_REDEMPTION_EVENT_SIGNATURE, NATIVE_ROUTED_REDEMPTION_EVENT_SIGNATURE, NATIVE_SCAN_WINDOW_BLOCKS, getDepositReconciliationDepth } from "../config";
 import { getFinalizedBlockNumber, getVerificationBlockNumber, getVerifiedNativeLogs, getVerifiedBlockHash, isChainConfigured } from "../services/rpcService";
 import { getNativeRedemptionChainIds, getNativeRedemptionCursorState, getRecordedNativeRedemptions, hasNativeRedemptionCursorRewind } from "../services/cirrusService";
 import { advanceNativeRedemptionCursor, recordNativeDepositBatch } from "../services/bridgeService";
 import { nativeBlockTrackingService } from "../services/nativeBlockTrackingService";
-import { NativeDepositInfo, NativePendingRedemption, NativeScanCheckpoint } from "../types";
+import { NativeDepositInfo, NativePendingRedemption, NativeQuarantinedLog, NativeRawRedemptionLog, NativeScanCheckpoint } from "../types";
 import { logError, logInfo } from "../utils/logger";
 import { healthMonitor } from "../utils/healthMonitor";
 
 import { ensureHexPrefix } from "../utils/utils";
 import { matchesNativeDeposit, parseNativeDepositLog } from "../utils/nativeRedemption";
+
+const rawLog = (log: any): NativeRawRedemptionLog => ({
+  address: String(log.address).toLowerCase(),
+  blockHash: String(log.blockHash).toLowerCase(),
+  blockNumber: String(log.blockNumber).toLowerCase(),
+  transactionHash: String(log.transactionHash).toLowerCase(),
+  logIndex: String(log.logIndex).toLowerCase(),
+  topics: log.topics.map((topic: string) => topic.toLowerCase()),
+  data: String(log.data).toLowerCase(),
+});
+
+const quarantineId = (log: NativeRawRedemptionLog) =>
+  `${log.transactionHash.slice(2)}:${BigInt(log.logIndex).toString()}`;
+
+const quarantineEvidence = (entry: NativeQuarantinedLog) =>
+  JSON.stringify({ id: entry.id, block: entry.block, log: entry.log });
+
+const quarantineReleased = (entry: NativeQuarantinedLog) =>
+  entry.history.some(status => status.status === "reconciled" || status.status === "replayed");
 
 export const pollChainNativeRedemptions = async (chainId: number) => {
   if (!Number.isSafeInteger(chainId) || chainId <= 0) throw new Error("Invalid native scan chain ID");
@@ -62,9 +82,10 @@ export const pollChainNativeRedemptions = async (chainId: number) => {
   const identity = (pending: NativePendingRedemption) =>
     `${pending.deposit.externalBridge.toLowerCase()}:${pending.deposit.externalRedemptionId}`;
   const now = Date.now();
-  const pending = new Map((saved.pendingRedemptions || []).map(entry => [identity(entry), {
+  const pending = new Map<string, NativePendingRedemption>((saved.pendingRedemptions || []).map(entry => [identity(entry), {
     ...entry, observedAt: entry.observedAt ?? now,
   }]));
+  const quarantined = new Map((saved.quarantinedLogs || []).map(entry => [entry.id, entry]));
   let checkpoint: NativeScanCheckpoint = { ...saved, block: stateBlock,
     reconciliationBlock: stateAuditBlock, confirmedHead: head,
     hash: reset || stateBlock !== saved.block ? undefined : saved.hash, bridge,
@@ -72,7 +93,8 @@ export const pollChainNativeRedemptions = async (chainId: number) => {
     forwardProgressAt: saved.forwardProgressAt ?? now, auditProgressAt: saved.auditProgressAt ?? now };
   const failures: unknown[] = [];
   const commit = async (progress: Partial<NativeScanCheckpoint>) => {
-    const next = { ...checkpoint, ...progress, pendingRedemptions: [...pending.values()] };
+    const next = { ...checkpoint, ...progress, pendingRedemptions: [...pending.values()],
+      quarantinedLogs: [...quarantined.values()] };
     await nativeBlockTrackingService.saveCheckpoint(chainId, next);
     checkpoint = next;
   };
@@ -88,19 +110,42 @@ export const pollChainNativeRedemptions = async (chainId: number) => {
     }
     if (before !== await getVerifiedBlockHash(chainId, end)) throw new Error("Native scan reorg during log read");
     const redemptions: NativePendingRedemption[] = [];
+    const malformed: NativeQuarantinedLog[] = [];
     for (const log of logs) {
-      const deposit = parseNativeDepositLog(chainId, log);
-      if (!deposit) continue;
-      const entry = { deposit, block: Number(BigInt(log.blockNumber)), blockHash: log.blockHash.toLowerCase() };
-      redemptions.push(entry);
+      try {
+        const deposit = parseNativeDepositLog(chainId, log);
+        if (!deposit) continue;
+        const entry = { deposit, block: Number(BigInt(log.blockNumber)), blockHash: log.blockHash.toLowerCase() };
+        redemptions.push(entry);
+      } catch (error) {
+        const evidence = rawLog(log);
+        const reason = ((error as Error).message || String(error)).slice(0, 512);
+        malformed.push({
+          id: quarantineId(evidence),
+          block: Number(BigInt(evidence.blockNumber)),
+          firstSeenAt: now,
+          reason,
+          log: evidence,
+          history: [{ id: randomUUID(), status: "quarantined", at: now, reason }],
+        });
+      }
     }
     if (before !== await getVerifiedBlockHash(chainId, end)) throw new Error("Native scan reorg before checkpoint");
-    return { hash: before, redemptions };
+    return { hash: before, redemptions, malformed };
   };
   const retain = (entries: NativePendingRedemption[]) => {
     for (const entry of entries) pending.set(identity(entry), {
       ...entry, observedAt: pending.get(identity(entry))?.observedAt ?? now,
     });
+  };
+  const retainMalformed = (entries: NativeQuarantinedLog[]) => {
+    for (const entry of entries) {
+      const saved = quarantined.get(entry.id);
+      if (saved && quarantineEvidence(saved) !== quarantineEvidence(entry)) {
+        throw new Error(`Native quarantine evidence changed: ${entry.id}`);
+      }
+      if (!saved) quarantined.set(entry.id, entry);
+    }
   };
   const runScan = async (name: string, action: () => Promise<void>) => {
     const check = `${name}:${chainId}`;
@@ -120,6 +165,7 @@ export const pollChainNativeRedemptions = async (chainId: number) => {
       const to = Math.min(head, from + NATIVE_SCAN_WINDOW_BLOCKS - 1);
       const result = await scan(from, to);
       retain(result.redemptions);
+      retainMalformed(result.malformed);
       const advanced = to !== checkpoint.block || result.hash !== checkpoint.hash;
       await commit({ block: to, hash: result.hash, bridge,
         forwardProgressAt: advanced ? now : checkpoint.forwardProgressAt });
@@ -135,8 +181,29 @@ export const pollChainNativeRedemptions = async (chainId: number) => {
     const covered = forwardWindows.find(window => auditFrom >= window.from && auditTo <= window.to);
     const result = covered?.result || await scan(auditFrom, auditTo);
     retain(result.redemptions);
+    retainMalformed(result.malformed);
     await commit({ reconciliationBlock: auditTo >= checkpoint.block ? deploymentBlock : auditTo + 1, auditProgressAt: now });
   });
+  let quarantineChanged = false;
+  for (const entry of quarantined.values()) {
+    if (entry.history.some(status => status.status === "replayed")) continue;
+    try {
+      const deposit = parseNativeDepositLog(chainId, entry.log);
+      if (!deposit) continue;
+      const pendingIdentity = `${deposit.externalBridge.toLowerCase()}:${deposit.externalRedemptionId}`;
+      const pendingEntry: NativePendingRedemption = {
+        deposit,
+        block: entry.block,
+        blockHash: entry.log.blockHash,
+        observedAt: pending.get(pendingIdentity)?.observedAt ?? entry.firstSeenAt,
+      };
+      pending.set(pendingIdentity, pendingEntry);
+      entry.history.push({ id: randomUUID(), status: "replayed", at: now });
+      quarantineChanged = true;
+    } catch { /* Retry retained raw evidence on the next poll. */ }
+  }
+  try { if (quarantineChanged) await commit({}); }
+  catch (error) { failures.push(error); }
   let pendingChanged = false;
   let processedRedemption = false;
   for (const externalBridge of new Set([...pending.values()].map(entry => entry.deposit.externalBridge))) {
@@ -172,12 +239,13 @@ export const pollChainNativeRedemptions = async (chainId: number) => {
   try { if (pendingChanged) await commit({}); }
   catch (error) { failures.push(error); }
   if (!failures.length && !cursorState.depositsPaused) {
-    const earliestPendingBlock = [...pending.values()].reduce(
-      (earliest, entry) => Math.min(earliest, entry.block),
-      Number.POSITIVE_INFINITY,
-    );
+    const earliestBlockedBlock = [
+      ...[...pending.values()].filter(entry => entry.deposit.externalBridge.toLowerCase() === bridge).map(entry => entry.block),
+      ...[...quarantined.values()].filter(entry =>
+        entry.log.address.toLowerCase() === bridge && !quarantineReleased(entry)).map(entry => entry.block),
+    ].reduce((earliest, block) => Math.min(earliest, block), Number.POSITIVE_INFINITY);
     const safeTarget = Math.min(checkpoint.block,
-      Number.isFinite(earliestPendingBlock) ? earliestPendingBlock - 1 : checkpoint.block);
+      Number.isFinite(earliestBlockedBlock) ? earliestBlockedBlock - 1 : checkpoint.block);
     const heartbeatDue = now - (checkpoint.lastOnchainCursorUpdatedAt || 0) >= getBridgeCursorHeartbeatMs();
     if (safeTarget > onchainBlock && (processedRedemption || heartbeatDue)) {
       try {
