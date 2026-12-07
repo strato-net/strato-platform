@@ -1378,9 +1378,24 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
     } catch (error: unknown) {
       const gasChain = await resolveViemChain(currentNetwork.chainId).catch(() => null);
       const bridgeError = normalizeError(error, gasChain?.nativeCurrency.symbol);
+      // TEMPORARY (private#277): show the raw error chain in the modal. Remove before merge.
+      type RawError = { name?: string; code?: unknown; shortMessage?: string; message?: string; details?: string; data?: unknown; cause?: unknown };
+      const rawParts: string[] = [];
+      const rawSeen = new Set<string>();
+      for (let e = error as RawError | undefined; e && rawParts.length < 6; e = e.cause as RawError | undefined) {
+        rawParts.push([e.name, e.code, e.shortMessage ?? e.message, e.details, e.data ? JSON.stringify(e.data) : ""]
+          .filter((part) => part !== undefined && part !== "")
+          .map((part) => String(part).slice(0, 220))
+          .filter((part) => !rawSeen.has(part) && !!rawSeen.add(part))
+          .join(" | "));
+      }
+      const walletChain = (window as { ethereum?: { chainId?: string } }).ethereum?.chainId;
+      const connectorChain = await connector?.getChainId?.().catch(() => "?");
+      const rawError = `[debug] ${rawParts.join(" <- ")} [walletChain=${walletChain} connectorChain=${connectorChain} pageChain=${chainId} expected=${expectedChainId} connector=${connector?.id}]`
+        .replace(/(\S{28})/g, "$1 ");
       if (live()) {
         setCurrentStep("error");
-        setProgressError(bridgeError.userMessage);
+        setProgressError(`${bridgeError.userMessage} ${rawError}`);
       }
       captureApi("bridge_in", "failed", {
         transport: "wagmi",
