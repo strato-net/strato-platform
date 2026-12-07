@@ -388,10 +388,10 @@ export const settleRoutedDeposit = async (
 
 export const recordDepositForReview = async (
   deposit: DepositArgs | ActionDepositArgs,
-): Promise<void> => {
+): Promise<string | null> => {
   const actionDeposit = deposit as Partial<ActionDepositArgs>;
   try {
-    await execute({
+    const result = await execute({
       contractName: "ExternalAssetBridge",
       contractAddress: config.externalAssetBridge.address!,
       method: "recordDepositForReview",
@@ -410,8 +410,10 @@ export const recordDepositForReview = async (
         minFinalOut: actionDeposit.minFinalOut || "0",
       },
     });
+    return result.hash;
   } catch (error) {
     if (!isDuplicateDepositError(error)) throw error;
+    return null;
   }
 };
 

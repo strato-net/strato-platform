@@ -537,8 +537,10 @@ test("isolates a failed settlement from later deposits", async () => {
     return null;
   });
 
-  assert.match(first?.message || "", /route disabled/);
-  assert.equal(second, null);
+  assert.match(first.error?.message || "", /route disabled/);
+  assert.equal(first.transactionHash, null);
+  assert.equal(second.error, null);
+  assert.equal(second.transactionHash, null);
   assert.equal(submitted, true);
 });
 

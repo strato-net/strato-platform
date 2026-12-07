@@ -12,6 +12,7 @@ import {
   getMissingReceiptGraceMs,
   getReviewRecordRetryMs,
   getSettlementRetryGraceMs,
+  getBridgeCursorHeartbeatMs,
   WAD,
 } from "../config";
 import { WebSocketProvider } from "ethers";
@@ -54,6 +55,7 @@ import {
 } from "../services/depositEventService";
 import { SettlementVerifierManualReviewRequired } from "../services/settlementAttestationService";
 import {
+  depositQuarantineService,
   quarantineDeposit,
   quarantineDepositLog,
 } from "../services/depositQuarantineService";
@@ -101,6 +103,14 @@ export const planLogWindows = (
   return windows;
 };
 
+export const shouldAdvanceEabCursor = (
+  target: number,
+  effectiveOnchainBlock: number,
+  depositActivity: boolean,
+  heartbeatDue: boolean,
+): boolean =>
+  target > effectiveOnchainBlock && (depositActivity || heartbeatDue);
+
 export const getRoutedDepositAmount = async (
   deposit: DepositArgs | ActionDepositArgs,
   externalDecimals: number,
@@ -131,12 +141,11 @@ export const getRoutedDepositAmount = async (
 export const attemptDepositSettlement = async <T extends DepositArgs>(
   deposit: T,
   submit: (deposit: T) => Promise<string | null> = settleDeposit,
-): Promise<Error | null> => {
+): Promise<{ error: Error | null; transactionHash: string | null }> => {
   try {
-    await submit(deposit);
-    return null;
+    return { error: null, transactionHash: await submit(deposit) };
   } catch (error) {
-    return error as Error;
+    return { error: error as Error, transactionHash: null };
   }
 };
 
@@ -146,13 +155,14 @@ export const attemptRoutedSettlementWithFallback = async (
     settleRoutedDeposit,
   submitFallback: (deposit: DepositArgs) => Promise<string | null> =
     settleDeposit,
-): Promise<{ error: Error | null; usedFallback: boolean }> => {
-  const routeError = await attemptDepositSettlement(deposit, submitRoute);
-  if (!routeError || isTransportRouteError(routeError)) {
-    return { error: routeError, usedFallback: false };
+): Promise<{ error: Error | null; transactionHash: string | null; usedFallback: boolean }> => {
+  const routeAttempt = await attemptDepositSettlement(deposit, submitRoute);
+  if (!routeAttempt.error || isTransportRouteError(routeAttempt.error)) {
+    return { ...routeAttempt, usedFallback: false };
   }
+  const fallbackAttempt = await attemptDepositSettlement(deposit, submitFallback);
   return {
-    error: await attemptDepositSettlement(deposit, submitFallback),
+    ...fallbackAttempt,
     usedFallback: true,
   };
 };
@@ -161,7 +171,7 @@ const ingestDiscoveredDeposits = async (
   externalChainId: number,
   logs: RawDepositLog[],
   reviewRetryMs: number,
-) => {
+): Promise<boolean> => {
   const seen = new Set<string>();
   const unique = logs.filter((log) => {
     const key = `${log.transactionHash}:${log.logIndex}`.toLowerCase();
@@ -173,6 +183,7 @@ const ingestDiscoveredDeposits = async (
   for (const quarantined of classified.quarantinedLogs) {
     await quarantineDepositLog(externalChainId, quarantined.log, quarantined.error);
   }
+  let activity = false;
   for (const deposit of [...classified.standardDeposits, ...classified.actionDeposits]) {
     try {
       deposit.externalBlockTimestamp = await getBlockTimestamp(externalChainId, deposit.externalBlockNumber);
@@ -180,8 +191,17 @@ const ingestDiscoveredDeposits = async (
       deposit.externalBlockTimestamp = deposit.detectedAt;
     }
     const pending = await depositStateService.upsert(deposit);
-    if (shouldRecordReview(pending, reviewRetryMs)) await recordReviewOnce(pending.deposit);
+    if (shouldRecordReview(pending, reviewRetryMs)) {
+      const recorded = await recordReviewOnce(pending.deposit);
+      activity ||= recorded;
+    }
   }
+  for (const transactionHash of new Set(
+    [...classified.standardDeposits, ...classified.actionDeposits].map(deposit => deposit.externalTxHash),
+  )) {
+    await depositQuarantineService.markRawTransactionReplayed(externalChainId, transactionHash);
+  }
+  return activity;
 };
 
 const auditDepositDiscovery = async (
@@ -189,7 +209,7 @@ const auditDepositDiscovery = async (
   depositRouters: string[],
   currentBlock: number,
   reviewRetryMs: number,
-) => {
+): Promise<boolean> => {
   const head = Math.max(0, currentBlock - getDepositConfirmationPolicy(externalChainId));
   const { ranges, nextReconciliation } = planDepositAuditRanges(
     head,
@@ -200,27 +220,32 @@ const auditDepositDiscovery = async (
   for (const [from, to] of ranges) {
     logs.push(...await getDepositAuditLogs(externalChainId, from, to, depositRouters, [...DEPOSIT_EVENT_SIGNATURES]) as RawDepositLog[]);
   }
-  await ingestDiscoveredDeposits(externalChainId, logs, reviewRetryMs);
+  const activity = await ingestDiscoveredDeposits(externalChainId, logs, reviewRetryMs);
   await depositAuditCursor.set(externalChainId, nextReconciliation);
+  return activity;
 };
 
 const recordReviewOnce = async (
   deposit: DepositArgs | ActionDepositArgs,
-): Promise<void> => {
+): Promise<boolean> => {
   const context = depositProcessingContext(deposit, "deposit-review-record");
-  if (!await processingIssueService.due(context)) return;
+  if (!await processingIssueService.due(context)) return false;
   await depositStateService.markReviewAttempted(deposit);
   try {
-    await recordDepositForReview(deposit);
+    const transactionHash = await recordDepositForReview(deposit);
     await depositStateService.markReviewRecorded(deposit);
+    await depositQuarantineService.markDepositReviewHandoff(deposit);
     await processingIssueService.resolve(context);
+    return transactionHash !== null;
   } catch (error) {
     await processingIssueService.record(context, error);
+    return false;
   }
 };
 
 const pollChainForDepositsUnlocked = async (chainInfo: ChainInfo) => {
   const externalChainId = chainInfo.externalChainId;
+  let depositActivity = false;
   const depositRouters = chainInfo.depositRouters?.length
     ? chainInfo.depositRouters
     : [chainInfo.depositRouter];
@@ -233,16 +258,21 @@ const pollChainForDepositsUnlocked = async (chainInfo: ChainInfo) => {
   const reviewedDeposits =
     await depositStateService.listReviews(externalChainId);
   for (const reviewed of reviewedDeposits) {
+    if (reviewed.reviewRecordedOnchain) {
+      await depositQuarantineService.markDepositReviewHandoff(reviewed.deposit);
+    }
     if (!shouldRecordReview(reviewed, reviewRetryMs)) continue;
-    await recordReviewOnce(reviewed.deposit);
+    depositActivity = await recordReviewOnce(reviewed.deposit) || depositActivity;
   }
   if (reviewedDeposits.length) {
     try {
       const approvals = await getDepositReviewApprovals(externalChainId);
       for (const { deposit } of reviewedDeposits) {
         if (!approvals.has(`${normalizeAddress(deposit.depositRouter)}:${deposit.depositId}`)) continue;
-        await processingIssueService.run(depositProcessingContext(deposit),
-          () => confirmReviewedDeposit(externalChainId, deposit.depositRouter, deposit.depositId));
+        depositActivity = await processingIssueService.run(
+          depositProcessingContext(deposit),
+          () => confirmReviewedDeposit(externalChainId, deposit.depositRouter, deposit.depositId),
+        ) || depositActivity;
       }
     } catch (error) {
       logError("DepositRecovery", error as Error, { operation: "readDepositApprovals", externalChainId });
@@ -254,18 +284,24 @@ const pollChainForDepositsUnlocked = async (chainInfo: ChainInfo) => {
     externalChainId,
     blockchainLastProcessedBlock
   );
-  const oldestPendingAtStart =
-    await depositStateService.oldestPendingBlock(externalChainId);
-  const scanCursor = clampCursorToPending(
-    lastProcessedBlock,
-    oldestPendingAtStart,
+  const effectiveOnchainBlock = await blockTrackingService.getEffectiveOnchainBlock(
+    externalChainId,
+    blockchainLastProcessedBlock,
   );
+  const scanCursor = lastProcessedBlock;
 
   if (!isChainConfigured(externalChainId)) return;
 
+  depositActivity = await ingestDiscoveredDeposits(
+    externalChainId,
+    (await depositQuarantineService.listRawForRetry(externalChainId)).map(record => record.log),
+    reviewRetryMs,
+  ) || depositActivity;
   const currentBlock = await getCurrentBlockNumber(externalChainId);
   try {
-    await auditDepositDiscovery(externalChainId, depositRouters, currentBlock, reviewRetryMs);
+    depositActivity = await auditDepositDiscovery(
+      externalChainId, depositRouters, currentBlock, reviewRetryMs,
+    ) || depositActivity;
   } catch (error) {
     logError("DepositRecovery", error as Error, { operation: "auditDepositDiscovery", externalChainId });
   }
@@ -337,11 +373,14 @@ const pollChainForDepositsUnlocked = async (chainInfo: ChainInfo) => {
       );
     }
     if (shouldRecordReview(pending, reviewRetryMs)) {
-      await recordReviewOnce(pending.deposit);
+      depositActivity = await recordReviewOnce(pending.deposit) || depositActivity;
       logError("AlchemyPolling", new Error(pending.reviewReason), {
         depositIdentity: depositIdentity(deposit),
       });
     }
+  }
+  for (const transactionHash of new Set(detectedDeposits.map(deposit => deposit.externalTxHash))) {
+    await depositQuarantineService.markRawTransactionReplayed(externalChainId, transactionHash);
   }
 
   const pending = await depositStateService.list(externalChainId);
@@ -396,7 +435,7 @@ const pollChainForDepositsUnlocked = async (chainInfo: ChainInfo) => {
           : undefined,
       );
       if (updated && shouldRecordReview(updated, reviewRetryMs)) {
-        await recordReviewOnce(deposit);
+        depositActivity = await recordReviewOnce(deposit) || depositActivity;
         logError("AlchemyPolling", new Error(updated.reviewReason), {
           depositIdentity: depositIdentity(deposit),
         });
@@ -409,7 +448,7 @@ const pollChainForDepositsUnlocked = async (chainInfo: ChainInfo) => {
         deposit,
         verification.error.message,
       );
-      await recordReviewOnce(deposit);
+      depositActivity = await recordReviewOnce(deposit) || depositActivity;
       logError("AlchemyPolling", verification.error, {
         depositIdentity: depositIdentity(deposit),
       });
@@ -418,7 +457,7 @@ const pollChainForDepositsUnlocked = async (chainInfo: ChainInfo) => {
     const processingContext = depositProcessingContext(deposit);
     if (!await processingIssueService.due(processingContext)) continue;
     const submissionStartedAt = Date.now();
-    let settlementError: Error | null;
+    let settlementAttempt: { error: Error | null; transactionHash: string | null };
     const actionDeposit = deposit as Partial<ActionDepositArgs>;
     depositMetricsService.recordOperatorSettlementChoice(
       actionDeposit.action === AUTO_ROUTE_ACTION,
@@ -461,7 +500,7 @@ const pollChainForDepositsUnlocked = async (chainInfo: ChainInfo) => {
         const routedSettlement = await attemptRoutedSettlementWithFallback(
           { ...deposit, ...actionDeposit, steps } as RouteDepositArgs,
         );
-        settlementError = routedSettlement.error;
+        settlementAttempt = routedSettlement;
         if (routedSettlement.usedFallback) {
           logInfo(
             "AlchemyPolling",
@@ -470,18 +509,19 @@ const pollChainForDepositsUnlocked = async (chainInfo: ChainInfo) => {
         }
       } catch (error) {
         if (isTransportRouteError(error)) {
-          settlementError = error as Error;
+          settlementAttempt = { error: error as Error, transactionHash: null };
         } else {
           logInfo(
             "AlchemyPolling",
             `Deterministic AUTO_ROUTE quote failure for ${depositIdentity(deposit)}; using source-token fallback: ${(error as Error).message}`,
           );
-          settlementError = await attemptDepositSettlement(deposit);
+          settlementAttempt = await attemptDepositSettlement(deposit);
         }
       }
     } else {
-      settlementError = await attemptDepositSettlement(deposit);
+      settlementAttempt = await attemptDepositSettlement(deposit);
     }
+    const settlementError = settlementAttempt.error;
     if (settlementError) {
       const issues = await processingIssueService.record(processingContext, settlementError);
       // Operational waits must not turn a valid deposit into a governance review.
@@ -499,7 +539,7 @@ const pollChainForDepositsUnlocked = async (chainInfo: ChainInfo) => {
       );
       if (failed?.transitioned) {
         await quarantineDeposit(deposit, failed.pending.reviewReason!);
-        await recordReviewOnce(deposit);
+        depositActivity = await recordReviewOnce(deposit) || depositActivity;
       }
       continue;
     }
@@ -512,6 +552,7 @@ const pollChainForDepositsUnlocked = async (chainInfo: ChainInfo) => {
       Date.now() - deposit.externalBlockTimestamp,
     );
     await depositStateService.markSettled(deposit);
+    depositActivity ||= settlementAttempt.transactionHash !== null;
     await processingIssueService.resolve(processingContext, "completed");
     logInfo(
       "AlchemyPolling",
@@ -521,15 +562,23 @@ const pollChainForDepositsUnlocked = async (chainInfo: ChainInfo) => {
 
   const oldestPendingBlock =
     await depositStateService.oldestPendingBlock(externalChainId);
+  const oldestQuarantinedBlock =
+    await depositQuarantineService.oldestUnresolvedRawBlock(externalChainId);
+  const oldestBlockedBlock = [oldestPendingBlock, oldestQuarantinedBlock]
+    .filter((block): block is number => block !== undefined)
+    .reduce<number | undefined>((oldest, block) => oldest === undefined ? block : Math.min(oldest, block), undefined);
   const cursorTarget = clampCursorToPending(
     scanTarget,
-    oldestPendingBlock,
+    oldestBlockedBlock,
   );
-  if (cursorTarget > lastProcessedBlock) {
-    await blockTrackingService.updateLastProcessedBlockEverywhere(
-      externalChainId,
-      cursorTarget,
-    );
+  if (scanTarget > await blockTrackingService.getLastProcessedBlock(externalChainId)) {
+    await blockTrackingService.updateLastProcessedBlockLocally(externalChainId, scanTarget);
+  }
+  const heartbeatDue = Date.now() - await blockTrackingService.getLastOnchainCursorUpdatedAt(externalChainId) >=
+    getBridgeCursorHeartbeatMs();
+  if (shouldAdvanceEabCursor(cursorTarget, effectiveOnchainBlock, depositActivity, heartbeatDue)) {
+    await blockTrackingService.updateLastProcessedBlockOnBlockchain(externalChainId, cursorTarget);
+    await blockTrackingService.recordOnchainCursorUpdate(externalChainId, cursorTarget);
   }
   await depositStateService.pruneSettled(
     externalChainId,

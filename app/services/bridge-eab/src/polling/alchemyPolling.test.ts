@@ -68,7 +68,7 @@ import {
   getDepositAuditLogs,
   getTransactionReceiptsBatch,
 } from "../services/rpcService";
-import { planLogWindows } from "./alchemyPolling";
+import { planLogWindows, shouldAdvanceEabCursor } from "./alchemyPolling";
 
 const stubPost = <T>(handler: (body: any) => any, run: () => Promise<T>) => {
   const original = (httpClient as any).post;
@@ -198,6 +198,88 @@ test("quarantines duplicate deposit identities as one transaction", () => {
   assert.match(result.quarantinedLogs[0].error, /Duplicate deposit identity/);
 });
 
+test("EAB quarantine journal migrates both record types and preserves replayable reconciliation history", async t => {
+  const { promises: fs } = await import("node:fs");
+  const { DepositQuarantineService } = await import("../services/depositQuarantineService");
+  const directory = issueTempDir(issuePath(issueTmpdir(), "eab-quarantine-"));
+  t.after(() => removeIssueDir(directory, { recursive: true, force: true }));
+  const file = issuePath(directory, "quarantine.json");
+  const legacy = issuePath(directory, "quarantine.jsonl");
+  const raw = makeLog("DepositRouted", `0x${"ab".repeat(32)}`, 4);
+  const deposit = classifyDepositLogs([makeLog("DepositRouted", `0x${"cd".repeat(32)}`, 5)], CHAIN_ID).standardDeposits[0];
+  await fs.writeFile(legacy, [
+    JSON.stringify({ quarantinedAt: "2026-01-01T00:00:00Z", externalChainId: CHAIN_ID, reason: "bad log", log: raw }),
+    JSON.stringify({ quarantinedAt: "2026-01-02T00:00:00Z", externalChainId: CHAIN_ID, reason: "manual review", deposit }),
+  ].join("\n"));
+  const service = new DepositQuarantineService(file, legacy);
+  assert.equal((await service.list()).length, 2);
+  const [rawRecord] = await service.listRawForRetry(CHAIN_ID);
+  assert.equal(await service.oldestUnresolvedRawBlock(CHAIN_ID), Number(BigInt(raw.blockNumber)));
+  await service.reconcileRaw(rawRecord.id, " operator ", " reviewed junk ", 10);
+  assert.equal(await service.oldestUnresolvedRawBlock(CHAIN_ID), undefined);
+  assert.equal((await service.listRawForRetry(CHAIN_ID)).length, 1,
+    "reconciliation releases clamping without disabling replay");
+  await service.markRawTransactionReplayed(CHAIN_ID, raw.transactionHash);
+  assert.equal((await service.listRawForRetry(CHAIN_ID)).length, 0);
+  await service.markDepositReviewHandoff(deposit);
+  await service.markDepositReviewHandoff(deposit);
+  const records = await service.list();
+  assert.ok(records.find(record => record.type === "deposit")?.history.some(status => status.status === "review_handoff"));
+  const persisted = JSON.parse(await fs.readFile(file, "utf8"));
+  assert.equal(persisted[rawRecord.id].history.length, 3);
+  assert.equal(persisted[rawRecord.id].history[1].actor, "operator");
+  assert.equal(persisted[rawRecord.id].history[1].reason, "reviewed junk");
+  assert.equal(persisted[records.find(record => record.type === "deposit")!.id].history.length, 2);
+});
+
+test("EAB quarantine retries do not relog raw entries or reject reused parsed identities", async t => {
+  const logger = await import("../utils/logger");
+  const { DepositQuarantineService } = await import("../services/depositQuarantineService");
+  const directory = issueTempDir(issuePath(issueTmpdir(), "eab-quarantine-retry-"));
+  t.after(() => removeIssueDir(directory, { recursive: true, force: true }));
+  let errors = 0;
+  t.mock.method(logger, "logError", () => { errors += 1; });
+  const service = new DepositQuarantineService(
+    issuePath(directory, "quarantine.json"),
+    issuePath(directory, "missing.jsonl"),
+  );
+  const raw = makeLog("DepositRouted", `0x${"ef".repeat(32)}`, 8);
+  await service.quarantineLog(CHAIN_ID, raw, "cannot parse");
+  await service.quarantineLog(CHAIN_ID, raw, "cannot parse");
+  assert.equal(errors, 1, "an existing raw quarantine must not emit another error");
+
+  const deposit = classifyDepositLogs([makeLog("DepositRouted", `0x${"fa".repeat(32)}`, 9)], CHAIN_ID).standardDeposits[0];
+  await service.quarantineDeposit(deposit, "first failure");
+  await service.quarantineDeposit({ ...deposit, detectedAt: deposit.detectedAt + 1 }, "reused identity");
+  await service.quarantineDeposit({ ...deposit, detectedAt: deposit.detectedAt + 1 }, "reused identity");
+  const parsed = (await service.list()).find(record => record.type === "deposit");
+  assert.equal(parsed?.type === "deposit" && parsed.deposit.detectedAt, deposit.detectedAt);
+  assert.equal(errors, 2, "conflicting parsed evidence is logged without replacing the first record");
+});
+
+test("EAB local block journal migrates numeric cursors and serializes atomic updates", async t => {
+  const { promises: fs } = await import("node:fs");
+  const { BlockTrackingService } = await import("../services/blockTrackingService");
+  const directory = issueTempDir(issuePath(issueTmpdir(), "eab-blocks-"));
+  t.after(() => removeIssueDir(directory, { recursive: true, force: true }));
+  const file = issuePath(directory, "blocks.json");
+  await fs.writeFile(file, '{"1":10}');
+  const service = new BlockTrackingService(file);
+  assert.equal(await service.getLastProcessedBlock(1), 10);
+  await Promise.all([
+    service.updateLastProcessedBlockLocally(1, 20),
+    service.updateLastProcessedBlockLocally(2, 30),
+  ]);
+  await service.recordOnchainCursorUpdate(1, 15, 100);
+  const restarted = new BlockTrackingService(file);
+  assert.equal(await restarted.getLastProcessedBlock(1), 20);
+  assert.equal(await restarted.getLastProcessedBlock(2), 30);
+  assert.equal(await restarted.getEffectiveOnchainBlock(1, 12), 15);
+  assert.equal(await restarted.getLastOnchainCursorUpdatedAt(1), 100);
+  await fs.writeFile(file, "{broken");
+  await assert.rejects(new BlockTrackingService(file).getLastProcessedBlock(1));
+});
+
 test("preserves every action field in batch arguments", () => {
   const actionDeposit = classifyDepositLogs(
     [makeLog("DepositRoutedWithAction", `0x${"ee".repeat(32)}`)],
@@ -252,7 +334,7 @@ test("carries event intent through quote steps into routed settlement", async ()
   );
   const { attemptDepositSettlement } = await import("./alchemyPolling");
 
-  const error = await attemptDepositSettlement(
+  const result = await attemptDepositSettlement(
     { ...actionDeposit, steps },
     async (deposit) => {
       assert.equal(deposit.action, "4");
@@ -261,7 +343,8 @@ test("carries event intent through quote steps into routed settlement", async ()
       return "0xsettled";
     },
   );
-  assert.equal(error, null);
+  assert.equal(result.error, null);
+  assert.equal(result.transactionHash, "0xsettled");
 });
 
 test("falls back only after a deterministic routed settlement failure", async () => {
@@ -281,6 +364,7 @@ test("falls back only after a deterministic routed settlement failure", async ()
     },
   );
   assert.equal(deterministic.error, null);
+  assert.equal(deterministic.transactionHash, "0xfallback");
   assert.equal(deterministic.usedFallback, true);
   assert.equal(fallbackCalls, 1);
 
@@ -295,6 +379,7 @@ test("falls back only after a deterministic routed settlement failure", async ()
     },
   );
   assert.match(transport.error?.message || "", /timeout/i);
+  assert.equal(transport.transactionHash, null);
   assert.equal(transport.usedFallback, false);
   assert.equal(fallbackCalls, 1);
 });
@@ -500,6 +585,13 @@ test("splits a catch-up range into windows below the getLogs cap", () => {
   assert.deepEqual(capped[29], [23_201, 24_000]);
 });
 
+test("throttles EAB cursor writes to activity or heartbeat and skips no-op targets", () => {
+  assert.equal(shouldAdvanceEabCursor(101, 100, false, false), false);
+  assert.equal(shouldAdvanceEabCursor(101, 100, true, false), true);
+  assert.equal(shouldAdvanceEabCursor(101, 100, false, true), true);
+  assert.equal(shouldAdvanceEabCursor(100, 100, true, true), false);
+});
+
 test("deposit audit discovers a log returned by either configured RPC", async () => {
   const original = process.env[`CHAIN_${CHAIN_ID}_VERIFICATION_RPC_URLS`];
   process.env[`CHAIN_${CHAIN_ID}_VERIFICATION_RPC_URLS`] = "http://localhost:2/unused";
@@ -567,6 +659,7 @@ test("records an expired trace failure for review and settles the next deposit i
   const bridge = await import("../services/bridgeService");
   const { depositStateService: state } = await import("../services/depositStateService");
   const { blockTrackingService: blocks } = await import("../services/blockTrackingService");
+  const { depositQuarantineService: quarantine } = await import("../services/depositQuarantineService");
   const { getMissingReceiptGraceMs } = await import("../config");
   const { reconcileExternalDeposits } = await import("./alchemyPolling");
   const deposits = classifyDepositLogs([
@@ -577,13 +670,23 @@ test("records an expired trace failure for review and settles the next deposit i
   const [untraceable, healthy] = deposits;
   const error = new Error("Trace RPC disagreement");
   const effects: string[] = [];
+  let cursorWrites = 0;
   t.mock.method(cirrus, "getEnabledChains", async () => new Map([[CHAIN_ID, {
     externalChainId: CHAIN_ID, depositRouter: untraceable.depositRouter,
     lastProcessedBlock: 15, enabled: true, chainName: "test", custody: recipient,
   }]]));
   t.mock.method(recovery, "reconcileRecordedDepositReviews", async () => undefined);
   t.mock.method(blocks, "getEffectiveLastProcessedBlock", async () => 15);
-  t.mock.method(blocks, "updateLastProcessedBlockEverywhere", async () => undefined);
+  t.mock.method(blocks, "getEffectiveOnchainBlock", async () => 15);
+  t.mock.method(blocks, "getLastProcessedBlock", async () => 15);
+  t.mock.method(blocks, "updateLastProcessedBlockLocally", async () => undefined);
+  t.mock.method(blocks, "getLastOnchainCursorUpdatedAt", async () => Date.now());
+  t.mock.method(blocks, "updateLastProcessedBlockOnBlockchain", async () => { cursorWrites += 1; });
+  t.mock.method(blocks, "recordOnchainCursorUpdate", async () => undefined);
+  t.mock.method(quarantine, "listRawForRetry", async () => []);
+  t.mock.method(quarantine, "oldestUnresolvedRawBlock", async () => undefined);
+  t.mock.method(quarantine, "markRawTransactionReplayed", async () => undefined);
+  t.mock.method(quarantine, "markDepositReviewHandoff", async () => undefined);
   t.mock.method(rpc, "getCurrentBlockNumber", async () => 100);
   t.mock.method(rpc, "getChainLogs", async () => []);
   t.mock.method(state, "listReviews", async () => []);
@@ -615,6 +718,76 @@ test("records an expired trace failure for review and settles the next deposit i
   });
   await reconcileExternalDeposits(CHAIN_ID);
   assert.deepEqual(effects, ["review", "settle"]);
+  assert.equal(cursorWrites, 0, "null settlement/review results must not count rediscovered deposits as activity");
+});
+
+test("EAB scanning advances locally while blocked evidence clamps only the on-chain cursor", async t => {
+  const rpc = await import("../services/rpcService");
+  const cirrus = await import("../services/cirrusService");
+  const recovery = await import("../services/depositRecoveryService");
+  const auditCursor = await import("../services/depositAuditCursor");
+  const { depositStateService: state } = await import("../services/depositStateService");
+  const { blockTrackingService: blocks } = await import("../services/blockTrackingService");
+  const { depositQuarantineService: quarantine } = await import("../services/depositQuarantineService");
+  const { reconcileExternalDeposits } = await import("./alchemyPolling");
+  const log = makeLog("DepositRouted", `0x${"de".repeat(32)}`, 7);
+  const deposit = classifyDepositLogs([log], CHAIN_ID).standardDeposits[0];
+  const effects: string[] = [];
+  const ranges: number[][] = [];
+  let pruneBefore = -1;
+  const priorConfirmations = process.env[`CHAIN_${CHAIN_ID}_DEPOSIT_CONFIRMATIONS`];
+  process.env[`CHAIN_${CHAIN_ID}_DEPOSIT_CONFIRMATIONS`] = "1";
+  t.after(() => {
+    if (priorConfirmations === undefined) delete process.env[`CHAIN_${CHAIN_ID}_DEPOSIT_CONFIRMATIONS`];
+    else process.env[`CHAIN_${CHAIN_ID}_DEPOSIT_CONFIRMATIONS`] = priorConfirmations;
+  });
+  t.mock.method(cirrus, "getEnabledChains", async () => new Map([[CHAIN_ID, {
+    externalChainId: CHAIN_ID, depositRouter: deposit.depositRouter,
+    lastProcessedBlock: 1, enabled: true, chainName: "test", custody: recipient,
+  }]]));
+  t.mock.method(recovery, "reconcileRecordedDepositReviews", async () => undefined);
+  t.mock.method(auditCursor.depositAuditCursor, "get", async () => undefined);
+  t.mock.method(auditCursor.depositAuditCursor, "set", async () => undefined);
+  t.mock.method(blocks, "getEffectiveLastProcessedBlock", async () => 100);
+  t.mock.method(blocks, "getEffectiveOnchainBlock", async () => 1);
+  t.mock.method(blocks, "getLastProcessedBlock", async () => 100);
+  t.mock.method(blocks, "getLastOnchainCursorUpdatedAt", async () => 0);
+  t.mock.method(blocks, "updateLastProcessedBlockLocally", async (_chain, block) => {
+    assert.equal(block, 3_000);
+    effects.push("local");
+  });
+  t.mock.method(blocks, "updateLastProcessedBlockOnBlockchain", async (_chain, block) => {
+    assert.equal(block, 49);
+    effects.push("onchain");
+  });
+  t.mock.method(blocks, "recordOnchainCursorUpdate", async (_chain, block) => {
+    assert.equal(block, 49);
+    effects.push("onchain-record");
+  });
+  t.mock.method(quarantine, "listRawForRetry", async () => [{ log }] as any);
+  t.mock.method(quarantine, "markRawTransactionReplayed", async () => {
+    effects.push("retry-durable");
+  });
+  t.mock.method(quarantine, "oldestUnresolvedRawBlock", async () => 60);
+  t.mock.method(quarantine, "markDepositReviewHandoff", async () => undefined);
+  t.mock.method(rpc, "getCurrentBlockNumber", async () => 3_000);
+  t.mock.method(rpc, "getDepositAuditLogs", async () => []);
+  t.mock.method(rpc, "getChainLogs", async (_chain, from, to) => {
+    ranges.push([from, to]);
+    return [];
+  });
+  t.mock.method(rpc, "getBlockTimestamp", async () => Date.now());
+  t.mock.method(state, "listReviews", async () => []);
+  t.mock.method(state, "upsert", async incoming => ({ deposit: incoming, status: "pending" as const }));
+  t.mock.method(state, "list", async () => []);
+  t.mock.method(state, "oldestPendingBlock", async () => 50);
+  t.mock.method(state, "pruneSettled", async (_chain, block) => { pruneBefore = block; });
+
+  await reconcileExternalDeposits(CHAIN_ID);
+
+  assert.equal(ranges[0][0], 37, "pending evidence must not rewind the local discovery scan");
+  assert.deepEqual(effects, ["retry-durable", "local", "onchain", "onchain-record"]);
+  assert.equal(pruneBefore, 0, "pruning follows the calculated safe target, not the local scan target");
 });
 
 test("confirmation policy fails closed after runtime environment changes", async (t) => {
@@ -701,6 +874,7 @@ test("approved reviews settle automatically, isolate failures, and respect retry
   const recovery = await import("../services/depositRecoveryService");
   const { depositStateService: state } = await import("../services/depositStateService");
   const { blockTrackingService: blocks } = await import("../services/blockTrackingService");
+  const { depositQuarantineService: quarantine } = await import("../services/depositQuarantineService");
   const { reconcileExternalDeposits } = await import("./alchemyPolling");
   const logger = await import("../utils/logger");
   const deposits = classifyDepositLogs([1, 2, 3].map(id => makeLog("DepositRouted", `0x${String(id).repeat(64)}`, id)), CHAIN_ID).standardDeposits;
@@ -713,6 +887,12 @@ test("approved reviews settle automatically, isolate failures, and respect retry
   t.mock.method(state, "oldestPendingBlock", async () => undefined);
   t.mock.method(state, "pruneSettled", async () => undefined);
   t.mock.method(blocks, "getEffectiveLastProcessedBlock", async () => 100);
+  t.mock.method(blocks, "getEffectiveOnchainBlock", async () => 100);
+  t.mock.method(blocks, "getLastProcessedBlock", async () => 100);
+  t.mock.method(blocks, "getLastOnchainCursorUpdatedAt", async () => Date.now());
+  t.mock.method(quarantine, "listRawForRetry", async () => []);
+  t.mock.method(quarantine, "oldestUnresolvedRawBlock", async () => undefined);
+  t.mock.method(quarantine, "markDepositReviewHandoff", async () => undefined);
   t.mock.method(rpc, "isChainConfigured", () => true);
   t.mock.method(rpc, "getCurrentBlockNumber", async () => 100);
   t.mock.method(logger, "logError", () => {});
@@ -740,6 +920,7 @@ test("operational settlement failures do not promote deposits to review; evidenc
   const { processingIssue } = await import("../utils/processingIssues");
   const { depositStateService: state } = await import("../services/depositStateService");
   const { blockTrackingService: blocks } = await import("../services/blockTrackingService");
+  const { depositQuarantineService: quarantine } = await import("../services/depositQuarantineService");
   const { reconcileExternalDeposits } = await import("./alchemyPolling");
   const deposits = classifyDepositLogs([1, 2, 3, 4].map(id => makeLog("DepositRouted", `0x${String(id).repeat(64)}`, id)), CHAIN_ID).standardDeposits;
   t.mock.method(cirrus, "getEnabledChains", async () => new Map([[CHAIN_ID, { externalChainId: CHAIN_ID,
@@ -753,6 +934,12 @@ test("operational settlement failures do not promote deposits to review; evidenc
   t.mock.method(state, "oldestPendingBlock", async () => undefined);
   t.mock.method(state, "pruneSettled", async () => undefined);
   t.mock.method(blocks, "getEffectiveLastProcessedBlock", async () => 100);
+  t.mock.method(blocks, "getEffectiveOnchainBlock", async () => 100);
+  t.mock.method(blocks, "getLastProcessedBlock", async () => 100);
+  t.mock.method(blocks, "getLastOnchainCursorUpdatedAt", async () => Date.now());
+  t.mock.method(quarantine, "listRawForRetry", async () => []);
+  t.mock.method(quarantine, "oldestUnresolvedRawBlock", async () => undefined);
+  t.mock.method(quarantine, "markDepositReviewHandoff", async () => undefined);
   t.mock.method(rpc, "isChainConfigured", () => true);
   t.mock.method(rpc, "getCurrentBlockNumber", async () => 100);
   t.mock.method(verification, "verifyDetectedDepositsBatch", async () => new Map(deposits.map(d => [verification.depositIdentity(d), { state: "verified" as const }])));
