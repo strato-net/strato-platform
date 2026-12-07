@@ -1089,6 +1089,29 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
       });
     };
 
+    // TEMPORARY (private#277): record every request the in-page wallet refuses. Remove before merge.
+    type InPageWallet = {
+      request?: (args: { method: string; params?: unknown }) => Promise<unknown>;
+      __baseRequest?: (args: { method: string; params?: unknown }) => Promise<unknown>;
+    };
+    const walletLog: string[] = [];
+    const inPageWallet = (window as { ethereum?: InPageWallet }).ethereum;
+    const baseWalletRequest = inPageWallet?.__baseRequest ?? inPageWallet?.request;
+    if (inPageWallet && baseWalletRequest) {
+      inPageWallet.__baseRequest = baseWalletRequest;
+      inPageWallet.request = async (args) => {
+        try {
+          return await baseWalletRequest.call(inPageWallet, args);
+        } catch (e) {
+          const refused = e as { code?: unknown; message?: string; data?: unknown };
+          const first = Array.isArray(args.params) ? args.params[0] : undefined;
+          const keys = first && typeof first === "object" ? ` keys=${Object.keys(first).join(",")}` : "";
+          walletLog.push(`${args.method}${keys} -> ${refused.code} ${refused.message} ${refused.data ? JSON.stringify(refused.data) : ""}`.slice(0, 420));
+          throw e;
+        }
+      };
+    }
+
     try {
       const activeChainId = currentNetwork.chainId;
       const activeChainIdNumber = Number(activeChainId);
@@ -1391,7 +1414,11 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
       }
       const walletChain = (window as { ethereum?: { chainId?: string } }).ethereum?.chainId;
       const connectorChain = await connector?.getChainId?.().catch(() => "?");
-      const rawError = `[debug] ${rawParts.join(" <- ")} [walletChain=${walletChain} connectorChain=${connectorChain} pageChain=${chainId} expected=${expectedChainId} connector=${connector?.id}]`
+      const permitted = !inPageWallet || !baseWalletRequest ? "n/a" : await baseWalletRequest.call(inPageWallet, { method: "wallet_getPermissions" })
+        .then((list) => (list as { parentCapability?: string; caveats?: { value?: unknown }[] }[])
+          .map((p) => `${p.parentCapability}=${JSON.stringify(p.caveats?.map((c) => c.value))}`).join(" ; "))
+        .catch((e: { code?: unknown; message?: string }) => `failed ${e?.code} ${e?.message}`);
+      const rawError = `[wallet] ${walletLog.join(" ;; ") || "no refused request recorded"} [permissions] ${permitted} [debug] ${rawParts.join(" <- ")} [walletChain=${walletChain} connectorChain=${connectorChain} pageChain=${chainId} expected=${expectedChainId} connector=${connector?.id} from=${externalSenderHex}]`
         .replace(/(\S{28})/g, "$1 ");
       if (live()) {
         setCurrentStep("error");
@@ -1410,6 +1437,7 @@ const BridgeIn: React.FC<BridgeInProps> = ({ guestMode = false, fundingMode: ext
         duration: 3000,
       });
     } finally {
+      if (inPageWallet && baseWalletRequest) inPageWallet.request = baseWalletRequest;
       if (live()) setIsLoading(false);
     }
   };
