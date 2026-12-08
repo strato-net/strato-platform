@@ -25,10 +25,12 @@ test("EAB restart recovers the external refund and waits for verifier proof befo
   t.mock.method(cirrus, "getRecordedDepositReviews", async () => [record] as any);
   t.mock.method(cirrus, "getDepositRefundVault", async () => addr("2"));
   t.mock.method(event, "recoverDepositObservation", () => ({ ...record, externalChainId: 1, depositRouter: addr("5"), depositId: "7", targetStratoToken: addr("6") }) as any);
-  t.mock.method(rpc, "getTransactionReceiptsBatch", async () => new Map([[blockHash, {}]]) as any);
+  t.mock.method(rpc, "getTransactionReceiptsBatch", async () => new Map([[blockHash, { blockNumber: "0x64" }]]) as any);
   t.mock.method(bridge, "getStratoNetworkId", async () => 90071992547409939999n);
   let logs = [{ transactionHash: hash }];
-  const provider = { getBlock: async () => ({ timestamp: 1000, number: 112 }), getLogs: async () => logs,
+  const scanned: number[] = [];
+  const provider = { getBlock: async (tag: any) => tag === "latest" ? { timestamp: 1000, number: 112 } : { timestamp: tag * 8, number: tag },
+    getLogs: async ({ fromBlock }: any) => { scanned.push(fromBlock); return logs; },
     call: async ({ data }: any) => {
       const name = iface.parseTransaction({ data })!.name;
       const values: Record<string, any> = { signerSetVersion: 1, maxAuthorizationValiditySeconds: 1800, depositRefundId: blockHash, refundedDeposits: true };
@@ -53,6 +55,7 @@ test("EAB restart recovers the external refund and waits for verifier proof befo
   logs = [];
   await assert.rejects(recoverExternalDepositRefund(1, addr("5"), "7"), /event not found/);
   assert.equal(execute.mock.callCount(), 1, "a replay flag alone is not refund evidence");
+  assert.equal(Math.min(...scanned), 100, "the refund event is searched from the deposit block, not from genesis");
 });
 
 test("EAB deposit refunds reuse and replace persisted Safe approval proposals", async t => {
@@ -75,7 +78,7 @@ test("EAB deposit refunds reuse and replace persisted Safe approval proposals", 
     return "recorded";
   });
   t.mock.method(event, "recoverDepositObservation", () => ({ ...record, externalChainId: 1, depositRouter: addr("5"), depositId: "7", targetStratoToken: addr("6") }) as any);
-  t.mock.method(rpc, "getTransactionReceiptsBatch", async () => new Map([[blockHash, {}]]) as any);
+  t.mock.method(rpc, "getTransactionReceiptsBatch", async () => new Map([[blockHash, { blockNumber: "0x64" }]]) as any);
   t.mock.method(bridge, "getStratoNetworkId", async () => 90071992547409939999n);
   const validity = 604800;
   let timestamp = 1000, currentNonce = 0;
@@ -175,12 +178,14 @@ test("native Safe refunds survive restart, deduplicate proposals, replace stale 
   t.mock.method(bridgeService, "getStratoNetworkId", async () => 90071992547409939999n);
   let originalVerified = true;
   const d: any = { depositId: "d".repeat(64), bridgeStatus: "7", externalChainId: "1", externalBridge: addr("2"),
-    externalRedemptionId: "7", representationToken: addr("3"), externalSender: addr("4"), stratoTokenAmount: "100" };
+    externalRedemptionId: "7", representationToken: addr("3"), externalSender: addr("4"), stratoTokenAmount: "100", externalTxHash: blockHash, requestedAt: "2000" };
   t.mock.method(native, "verifyNativeRedemptionsBatch", async () => new Map([[d.depositId, originalVerified]]));
   const iface = new Interface(NATIVE_REFUND_ABI);
   const validity = 604800n;
   let refunded = false, timestamp = 1000, signerSetVersion = 3, head = 111, currentNonce = 0, approvedUntil = 0n, recorded: string | undefined;
-  const provider = { getBlock: async () => ({ timestamp, number: 112 }), getLogs: async () => [{ transactionHash: hash }],
+  const scanned: number[] = [];
+  const provider = { getBlock: async (tag: any) => tag === "latest" ? { timestamp, number: 112 } : { timestamp: tag * 8, number: tag },
+    getLogs: async ({ fromBlock }: any) => { scanned.push(fromBlock); return [{ transactionHash: hash }]; },
     call: async ({ data }: any) => {
       const parsed = iface.parseTransaction({ data })!;
       const value = parsed.name === "hasRole" ? parsed.args[1].toLowerCase() === addr("1")
@@ -225,7 +230,7 @@ test("native Safe refunds survive restart, deduplicate proposals, replace stale 
   });
   const refundEvent = { address: d.externalBridge, ...iface.encodeEventLog(iface.getEvent("RedemptionRefunded")!, [7, d.representationToken, d.externalSender, 100]) };
   let receipt: any = { transactionHash: hash, blockHash, status: "0x1", blockNumber: "0x64", logs: [refundEvent] };
-  t.mock.method(rpc, "getTransactionReceiptsBatch", async () => new Map([[hash, receipt]]));
+  t.mock.method(rpc, "getTransactionReceiptsBatch", async () => new Map([[hash, receipt], [blockHash, { blockNumber: "0x64" }]]));
   t.mock.method(rpc, "getVerificationBlockNumber", async () => head);
   t.mock.method(rpc, "getFinalizedBlockNumber", async () => head);
   t.mock.method(rpc, "getVerifiedBlockHash", async () => blockHash);
@@ -271,6 +276,7 @@ test("native Safe refunds survive restart, deduplicate proposals, replace stale 
   receipt = { ...receipt, logs: [refundEvent] };
   await recoverNativeDepositRefund(d);
   assert.equal(evidenceRecords, 1); assert.equal(proposals, 5);
+  assert.equal(Math.min(...scanned), 100, "the refund event is searched from the burn's block, not from genesis or the STRATO request time");
   await recoverNativeDepositRefund(d);
   assert.equal(evidenceRecords, 1, "retries do not re-record evidence");
   assert.equal(finalized, 2);

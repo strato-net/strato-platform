@@ -607,7 +607,6 @@ test.beforeEach(async (t: any) => {
   nativeCursorRewindEvent = false;
   nativeScanMaxWindows = 1;
   process.env.NATIVE_REPRESENTATION_BRIDGE_DEPLOYMENT_BLOCK = "1";
-  process.env.BRIDGE_CURSOR_HEARTBEAT_MS = String(Number.MAX_SAFE_INTEGER);
   t.mock.method(config, "getNativeScanMaxWindowsPerPoll", () => nativeScanMaxWindows);
   t.mock.method(cirrus, "getNativeRedemptionCursorState", async () => ({ ...nativeCursorState }));
   t.mock.method(cirrus, "hasNativeRedemptionCursorRewind", async () => nativeCursorRewindEvent);
@@ -717,7 +716,7 @@ test("native discovery ignores an unpaused stale lower cursor read", async t => 
   t.mock.method(cirrus, "getRecordedNativeRedemptions", async () => []);
   let state: import("../types").NativeScanCheckpoint = {
     block: 3000, hash, reconciliationBlock: 1, bridge: address("5"),
-    lastObservedOnchainBlock: 3000,
+    lastObservedOnchainBlock: 3000, lastOnchainCursorUpdatedAt: Date.now(),
   };
   t.mock.method(cursor, "getCheckpoint", async () => state);
   t.mock.method(cursor, "saveCheckpoint", async (_chain, next) => { state = next; });
@@ -745,7 +744,7 @@ test("native discovery accepts an event-backed owner rewind after unpause", asyn
   t.mock.method(cirrus, "getRecordedNativeRedemptions", async () => []);
   let state: import("../types").NativeScanCheckpoint = {
     block: 3000, hash, reconciliationBlock: 1, bridge: address("5"),
-    lastObservedOnchainBlock: 3000,
+    lastObservedOnchainBlock: 3000, lastOnchainCursorUpdatedAt: Date.now(),
   };
   t.mock.method(cursor, "getCheckpoint", async () => state);
   t.mock.method(cursor, "saveCheckpoint", async (_chain, next) => { state = next; });
@@ -765,7 +764,6 @@ test("native discovery bounds catch-up and heartbeats the safe cursor", async t 
   nativeScanMaxWindows = 30;
   process.env.CHAIN_1_NATIVE_REPRESENTATION_BRIDGE_ADDRESS = address("5");
   process.env.CHAIN_1_DEPOSIT_CONFIRMATIONS = "12";
-  process.env.BRIDGE_CURSOR_HEARTBEAT_MS = "1";
   t.mock.method(rpc, "isChainConfigured", () => true);
   t.mock.method(rpc, "getVerificationBlockNumber", async () => 100012);
   t.mock.method(rpc, "getFinalizedBlockNumber", async () => 100000);
@@ -829,7 +827,6 @@ test("native malformed logs are durable, clamp only the on-chain cursor, and rem
   nativeCursorState = { lastProcessedBlock: 1, depositsPaused: false };
   process.env.CHAIN_1_NATIVE_REPRESENTATION_BRIDGE_ADDRESS = address("5");
   process.env.CHAIN_1_DEPOSIT_CONFIRMATIONS = "12";
-  process.env.BRIDGE_CURSOR_HEARTBEAT_MS = "1";
   t.mock.method(rpc, "isChainConfigured", () => true);
   t.mock.method(rpc, "getVerificationBlockNumber", async () => 3012);
   t.mock.method(rpc, "getFinalizedBlockNumber", async () => 3000);

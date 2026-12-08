@@ -65,6 +65,24 @@ async function getRowsByIds(
   return result;
 }
 
+// Rows of an ExternalAssetBridge mapping keyed by (chain, router, deposit ID), read for the given deposits only.
+async function getRowsForDeposits(table: string, deposits: any[]): Promise<any[]> {
+  const result: any[] = [];
+  for (const chainId of new Set(deposits.map((row) => String(row.key)))) {
+    const rows = deposits.filter((row) => String(row.key) === chainId);
+    for (let offset = 0; offset < rows.length; offset += CIRRUS_FILTER_BATCH_SIZE) {
+      result.push(...await getPaginatedRows(`/${EXTERNAL_ASSET_BRIDGE_URL}-${table}`, {
+        params: {
+          address: `eq.${externalAssetBridgeAddress}`, key: `eq.${chainId}`,
+          or: `(${rows.slice(offset, offset + CIRRUS_FILTER_BATCH_SIZE).map((row) => `and(key2.eq.${row.key2},key3.eq.${row.key3})`).join(",")})`,
+          select: "key,key2,key3,value", order: "key2.asc,key3.asc",
+        },
+      }));
+    }
+  }
+  return result;
+}
+
 export const getBridgeEmailTokens = async (addresses: string[]): Promise<Map<string, BridgeEmailToken>> => {
   const ids = addresses.map(address => toCirrusAddress(address)!).filter(address => /^[a-f0-9]{40}$/.test(address));
   const rows = await getRowsByIds("/BlockApps-Token", ids, { timeout: EMAIL_METADATA_TIMEOUT_MS,
@@ -860,16 +878,11 @@ export const getRecordedDepositReviews = async (
 };
 
 export const getDepositReviewApprovals = async (externalChainId: number): Promise<Set<string>> => {
-  const [rows, pending] = await Promise.all([
-    getPaginatedRows(`/${EXTERNAL_ASSET_BRIDGE_URL}-depositReviewApprovals`, {
-      params: { address: `eq.${externalAssetBridgeAddress}`, key: `eq.${externalChainId}`,
-        select: "key2,key3,value", order: "key2.asc,key3.asc" },
-    }),
-    getPaginatedRows(`/${EXTERNAL_ASSET_BRIDGE_URL}-deposits`, {
-      params: { address: `eq.${externalAssetBridgeAddress}`, key: `eq.${externalChainId}`,
-        "value->>status": "eq.2", select: "key2,key3", order: "key2.asc,key3.asc" },
-    }),
-  ]);
+  const pending = await getPaginatedRows(`/${EXTERNAL_ASSET_BRIDGE_URL}-deposits`, {
+    params: { address: `eq.${externalAssetBridgeAddress}`, key: `eq.${externalChainId}`,
+      "value->>status": "eq.2", select: "key,key2,key3", order: "key2.asc,key3.asc" },
+  });
+  const rows = await getRowsForDeposits("depositReviewApprovals", pending);
   const identity = (row: any) => `${toCirrusAddress(row.key2)}:${row.key3}`;
   const pendingIds = new Set(pending.map(identity));
   return new Set(rows.filter(row => pendingIds.has(identity(row)) && typeof row.value === "string" &&
@@ -954,15 +967,15 @@ export const getBridgeReviewRecords = async () => {
     address ? getPaginatedRows(`/${contract}-${table}`, { params: {
       address: `eq.${address}`, select: "key,value", order: "key.asc", ...filters,
     } }) : Promise.resolve([]);
-  const [deposits, withdrawals, nativeDeposits, nativeWithdrawals, eabRefundProposals] = await Promise.all([
+  const [deposits, withdrawals, nativeDeposits, nativeWithdrawals] = await Promise.all([
     read(EXTERNAL_ASSET_BRIDGE_URL, externalAssetBridgeAddress, "deposits", { select: "key,key2,key3,value", order: "key.asc,key2.asc,key3.asc", "value->>status": `in.(0,${"0".repeat(40)},2,7,8)` }),
     read(EXTERNAL_ASSET_BRIDGE_URL, externalAssetBridgeAddress, "withdrawals", { "value->>status": "in.(2,3)" }),
     read(NATIVE_BRIDGE_URL, nativeBridgeAddress, "deposits", { "value->>bridgeStatus": "in.(2,4,7)" }),
     read(NATIVE_BRIDGE_URL, nativeBridgeAddress, "withdrawals", { "value->>bridgeStatus": `in.(2,${ExternalBridgeStatus.CANCELLATION_PENDING})` }),
-    read(EXTERNAL_ASSET_BRIDGE_URL, externalAssetBridgeAddress, "depositRefundProposals",
-      { select: "key,key2,key3,value", order: "key.asc,key2.asc,key3.asc" }),
   ]);
-  const [reviews, authorizations, refundProposals, refundEvidence] = await Promise.all([getRowsByIds(`/${EXTERNAL_ASSET_BRIDGE_URL}-withdrawalManualReviews`,
+  const [eabRefundProposals, reviews, authorizations, refundProposals, refundEvidence] = await Promise.all([
+    getRowsForDeposits("depositRefundProposals", deposits.filter(row => String(row.value.status) === "8")),
+    getRowsByIds(`/${EXTERNAL_ASSET_BRIDGE_URL}-withdrawalManualReviews`,
     withdrawals.filter(row => String(row.value.status) === "2").map(row => String(row.key)),
     { params: { address: `eq.${externalAssetBridgeAddress}`, select: "key,value", order: "key.asc" } }),
     getRowsByIds(`/${EXTERNAL_ASSET_BRIDGE_URL}-withdrawalAuthorizations`,

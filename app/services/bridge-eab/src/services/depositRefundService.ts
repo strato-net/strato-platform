@@ -148,6 +148,14 @@ const ensureNativeRedemptionRefundApproval = async (
   );
 };
 
+// A refund cannot precede the deposit or burn it returns, so that transaction's block bounds the event search.
+const receiptBlockTimestamp = async (provider: ReturnType<typeof getChainProvider>, receipt: any): Promise<string> => {
+  if (!receipt || receipt.__rpcDisagreement) throw new Error("Original receipt unavailable for refund recovery");
+  const block = await provider.getBlock(Number(BigInt(receipt.blockNumber)));
+  if (!block) throw new Error("Original block unavailable for refund recovery");
+  return String(block.timestamp);
+};
+
 export const recoverNativeDepositRefund = async (d: NativeDepositInfo): Promise<void> => {
   if (Number(d.bridgeStatus) !== 7) throw new Error("Native refund decision is unavailable");
   const verified = await verifyNativeRedemptionsBatch([d]);
@@ -160,7 +168,8 @@ export const recoverNativeDepositRefund = async (d: NativeDepositInfo): Promise<
   const bridge = new Contract(destination, NATIVE_REFUND_ABI, provider);
   let hash: string;
   if (await bridge.refundedRedemptions(d.externalRedemptionId)) {
-    hash = await getEventTransactionHash(provider, destination, "RedemptionRefunded", String(d.externalRedemptionId), "0", iface);
+    const burnReceipt = (await getTransactionReceiptsBatch(chainId, [d.externalTxHash])).get(d.externalTxHash);
+    hash = await getEventTransactionHash(provider, destination, "RedemptionRefunded", String(d.externalRedemptionId), await receiptBlockTimestamp(provider, burnReceipt), iface);
   } else {
     const block = await provider.getBlock("latest");
     if (!block) throw new Error("Native refund RPC unavailable");
@@ -333,8 +342,8 @@ export const recoverExternalDepositRefund = async (chainId: number, router: stri
   const records = await getRecordedDepositReviews(chainId, { depositRouter: router, depositId: id }, "8");
   if (records.length !== 1) throw new Error("Deposit refund decision is unavailable");
   const record = records[0];
-  const receipts = await getTransactionReceiptsBatch(chainId, [record.externalTxHash]);
-  const observed = recoverDepositObservation(record, receipts.get(record.externalTxHash), true);
+  const receipt = (await getTransactionReceiptsBatch(chainId, [record.externalTxHash])).get(record.externalTxHash);
+  const observed = recoverDepositObservation(record, receipt, true);
   const deposit = { ...observed, stratoToken: observed.targetStratoToken,
     action: "action" in observed ? observed.action : "0", actionToken: "actionToken" in observed ? observed.actionToken : "0x" + "0".repeat(40),
     minFinalOut: "minFinalOut" in observed ? observed.minFinalOut : "0" };
@@ -357,7 +366,7 @@ export const recoverExternalDepositRefund = async (chainId: number, router: stri
   const refundId = await vault.depositRefundId(a.depositRouter, id);
   let refundTxHash: string;
   if (await vault.refundedDeposits(refundId)) {
-    refundTxHash = await getEventTransactionHash(provider, vaultAddress, "DepositRefunded", refundId, "0", new Interface(DEPOSIT_REFUND_ABI));
+    refundTxHash = await getEventTransactionHash(provider, vaultAddress, "DepositRefunded", refundId, await receiptBlockTimestamp(provider, receipt), new Interface(DEPOSIT_REFUND_ABI));
   } else {
     const reviewDigest = String(await vault.depositRefundReviewDigest(a));
     const approvedUntil = BigInt(await vault.depositRefundApprovalDeadline(reviewDigest));

@@ -13,7 +13,7 @@ import {
   getMissingReceiptGraceMs,
   getReviewRecordRetryMs,
   getSettlementRetryGraceMs,
-  getBridgeCursorHeartbeatMs,
+  BRIDGE_CURSOR_HEARTBEAT_MS,
   WAD,
 } from "../config";
 import { WebSocketProvider } from "ethers";
@@ -633,7 +633,7 @@ const pollChainForDepositsUnlocked = async (chainInfo: ChainInfo) => {
     effectiveOnchainBlock,
   );
   const heartbeatDue = Date.now() - await blockTrackingService.getLastOnchainCursorUpdatedAt(externalChainId) >=
-    getBridgeCursorHeartbeatMs();
+    BRIDGE_CURSOR_HEARTBEAT_MS;
   if (shouldAdvanceEabCursor(cursorTarget, effectiveOnchainBlock, depositActivity, heartbeatDue)) {
     await blockTrackingService.updateLastProcessedBlockOnBlockchain(externalChainId, cursorTarget);
     await blockTrackingService.recordOnchainCursorUpdate(externalChainId, cursorTarget);

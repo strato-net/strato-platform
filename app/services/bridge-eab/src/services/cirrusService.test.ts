@@ -165,10 +165,11 @@ test("email token metadata batches and paginates, retaining precision without gu
 
 test("admin review queries paginate both bridges and retain instant native withdrawals", async t => {
   const withdrawals = Array.from({ length: 45 }, (_, i) => ({ ...withdrawal(i), value: { ...withdrawal(i).value, status: i % 2 ? "3" : "2" } }));
-  const deposits = Array.from({ length: 7 }, (_, i) => ({ ...deposit(i), value: { ...deposit(i).value, status: "2" } }));
+  const deposits = Array.from({ length: 7 }, (_, i) => ({ ...deposit(i), value: { ...deposit(i).value, status: i ? "2" : "8" } }));
   const calls = await mockCirrus(t, {
     [`${external}-withdrawals`]: withdrawals,
     [`${external}-deposits`]: deposits,
+    [`${external}-depositRefundProposals`]: deposits.map(row => ({ key: row.key, key2: row.key2, key3: row.key3, value: "a".repeat(64) })),
     [`${external}-withdrawalManualReviews`]: withdrawals.map(row => ({ key: row.key, value: {} })),
     [`${external}-withdrawalAuthorizations`]: withdrawals.map(row => ({ key: row.key, value: {} })),
     [`${native}-withdrawals`]: [false, true].map((useInstantPath, i) => ({ key: String(i), value: { bridgeStatus: "2", useInstantPath } })),
@@ -181,6 +182,10 @@ test("admin review queries paginate both bridges and retain instant native withd
   assert.equal(records.authorizations.length, 22);
   assert.deepEqual(records.nativeWithdrawals.map(row => row.key), ["0", "1"]);
   assert.ok(calls.every(call => call.params.address === `eq.${"1".repeat(40)}`));
+  assert.deepEqual(records.deposits.map(row => row.value.refundProposalHash), ["a".repeat(64), ...Array(6).fill(undefined)]);
+  const proposalReads = calls.filter(call => call.path.endsWith("-depositRefundProposals"));
+  assert.ok(proposalReads.length > 0 && proposalReads.every(call => call.params.or.split("and(").length === 2),
+    "refund proposals are read for refund-pending deposits only, not the whole table");
 });
 
 test("review outcomes require a terminal funds state, never just a rejected or absent record", async t => {
@@ -257,7 +262,7 @@ test("paused and disabled chains retain READY recovery using the committed vault
 });
 
 test("review approval scan ignores zero and malformed values and preserves large IDs", async t => {
-  await mockCirrus(t, {
+  const calls = await mockCirrus(t, {
     [`${external}-deposits`]: ["2", "2", "2", "2", "8", "7", "4"].map((status, index) => ({ key: "1", key2: router, key3: id(index + 1), value: { status } })),
     [`${external}-depositReviewApprovals`]: [
     { key: "1", key2: router, key3: id(1), value: "a".repeat(64) },
@@ -268,6 +273,8 @@ test("review approval scan ignores zero and malformed values and preserves large
   ] });
   const { getDepositReviewApprovals } = await import("./cirrusService");
   assert.deepEqual([...await getDepositReviewApprovals(1)], [`${router}:${id(1)}`, `${router}:${id(2)}`]);
+  assert.ok(calls.filter(call => call.path.endsWith("-depositReviewApprovals")).every(call => call.params.or.split("and(").length === 5),
+    "approvals are read for pending deposits only, not the whole table");
 });
 
 for (const [method, table, rows, identity] of [

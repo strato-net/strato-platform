@@ -344,7 +344,9 @@ test("loads verification state from Cirrus", async () => {
     json: async () => body,
   });
   let actionsEnabled = false;
+  const requested = [];
   const fetchImpl = async (url) => {
+    requested.push(url);
     if (url === "https://strato.example/strato-api/eth/v1.2/metadata") return response({ networkID: settings.sourceChainId });
     if (/BlockApps-(TokenFactory|PriceOracle|Token)\?/.test(url)) return response([{ address: ADDRESS, status: 2, _symbol: "USDST", tokenFactory: ADDRESS }]);
     if (url.includes("ExternalAssetBridge-mintPolicies")) return response(settings.mintPolicies.map((policy) => ({ key: policy.token, value: policy })));
@@ -471,6 +473,14 @@ test("loads verification state from Cirrus", async () => {
     ).status,
     "PASSED",
   );
+  const truncated = async (url) => url.includes("ExternalAssetBridge-settlementVerifiers")
+    ? response(Array.from({ length: 10000 }, () => ({ key: "a".repeat(40) })))
+    : fetchImpl(url);
+  await assert.rejects(
+    verifyConfiguration(settings, "verify-initialize", { nodeUrl: "https://strato.example", token: "token", fetchImpl: truncated }),
+    /settlementVerifiers returned 10000 rows and may be truncated/,
+  );
+  assert.ok(!/limit=(?!10000\b)\d{5,}/.test(requested.join(" ")), "no Cirrus read asks for more than 10,000 rows");
 });
 
 

@@ -331,6 +331,9 @@ function compareActions(settings, state, diagnostics) {
   return errors;
 }
 
+// Cirrus drops rows past its row limit without an error, so a full response is treated as truncated.
+const CIRRUS_MAX_ROWS = 10000;
+
 async function cirrusSearch(nodeUrl, token, table, params, fetchImpl = fetch) {
   const query = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
@@ -348,6 +351,9 @@ async function cirrusSearch(nodeUrl, token, table, params, fetchImpl = fetch) {
     );
   }
   const body = await response.json();
+  if (params.limit === CIRRUS_MAX_ROWS && body.length >= CIRRUS_MAX_ROWS) {
+    throw new Error(`${table} returned ${body.length} rows and may be truncated`);
+  }
   return Array.isArray(body) ? body : [];
 }
 
@@ -434,7 +440,7 @@ async function fetchInitializationState(settings, nodeUrl, token, fetchImpl) {
           address: `eq.${bridgeAddress}`,
           value: "eq.true",
           select: "key",
-          limit: 20000,
+          limit: CIRRUS_MAX_ROWS,
         },
         fetchImpl,
       ),
@@ -446,7 +452,7 @@ async function fetchInitializationState(settings, nodeUrl, token, fetchImpl) {
           address: `eq.${routerAddress}`,
           value: "eq.true",
           select: "key",
-          limit: 20000,
+          limit: CIRRUS_MAX_ROWS,
         },
         fetchImpl,
       ),
@@ -498,7 +504,7 @@ async function fetchRouteState(settings, nodeUrl, token, fetchImpl) {
     address: `eq.${bridgeAddress}`,
     key2: `in.(${chainIds.join(",")})`,
     select: "key,key2,key3,value",
-    limit: 20000,
+    limit: CIRRUS_MAX_ROWS,
   };
   const [chainRows, routeRows, rebaseRows, mintRows] = await Promise.all([
     cirrusSearch(
@@ -509,7 +515,7 @@ async function fetchRouteState(settings, nodeUrl, token, fetchImpl) {
         address: `eq.${bridgeAddress}`,
         key: `in.(${chainIds.join(",")})`,
         select: "key,value",
-        limit: 20000,
+        limit: CIRRUS_MAX_ROWS,
       },
       fetchImpl,
     ),
@@ -528,7 +534,7 @@ async function fetchRouteState(settings, nodeUrl, token, fetchImpl) {
       fetchImpl,
     ),
     cirrusSearch(nodeUrl, token, "BlockApps-ExternalAssetBridge-mintPolicies", {
-      address: `eq.${bridgeAddress}`, select: "key,value", limit: 20000,
+      address: `eq.${bridgeAddress}`, select: "key,value", limit: CIRRUS_MAX_ROWS,
     }, fetchImpl),
   ]);
   return {
@@ -559,7 +565,7 @@ async function fetchActionState(settings, nodeUrl, token, fetchImpl) {
       address: `eq.${bridgeAddress}`,
       key2: `in.(${chainIds.join(",")})`,
       select: "key,key2,key3,value",
-      limit: 20000,
+      limit: CIRRUS_MAX_ROWS,
     },
     fetchImpl,
   );

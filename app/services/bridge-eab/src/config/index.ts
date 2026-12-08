@@ -15,6 +15,7 @@ export const RPC_BATCH_LIMIT = 20;
 export const TRACE_RPC_PROBE_BLOCKS = 20;
 export const TRACE_RPC_PROBE_TRANSACTIONS_PER_BLOCK = 3;
 export const CIRRUS_PAGE_SIZE = 200;
+export const BRIDGE_CURSOR_HEARTBEAT_MS = 60 * 60_000;
 export const CIRRUS_FILTER_BATCH_SIZE = 20;
 
 export const ERC20_ABI = [
@@ -238,13 +239,6 @@ export const getNativeRepresentationBridgeDeploymentBlock = (
   return block;
 };
 
-export const getBridgeCursorHeartbeatMs = (): number => {
-  const heartbeat = Number(process.env.BRIDGE_CURSOR_HEARTBEAT_MS || 60 * 60_000);
-  if (!Number.isSafeInteger(heartbeat) || heartbeat <= 0) {
-    throw new Error("BRIDGE_CURSOR_HEARTBEAT_MS must be a positive integer");
-  }
-  return heartbeat;
-};
 
 export const getNativeScanMaxWindowsPerPoll = (): number => 30;
 

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { processingIssueService } from "../services/processingIssueService";
-import { config, getNativeRepresentationBridgeAddress, getNativeRepresentationBridgeDeploymentBlock, getBridgeCursorHeartbeatMs, getNativeScanMaxWindowsPerPoll, getDepositConfirmationPolicy, NATIVE_REDEMPTION_EVENT_SIGNATURE, NATIVE_ROUTED_REDEMPTION_EVENT_SIGNATURE, NATIVE_SCAN_WINDOW_BLOCKS, getDepositReconciliationDepth } from "../config";
+import { config, getNativeRepresentationBridgeAddress, getNativeRepresentationBridgeDeploymentBlock, BRIDGE_CURSOR_HEARTBEAT_MS, getNativeScanMaxWindowsPerPoll, getDepositConfirmationPolicy, NATIVE_REDEMPTION_EVENT_SIGNATURE, NATIVE_ROUTED_REDEMPTION_EVENT_SIGNATURE, NATIVE_SCAN_WINDOW_BLOCKS, getDepositReconciliationDepth } from "../config";
 import { getFinalizedBlockNumber, getVerificationBlockNumber, getVerifiedNativeLogs, getVerifiedBlockHash, isChainConfigured } from "../services/rpcService";
 import { getNativeRedemptionChainIds, getNativeRedemptionCursorState, getRecordedNativeRedemptions, hasNativeRedemptionCursorRewind } from "../services/cirrusService";
 import { advanceNativeRedemptionCursor, recordNativeDepositBatch } from "../services/bridgeService";
@@ -255,7 +255,7 @@ export const pollChainNativeRedemptions = async (chainId: number) => {
     ].reduce((earliest, block) => Math.min(earliest, block), Number.POSITIVE_INFINITY);
     const safeTarget = Math.min(checkpoint.block,
       Number.isFinite(earliestBlockedBlock) ? earliestBlockedBlock - 1 : checkpoint.block);
-    const heartbeatDue = now - (checkpoint.lastOnchainCursorUpdatedAt || 0) >= getBridgeCursorHeartbeatMs();
+    const heartbeatDue = now - (checkpoint.lastOnchainCursorUpdatedAt || 0) >= BRIDGE_CURSOR_HEARTBEAT_MS;
     if (safeTarget > onchainBlock && (processedRedemption || heartbeatDue)) {
       try {
         await advanceNativeRedemptionCursor(chainId, bridge, safeTarget);
