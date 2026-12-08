@@ -1,6 +1,6 @@
 export const VOUCHER_WAD = 10n ** 18n;
 export const DEFAULT_VOUCHER_MINT_COUNT = 10;
-export const DEFAULT_VOUCHER_MIN_DEPOSIT_USD = "5";
+export const DEFAULT_VOUCHER_MIN_DEPOSIT_USD = "4";
 
 export interface VoucherDeposit {
   stratoRecipient: string;
