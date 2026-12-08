@@ -44,10 +44,10 @@ test("with the runtime access key the runtime signs a short-lived token per veri
   const signed = { runtimeAccessAddress: runtime.address, verifierUrl: "https://sepolia.verifier.example", chainId: 11155111n };
   assert.equal(verifySignedVerifierAccess(first.Authorization, signed, nowMs), true);
   assert.equal(verifySignedVerifierAccess(first.Authorization, { ...signed, verifierUrl: "https://other.example" }, nowMs), false);
-  nowMs += 200_000;
+  nowMs += 30_000;
   assert.deepEqual(await verifierAuthorizationHeader("https://sepolia.verifier.example", 11155111, { now, sign }), first);
-  assert.equal(signatures, 1, "cached while more than a minute remains");
-  nowMs += 60_000;
+  assert.equal(signatures, 1, "cached while more than 20 seconds remain");
+  nowMs += 15_000;
   const renewed = await verifierAuthorizationHeader("https://sepolia.verifier.example", 11155111, { now, sign });
   assert.notDeepEqual(renewed, first);
   assert.equal(signatures, 2);

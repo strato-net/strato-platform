@@ -6,10 +6,10 @@ export const MIN_SERVICE_TOKEN_LENGTH = 32;
 // Signed verifier access: the runtime signs a short-lived token with its KMS access key for one verifier,
 // and the verifier accepts it only from the configured runtime access address. No shared secret exists.
 export const VERIFIER_ACCESS_TOKEN_PREFIX = "eab-access-v1.";
-export const VERIFIER_ACCESS_TOKEN_TTL_SECONDS = 300;
-export const VERIFIER_ACCESS_CLOCK_TOLERANCE_SECONDS = 60;
+export const VERIFIER_ACCESS_TOKEN_TTL_SECONDS = 60;
+export const VERIFIER_ACCESS_CLOCK_TOLERANCE_SECONDS = 30;
 // The runtime signs a new token once less than this remains of the cached one.
-export const VERIFIER_ACCESS_RENEW_SECONDS = 60;
+export const VERIFIER_ACCESS_RENEW_SECONDS = 20;
 export const VERIFIER_ACCESS_DOMAIN = { name: "EAB verifier access", version: "1" };
 export const VERIFIER_ACCESS_TYPES = {
   VerifierAccess: [
@@ -25,13 +25,16 @@ export interface VerifierAccessGrant {
   expiresAt: number;
 }
 
-// The audience both sides compare: scheme, host and port of the verifier's public URL, in lower case.
+// The audience both sides compare: the verifier's public https URL with its path, without a trailing slash.
 export const normalizeVerifierUrl = (url: string): string => {
   const parsed = new URL(url);
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+  if (parsed.protocol !== "https:") {
     throw new Error("Verifier URL must use https");
   }
-  return parsed.origin.toLowerCase();
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error("Verifier URL must not contain credentials, a query or a fragment");
+  }
+  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
 };
 
 export const encodeVerifierAccessToken = (grant: VerifierAccessGrant, signature: string): string =>

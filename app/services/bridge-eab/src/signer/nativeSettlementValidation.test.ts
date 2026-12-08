@@ -278,3 +278,13 @@ test("native instant execution uses KMS and rejects missing custody configuratio
   assert.equal(state.signed, 1);
   assert.equal(state.submitted, 1);
 });
+
+test("native verification refuses to start on the EAB signer or KMS key", () => {
+  const fragment = source.slice(source.indexOf("const kms = {", source.indexOf("const nativePolicyPath")), source.indexOf("return {", source.indexOf("const nativePolicyPath")));
+  const start = new Function("required", "signerAddress", "authorizationSignerAddress", "kmsConfig", `${fragment}; return kms;`);
+  const eab = { address: address("6"), keyId: "alias/eab-verifier", region: "region" };
+  const run = (signer: string, keyId: string) => start((name: string) => name === "NATIVE_KMS_KEY_ID" ? keyId : "region", signer, eab.address, eab);
+  assert.equal(run(address("7"), "alias/native-verifier").keyId, "alias/native-verifier");
+  assert.throws(() => run(eab.address, "alias/native-verifier"), /separate KMS key and signer/);
+  assert.throws(() => run(address("7"), eab.keyId), /separate KMS key and signer/);
+});

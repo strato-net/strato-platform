@@ -220,13 +220,12 @@ const nativeVerifier = nativePolicyPath
         keyId: required("NATIVE_KMS_KEY_ID"),
         region: required("NATIVE_KMS_REGION"),
       };
-      // Temporarily allow native and EAB verification to share a KMS key.
-      // if (
-      //   signerAddress === authorizationSignerAddress ||
-      //   kms.keyId === kmsConfig.keyId
-      // ) {
-      //   throw new Error("Native verification requires a separate KMS key and signer");
-      // }
+      if (
+        signerAddress === authorizationSignerAddress ||
+        kms.keyId === kmsConfig.keyId
+      ) {
+        throw new Error("Native verification requires a separate KMS key and signer");
+      }
       return {
         policy,
         digest,

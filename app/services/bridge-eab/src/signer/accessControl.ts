@@ -66,27 +66,40 @@ export const verifySignedVerifierAccess = (
   }
 };
 
-// Bounds authenticated requests and failed attempts per client around an authorization check.
-const rateLimitedAccess = (authorized: (authorization: string) => boolean, now: () => number): RequestHandler => {
+// Bounds authenticated requests and failed attempts per client around an authorization check. When the check is
+// costly, a client that has used up its failed attempts is refused before the check runs, unless the check
+// accepted this authorization in the current or previous minute.
+const rateLimitedAccess = (
+  authorized: (authorization: string) => boolean,
+  now: () => number,
+  costly = false,
+): RequestHandler => {
   const attempts = new Map<string, number>();
+  let verified = new Set<string>();
+  let verifiedBefore = new Set<string>();
   let windowStart = now();
   let accepted = 0;
   return (req, res, next) => {
     if (now() - windowStart >= 60_000) {
       attempts.clear();
+      verifiedBefore = verified;
+      verified = new Set();
       accepted = 0;
       windowStart = now();
     }
     const limited = () => { res.setHeader("Retry-After", "60"); res.status(429).json({ error: "Rate limit exceeded" }); };
-    if (!authorized(req.headers.authorization || "")) {
-      const client = req.socket.remoteAddress || "unknown";
-      const count = attempts.get(client) || 0;
-      if (count >= VERIFIER_AUTH_ATTEMPTS_PER_MINUTE || (!attempts.has(client) && attempts.size >= VERIFIER_RATE_LIMIT_MAX_CLIENTS)) {
-        limited(); return;
-      }
+    const authorization = req.headers.authorization || "";
+    const client = req.socket.remoteAddress || "unknown";
+    const count = attempts.get(client) || 0;
+    const exhausted = count >= VERIFIER_AUTH_ATTEMPTS_PER_MINUTE ||
+      (!attempts.has(client) && attempts.size >= VERIFIER_RATE_LIMIT_MAX_CLIENTS);
+    if (costly && exhausted && !verified.has(authorization) && !verifiedBefore.has(authorization)) { limited(); return; }
+    if (!authorized(authorization)) {
+      if (exhausted) { limited(); return; }
       attempts.set(client, count + 1);
       res.status(401).json({ error: "Unauthorized" }); return;
     }
+    if (costly) verified.add(authorization);
     if (accepted >= VERIFIER_REQUESTS_PER_MINUTE) { limited(); return; }
     accepted++;
     next();
@@ -100,7 +113,7 @@ export const verifierAccessControl = (signed: SignedVerifierAccess, now = Date.n
     verifierUrl: normalizeVerifierUrl(signed.verifierUrl),
     chainId: signed.chainId,
   };
-  return rateLimitedAccess((authorization) => verifySignedVerifierAccess(authorization, audience, now()), now);
+  return rateLimitedAccess((authorization) => verifySignedVerifierAccess(authorization, audience, now()), now, true);
 };
 
 // The runtime's own webhook and operations endpoints: one static bearer token each (DEPOSIT_WEBHOOK_TOKEN,
