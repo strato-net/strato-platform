@@ -5,12 +5,16 @@ import { parseJson, ZERO_ADDRESS } from "./eventRecord.mapper";
 export const resolveRoutedActivityUser = ({
   attributedUser,
   routedCaller,
+  routedRecipient,
+  isPositionDeposit,
   tokenRouter,
   externalAssetBridge,
   nativeBridge,
 }: {
   attributedUser?: string;
   routedCaller?: string;
+  routedRecipient?: string;
+  isPositionDeposit?: boolean;
   tokenRouter?: string;
   externalAssetBridge?: string;
   nativeBridge?: string;
@@ -24,9 +28,16 @@ export const resolveRoutedActivityUser = ({
   }
   const bridges = [externalAssetBridge, nativeBridge].filter((address): address is string => !!address)
     .map(normalizeAddressNoPrefix);
-  if (bridges.includes(caller)) return null;
   if (bridges.some(address => !/^[a-f0-9]{40}$/.test(address) || address === ZERO_ADDRESS)) {
     throw new Error("Invalid configured bridge address; cannot attribute routed rewards safely");
+  }
+  if (bridges.includes(caller)) {
+    if (!isPositionDeposit) return null;
+    const recipient = normalizeAddressNoPrefix(routedRecipient || "");
+    if (!/^[a-f0-9]{40}$/.test(recipient) || recipient === ZERO_ADDRESS) {
+      throw new Error("Bridge-routed position recipient is unresolved; retry before advancing rewards cursor");
+    }
+    return routedRecipient!;
   }
   return routedCaller!;
 };
@@ -46,8 +57,10 @@ export const indexRouteExecutions = (
     const attributes = parseJson(event.attributes);
     const caller = typeof attributes?.caller === "string" && /^(0x)?[a-f0-9]{40}$/i.test(attributes.caller)
       && normalizeAddressNoPrefix(attributes.caller) !== ZERO_ADDRESS ? attributes.caller : undefined;
+    const recipient = typeof attributes?.recipient === "string" && /^(0x)?[a-f0-9]{40}$/i.test(attributes.recipient)
+      && normalizeAddressNoPrefix(attributes.recipient) !== ZERO_ADDRESS ? attributes.recipient : undefined;
     const executions = routes.get(transactionHash) || [];
-    executions.push({ eventIndex, caller });
+    executions.push({ eventIndex, caller, recipient });
     routes.set(transactionHash, executions);
   }
   for (const executions of routes.values()) {
@@ -59,10 +72,10 @@ export const indexRouteExecutions = (
   return routes;
 };
 
-export const getRoutedActivityCaller = (
+export const getRoutedActivityExecution = (
   routes: Map<string, RoutedExecution[]>, transactionHash: string, eventIndex: number,
-): string | undefined => {
+): RoutedExecution | undefined => {
   if (!transactionHash || !Number.isSafeInteger(eventIndex) || eventIndex < 0) return undefined;
   // TokenRouter is non-reentrant and emits RouteExecuted after the route's activities.
-  return routes.get(normalizeAddressNoPrefix(transactionHash))?.find(route => route.eventIndex > eventIndex)?.caller;
+  return routes.get(normalizeAddressNoPrefix(transactionHash))?.find(route => route.eventIndex > eventIndex);
 };

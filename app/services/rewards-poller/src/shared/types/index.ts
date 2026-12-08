@@ -163,4 +163,5 @@ export interface CirrusEvent {
 export interface RoutedExecution {
   eventIndex: number;
   caller?: string;
+  recipient?: string;
 }

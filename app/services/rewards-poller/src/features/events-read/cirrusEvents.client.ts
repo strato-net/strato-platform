@@ -35,7 +35,7 @@ import {
   reassembleStructArrayRows,
   shouldTrackActivity,
 } from "./mappingRow.parser";
-import { indexRouteExecutions, getRoutedActivityCaller, resolveRoutedActivityUser } from "./routeAttribution";
+import { indexRouteExecutions, getRoutedActivityExecution, resolveRoutedActivityUser } from "./routeAttribution";
 import {
   addPositionActivityRoute,
   mapPositionSourceEvent,
@@ -76,6 +76,7 @@ const queryRegularEvents = async (
   cursor: EventCursor,
   mapping: AttributeMapping,
   validPairs: ValidEventPairs,
+  positionActivityRoutes: PositionActivityRoutes,
   lastEventId: number
 ): Promise<ProtocolEvent[]> => {
   if (eventAddresses.length === 0 || eventEventNames.length === 0) {
@@ -163,9 +164,17 @@ const queryRegularEvents = async (
       const attributedUser = userAttr
         ? attributes[userAttr] || item.transaction_sender
         : item.transaction_sender;
+      const routedExecution = getRoutedActivityExecution(
+        routedExecutions,
+        item.transaction_hash,
+        eventIndex,
+      );
+      const positionRoutes = positionActivityRoutes.get(normalizeAddressNoPrefix(item.address));
       const user = resolveRoutedActivityUser({
         attributedUser,
-        routedCaller: getRoutedActivityCaller(routedExecutions, item.transaction_hash, eventIndex),
+        routedCaller: routedExecution?.caller,
+        routedRecipient: routedExecution?.recipient,
+        isPositionDeposit: positionRoutes?.Deposit === item.event_name,
         tokenRouter: tokenRouterAddress,
         externalAssetBridge: config.externalAssetBridge.address,
         nativeBridge: config.nativeBridge.address,
@@ -435,6 +444,7 @@ export const getEventsBatch = async (
       cursor,
       mapping,
       validPairs,
+      positionActivityRoutes,
       lastEventId
     ),
     getLPTokenTransferEvents(lpTokenAddresses, lpEventNames, cursor, lastEventId),
