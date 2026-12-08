@@ -60,3 +60,30 @@ test("withdrawal capacity is capped by vault liquidity so liquidity-bound withdr
     closeChainProviders();
   }
 });
+
+test("a reviewed withdrawal's authorization deadline never exceeds its Safe approval deadline", async (t) => {
+  const { Interface } = await import("ethers");
+  const rpc = await import("./rpcService");
+  const { buildWithdrawalAuthorization } = await import("./externalWithdrawalService");
+  const iface = new Interface([
+    "function maxAuthorizationValiditySeconds() view returns (uint256)",
+    "function signerSetVersion() view returns (uint256)",
+  ]);
+  t.mock.method(rpc, "getChainProvider", () => ({
+    getBlock: async () => ({ timestamp: 1000 }),
+    call: async (tx: any) => {
+      const name = iface.parseTransaction(tx)!.name;
+      return iface.encodeFunctionResult(name, [name === "signerSetVersion" ? 1n : 1800n]);
+    },
+  }) as any);
+  const withdrawal = { withdrawalId: "9", vault: vaultAddress, externalChainId: "11155111", externalToken: tokenAddress,
+    externalRecipient: `0x${"4".repeat(40)}`, externalTokenAmount: "5", bridgeStatus: "2" };
+  const deadline = async (extra: Record<string, string>) =>
+    (await buildWithdrawalAuthorization({ ...withdrawal, ...extra } as any, 1n, `0x${"5".repeat(40)}`)).deadline;
+  assert.equal(await deadline({ reviewApprovalDeadline: "5000" }), "2800", "an early approval keeps the full validity");
+  assert.equal(await deadline({ reviewApprovalDeadline: "1600" }), "1600", "a late approval gets only the time left");
+  assert.equal(await deadline({}), "2800");
+  assert.equal(await deadline({ reviewApprovalDeadline: "1600", bridgeStatus: "1" }), "2800", "only a pending review is capped");
+  assert.equal(await deadline({ reviewApprovalDeadline: "1600", bridgeStatus: "3", authorizationDeadline: "2500",
+    authorizationNotBefore: "900", signerSetVersion: "1" }), "2500", "a stored authorization is never rewritten");
+});

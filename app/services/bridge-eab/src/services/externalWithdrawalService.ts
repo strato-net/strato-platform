@@ -510,9 +510,14 @@ export const buildWithdrawalAuthorization = async (
   const notBefore = hasStoredAuthorization
     ? BigInt(withdrawal.authorizationNotBefore!)
     : BigInt(latestBlock.timestamp);
+  // A reviewed withdrawal cannot be marked ready or reserved past its Safe approval, so a late approval gets the
+  // time that is left instead of a deadline STRATO and the vault would refuse.
+  const approvalDeadline = String(withdrawal.bridgeStatus) === "2" ? BigInt(withdrawal.reviewApprovalDeadline || 0) : 0n;
   const deadline = hasStoredAuthorization
     ? storedDeadline
-    : notBefore + validitySeconds;
+    : approvalDeadline > 0n && approvalDeadline < notBefore + validitySeconds
+      ? approvalDeadline
+      : notBefore + validitySeconds;
   if (validitySeconds <= 0n) {
     throw new Error(`Vault on chain ${destinationChainId} has invalid validity`);
   }
