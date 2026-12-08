@@ -1152,6 +1152,8 @@ export const finalizeNativeWithdrawalBatch = async (
         throw instantPolicyCancellationRequired(withdrawal);
       }
       if (!externalTxHash) {
+        // Recovery of an existing mint runs every poll; a new attempt waits for the recorded retry time.
+        if (!await processingIssueService.due(withdrawalProcessingContext("native", withdrawal))) continue;
         externalTxHash = await submitNativeMint(withdrawal, sourceChainId);
         if (!externalTxHash) continue;
       }
@@ -1215,6 +1217,8 @@ export const queueManualNativeWithdrawalBatch = async (
       );
       continue;
     }
+
+    if (!await processingIssueService.due(withdrawalProcessingContext("native", withdrawal, "withdrawal-proposal"))) continue;
 
     const recordedProposalReference = normalizeOptionalHash(
       withdrawal.nativeMintProposalHash,

@@ -390,7 +390,7 @@ export const recoverExternalDepositRefund = async (chainId: number, router: stri
     const signatures = new Map<string, string>();
     const results = await Promise.allSettled(urls.map(async (url) => {
       const { data } = await axios.post(`${url}/v1/sign-deposit-refund`, { authorization: a, deposit }, {
-        timeout: VERIFIER_REQUEST_TIMEOUT_MS, headers: await verifierAuthorizationHeader(url, chainId),
+        timeout: VERIFIER_REQUEST_TIMEOUT_MS, maxRedirects: 0, headers: await verifierAuthorizationHeader(url, chainId),
       });
       const signer = verifyTypedData(domain, DEPOSIT_REFUND_TYPES, a, data.signature).toLowerCase();
       if (!(await vault.attestationSigners(signer))) throw new Error("Unregistered deposit refund signer");

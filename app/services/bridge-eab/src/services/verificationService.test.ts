@@ -511,6 +511,13 @@ test("marks inconsistent RPC receipts as disagreement", async () => {
   const { getTransactionReceiptsBatch } = await import("./rpcService");
   const receipts = await getTransactionReceiptsBatch(chainId, [txHash]);
   assert.equal(receipts.get(txHash)?.__rpcDisagreement, true);
+  assert.equal(receipts.lagging?.size, 0);
+  const full = (api.fetch as any).post;
+  (api.fetch as any).post = async (url: string, requests: any[]) => url === "https://primary-rpc"
+    ? full(url, requests) : requests.map((request) => ({ id: request.id, result: null }));
+  const partial = await getTransactionReceiptsBatch(chainId, [txHash]);
+  assert.equal(partial.size, 0);
+  assert.equal(partial.lagging?.has(txHash), true, "a receipt only some RPCs have is reported as lagging, not absent");
   delete process.env[`CHAIN_${chainId}_VERIFICATION_RPC_URLS`];
 });
 
@@ -894,7 +901,7 @@ test("isolates and parallelizes canonical block read failures", async (t) => {
     to: depositRouter,
     logs: [transferLog(0), depositReceiptLog(value)],
   });
-  t.mock.method(rpc, "getTransactionReceiptsBatch", async () => new Map([
+  const receiptReads = t.mock.method(rpc, "getTransactionReceiptsBatch", async () => new Map([
     [bad.externalTxHash, receipt(bad)],
     [good.externalTxHash, receipt(good)],
   ]));
@@ -926,6 +933,14 @@ test("isolates and parallelizes canonical block read failures", async (t) => {
   assert.equal(mismatch?.state, "missing");
   assert.match(mismatch?.state === "missing" ? mismatch.error?.message || "" : "", /RPC evidence disagree/);
   assert.equal(inconsistent.get(depositIdentity(good))?.state, "verified");
+
+  receiptReads.mock.mockImplementation(async () => Object.assign(
+    new Map([[good.externalTxHash, receipt(good)]]), { lagging: new Set([bad.externalTxHash]) }));
+  const upperCased = { ...good, externalTxHash: `0x${good.externalTxHash.slice(2).toUpperCase()}` };
+  const lagged = await verifyDetectedDepositsBatch([bad, upperCased], 100, custodyAddress);
+  const lagging = lagged.get(depositIdentity(bad));
+  assert.match(lagging?.state === "missing" ? lagging.error?.message || "" : "", /not yet available from every RPC/);
+  assert.equal(lagged.get(depositIdentity(upperCased))?.state, "verified", "hash casing does not hide a receipt");
 });
 
 for (const failure of ["missing", "error", "disagreement", "duplicate", "malformed", "empty"]) {

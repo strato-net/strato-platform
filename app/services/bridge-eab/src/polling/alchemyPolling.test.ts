@@ -658,6 +658,13 @@ test("receipt batches expose RPC failures but preserve explicit null results", a
       new RegExp(`Receipt RPC failed on chain ${CHAIN_ID}.*-32600`),
     ),
   );
+  for (const malformed of [{}, [], [{ id: 1 }], [{ id: 2, result: null }], [{ id: 1, result: null }, { id: 1, result: null }]]) {
+    await stubPost(
+      () => malformed,
+      async () => assert.rejects(getTransactionReceiptsBatch(CHAIN_ID, [txHash]), /malformed batch/,
+        "a reply that does not answer the request is a failed read, not a missing receipt"),
+    );
+  }
 });
 
 test("records an expired trace failure for review and settles the next deposit in the same pass", async (t) => {

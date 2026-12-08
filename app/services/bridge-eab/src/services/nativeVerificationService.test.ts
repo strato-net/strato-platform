@@ -213,6 +213,8 @@ test("native instant retries reuse submitted mints and Safe execution cannot byp
   t.mock.method(attestations, "attestNativeWithdrawal", async () => undefined);
   const calls: any[] = [];
   t.mock.method(strato, "executeAsRelayer", async (call: any) => { calls.push(call); return {} as any; });
+  const processing = await import("./processingIssueService");
+  const due = t.mock.method(processing.processingIssueService, "due", async () => true);
   await bridge.finalizeNativeWithdrawalBatch([record], true);
   await bridge.queueManualNativeWithdrawalBatch(
     [{ ...record, withdrawalId: "500", useInstantPath: false }],
@@ -222,6 +224,9 @@ test("native instant retries reuse submitted mints and Safe execution cannot byp
   assert.equal(proposed.mock.callCount(), 0, "paused withdrawals must not create Safe proposals");
   assert.equal(operatorCalls.length, 0, "paused withdrawals must not advance on STRATO");
   assert.equal(calls.length, 0, "paused withdrawals must not finalize on STRATO");
+  due.mock.mockImplementationOnce(async () => false);
+  assert.equal(await bridge.finalizeNativeWithdrawalBatch([record], false), false);
+  assert.equal(submitted.mock.callCount(), 0, "a new mint attempt waits for its recorded retry time");
   await assert.rejects(bridge.finalizeNativeWithdrawalBatch([record], false), /awaiting confirmations/);
   assert.equal(calls.length, 0);
   confirmed = true;
@@ -238,10 +243,12 @@ test("native instant retries reuse submitted mints and Safe execution cannot byp
   await bridge.queueManualNativeWithdrawalBatch([manual], false);
   assert.equal(calls.length, 0, "Safe API success alone must not finalize custody accounting");
   confirmed = true;
+  due.mock.mockImplementationOnce(async () => false);
+  await bridge.queueManualNativeWithdrawalBatch([manual], false);
+  assert.equal(calls.length, 0, "a failed proposal sync waits for its recorded retry time");
   await bridge.queueManualNativeWithdrawalBatch([manual], false);
   assert.equal(calls[0].method, "finalizeWithdrawal");
   assert.equal(calls[0].args.externalTxHash, "safe-hash");
-  const processing = await import("./processingIssueService");
   let current: any = { bridgeStatus: "3", externalTxHash: "0xMINT-HASH" };
   t.mock.method(cirrus, "getNativeWithdrawalById", async () => current);
   t.mock.method(strato, "executeAsRelayer", async () => { throw new Error("SNB: bad state"); });

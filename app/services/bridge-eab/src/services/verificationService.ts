@@ -284,14 +284,7 @@ export const verifyDetectedDepositsBatch = async (
   }
 
   for (const [chainId, chainDeposits] of depositsByChain) {
-    const txHashes = [
-      ...new Map(
-        chainDeposits.map((item) => [
-          item.externalTxHash.toLowerCase(),
-          item.externalTxHash,
-        ]),
-      ).values(),
-    ];
+    const txHashes = [...new Set(chainDeposits.map((item) => item.externalTxHash.toLowerCase()))];
     const receipts = await getTransactionReceiptsBatch(chainId, txHashes);
     const finalizedBlock = await getFinalizedBlockNumber(chainId);
     const confirmations = getDepositConfirmationPolicy(chainId);
@@ -361,11 +354,13 @@ export const verifyDetectedDepositsBatch = async (
     };
 
     for (const transactionDeposits of depositsByTransaction.values()) {
-      const transactionHash = transactionDeposits[0].externalTxHash;
+      const transactionHash = transactionDeposits[0].externalTxHash.toLowerCase();
       try {
         const receipt = receipts.get(transactionHash);
         if (!receipt) {
-          setTransactionState(transactionDeposits, { state: "missing" });
+          setTransactionState(transactionDeposits, receipts.lagging?.has(transactionHash)
+            ? { state: "missing", error: fail(transactionHash, "Receipt is not yet available from every RPC") }
+            : { state: "missing" });
           continue;
         }
         if (receipt.__rpcDisagreement) {

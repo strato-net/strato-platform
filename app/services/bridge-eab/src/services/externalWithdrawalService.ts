@@ -314,6 +314,7 @@ export const checkWithdrawalPolicy = async (
   const results = await Promise.allSettled(
     signerUrls.map(async (url) =>
       axios.post(`${url}/v1/check-withdrawal`, authorization, {
+        maxRedirects: 0,
         timeout: VERIFIER_REQUEST_TIMEOUT_MS,
         signal: AbortSignal.timeout(VERIFIER_REQUEST_TIMEOUT_MS),
         headers: await verifierAuthorizationHeader(url, authorization.destinationChainId),
@@ -371,6 +372,7 @@ export const signWithdrawalAuthorization = async (
         `${url}/v1/sign-withdrawal`,
         authorization,
         {
+          maxRedirects: 0,
           timeout: VERIFIER_REQUEST_TIMEOUT_MS,
           signal: AbortSignal.timeout(VERIFIER_REQUEST_TIMEOUT_MS),
           headers: await verifierAuthorizationHeader(url, authorization.destinationChainId),

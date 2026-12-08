@@ -434,3 +434,14 @@ test("native settlement uses the native source quorum and native verifier route"
   );
   assert.equal(requests[0].payload.withdrawalId, "7");
 });
+
+test("every relayer call to a verifier refuses redirects", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  for (const file of ["settlementAttestationService", "externalWithdrawalService", "depositRefundService", "nativeMintService"]) {
+    const source = readFileSync(resolve(__dirname, `../../src/services/${file}.ts`), "utf8");
+    const calls = source.split("axios.post(").slice(1);
+    assert.ok(calls.length > 0);
+    for (const call of calls) assert.match(call.slice(0, 400), /maxRedirects: 0/, `${file} verifier call follows redirects`);
+  }
+});

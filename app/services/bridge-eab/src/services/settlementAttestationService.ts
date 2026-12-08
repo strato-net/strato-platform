@@ -57,6 +57,7 @@ export const requestVerifierQuorum = async (
     void Promise.allSettled(urls.map(async (url, index) => {
       try {
         const response = await axios.post(`${url}${path}`, payload, {
+          maxRedirects: 0,
           timeout: VERIFIER_REQUEST_TIMEOUT_MS,
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(VERIFIER_REQUEST_TIMEOUT_MS)]),
           headers: await verifierAuthorizationHeader(url, chainId),

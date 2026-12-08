@@ -156,7 +156,7 @@ export const getFinalizedBlockNumber = async (chainId: number): Promise<number> 
 export const getTransactionReceiptsBatch = async (
   chainId: number,
   txHashes: string[],
-): Promise<Map<string, any>> => {
+): Promise<Map<string, any> & { lagging?: Set<string> }> => {
   const providerResults = await Promise.all(
     getChainRpcUrls(chainId).map(async (rpcUrl) => {
       const receipts = new Map<string, any>();
@@ -177,19 +177,26 @@ export const getTransactionReceiptsBatch = async (
             `Receipt RPC failed on chain ${chainId}: code=${Number(rpcError.code)} message=${sanitizeRpcError(rpcError.message, rpcUrl)}`,
           );
         }
-        if (!Array.isArray(response)) continue;
-        response.forEach((item) => {
-          const index = Number(item.id) - 1;
-          if (item?.result && index >= 0 && index < batch.length) {
-            receipts.set(batch[index], item.result);
-          }
-        });
+        // A reply that does not answer every request exactly once is a failed read, not a missing receipt.
+        const answered = new Set<number>();
+        for (const item of Array.isArray(response) ? response : []) {
+          const index = Number(item?.id) - 1;
+          if (!Number.isInteger(index) || index < 0 || index >= batch.length || answered.has(index) ||
+              !("result" in item)) break;
+          answered.add(index);
+          if (item.result) receipts.set(batch[index], item.result);
+        }
+        if (!Array.isArray(response) || response.length !== batch.length || answered.size !== batch.length) {
+          throw new Error(`Receipt RPC returned a malformed batch on chain ${chainId}`);
+        }
       }
       return receipts;
     }),
   );
 
   const result = new Map<string, any>();
+  // Hashes some RPCs have a receipt for and others do not yet: no entry in the result, but not absent either.
+  const lagging = new Set<string>();
   for (const txHash of txHashes) {
     const receipts = providerResults.map((provider) => provider.get(txHash));
     const first = receipts[0];
@@ -200,9 +207,11 @@ export const getTransactionReceiptsBatch = async (
       result.set(txHash, first);
     } else if (first && allPresent) {
       result.set(txHash, { ...first, __rpcDisagreement: true });
+    } else if (receipts.some(Boolean)) {
+      lagging.add(txHash);
     }
   }
-  return result;
+  return Object.assign(result, { lagging });
 };
 
 // Batch get internal transactions
