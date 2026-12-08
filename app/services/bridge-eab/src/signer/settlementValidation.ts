@@ -64,11 +64,12 @@ export const validateReceiptFinality = async (
       typeof provider.assertCanonicalBlock !== "function") {
     throw new Error("Finalized receipt validation is unavailable");
   }
-  await provider.assertCanonicalBlock(receipt.blockNumber, receipt.blockHash);
+  // Read the heights first: a block at or below a finalized height read earlier cannot be replaced afterwards.
   const [latestBlock, finalizedBlock] = await Promise.all([
     provider.getBlockNumber(),
     provider.getFinalizedBlockNumber(),
   ]);
+  await provider.assertCanonicalBlock(receipt.blockNumber, receipt.blockHash);
   const observedConfirmations = Math.max(0, latestBlock - receipt.blockNumber);
   if (observedConfirmations < confirmations || receipt.blockNumber > finalizedBlock) {
     throw pendingError("Transaction is awaiting finalized confirmation", {

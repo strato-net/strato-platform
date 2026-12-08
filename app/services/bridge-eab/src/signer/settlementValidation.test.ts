@@ -29,10 +29,13 @@ const finality = {
 test("requires exact canonical receipt evidence at or below the finalized head", async () => {
   let finalizedBlock = 9;
   let canonicalHash = blockHash;
+  const reads: string[] = [];
   const provider = {
-    getBlockNumber: async () => 20,
-    getFinalizedBlockNumber: async () => finalizedBlock,
+    // Each height is recorded when its read completes, so a canonical read started alongside them is caught too.
+    getBlockNumber: async () => { await new Promise((resolve) => setImmediate(resolve)); reads.push("latest"); return 20; },
+    getFinalizedBlockNumber: async () => { await new Promise((resolve) => setImmediate(resolve)); reads.push("finalized"); return finalizedBlock; },
     assertCanonicalBlock: async (_blockNumber: number, expectedHash: string) => {
+      reads.push("canonical");
       if (expectedHash !== canonicalHash) throw new Error("Receipt block is not canonical");
     },
   } as unknown as FinalityProvider;
@@ -42,7 +45,9 @@ test("requires exact canonical receipt evidence at or below the finalized head",
     WithdrawalReleasePendingError,
   );
   finalizedBlock = 10;
+  reads.length = 0;
   await validateReceiptFinality(provider, { blockNumber: 10, blockHash }, 5, pending);
+  assert.deepEqual(reads, ["latest", "finalized", "canonical"], "the canonical hash is read only after both heights are known");
   canonicalHash = txHash;
   await assert.rejects(
     validateReceiptFinality(provider, { blockNumber: 10, blockHash }, 5, pending),

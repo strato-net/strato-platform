@@ -126,9 +126,12 @@ test("native mint completion requires independent finality and every committed w
   const valid = { status: "0x1", blockNumber: "0x64", blockHash: `0x${"b".repeat(64)}`, transactionHash: txHash, logs: [event()] };
   let receipt: any = valid, head = 111, finalized = 112;
   process.env.CHAIN_1_DEPOSIT_CONFIRMATIONS = "12";
-  t.mock.method(rpc, "getVerificationBlockNumber", async () => head);
-  t.mock.method(rpc, "getFinalizedBlockNumber", async () => finalized);
-  t.mock.method(rpc, "getVerifiedBlockHash", async () => valid.blockHash);
+  // Each height is recorded when its read completes, so a canonical read started alongside them is caught too.
+  const reads: string[] = [];
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  t.mock.method(rpc, "getVerificationBlockNumber", async () => { await settle(); reads.push("latest"); return head; });
+  t.mock.method(rpc, "getFinalizedBlockNumber", async () => { await settle(); reads.push("finalized"); return finalized; });
+  t.mock.method(rpc, "getVerifiedBlockHash", async () => { reads.push("canonical"); return valid.blockHash; });
   t.mock.method(rpc, "getTransactionReceiptsBatch", async () => new Map([[txHash, receipt]]));
   const verify = () => verifyNativeMint(withdrawal, sourceChain, sourceBridge, txHash);
   const pending = (error: any) => error.issues?.[0]?.code === "CONFIRMATIONS_PENDING";
@@ -137,7 +140,9 @@ test("native mint completion requires independent finality and every committed w
   finalized = 99;
   await assert.rejects(verify(), pending);
   finalized = 112;
+  reads.length = 0;
   await verify();
+  assert.deepEqual(reads, ["latest", "finalized", "canonical"], "the canonical hash is read only after both heights are known");
   receipt = { ...valid, __rpcDisagreement: true };
   await assert.rejects(verify(), (error: any) =>
     error.issues?.[0]?.code === "DEPENDENCY_UNAVAILABLE");

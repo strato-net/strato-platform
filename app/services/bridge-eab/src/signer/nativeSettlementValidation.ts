@@ -50,11 +50,12 @@ const requireFinalizedReceipt = async (
       })],
     });
   }
-  const [latestBlock, finalizedBlock, canonicalHash] = await Promise.all([
+  // Read the heights first: a block at or below a finalized height read earlier cannot be replaced afterwards.
+  const [latestBlock, finalizedBlock] = await Promise.all([
     rpc.getVerificationBlockNumber(chainId),
     rpc.getFinalizedBlockNumber(chainId),
-    rpc.getVerifiedBlockHash(chainId, blockNumber),
   ]);
+  const canonicalHash = await rpc.getVerifiedBlockHash(chainId, blockNumber);
   if (canonicalHash.toLowerCase() !== receipt.blockHash.toLowerCase()) {
     throw new Error("Native receipt block is not canonical");
   }
