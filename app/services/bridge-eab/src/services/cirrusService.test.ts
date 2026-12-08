@@ -89,6 +89,19 @@ test("loads enabled native-gas deposit chains from the zero-address route", asyn
   );
 });
 
+test("reads the Native bridge pause state", async t => {
+  const calls = await mockCirrus(t, {
+    [native]: [{ depositsPaused: false, withdrawalsPaused: true }],
+  });
+  const { getNativeBridgePauseState } = await import("./cirrusService");
+  assert.deepEqual(await getNativeBridgePauseState(), {
+    depositsPaused: false,
+    withdrawalsPaused: true,
+  });
+  assert.equal(calls[0].path, native);
+  assert.equal(calls[0].params.select, "depositsPaused,withdrawalsPaused");
+});
+
 test("runtime compose exposes complete EAB and native settings for every supported chain", () => {
   const compose = readFileSync(
     resolve(process.cwd(), "../../../docker-compose.bridge-eab.tpl.yml"),

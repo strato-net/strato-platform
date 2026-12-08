@@ -269,6 +269,29 @@ export const getNativeRedemptionCursorState = async (
   return { lastProcessedBlock, depositsPaused: bridgeResponse[0].depositsPaused };
 };
 
+export const getNativeBridgePauseState = async (): Promise<{
+  depositsPaused: boolean;
+  withdrawalsPaused: boolean;
+}> => {
+  if (!nativeBridgeAddress) throw new Error("Native bridge address is not configured");
+  const rows = await cirrus.get<Array<{ depositsPaused: boolean; withdrawalsPaused: boolean }>>(
+    `/${NATIVE_BRIDGE_URL}`,
+    {
+      params: {
+        address: `eq.${nativeBridgeAddress}`,
+        select: "depositsPaused,withdrawalsPaused",
+        limit: 1,
+      },
+    },
+  );
+  if (!Array.isArray(rows) || rows.length !== 1 ||
+      typeof rows[0]?.depositsPaused !== "boolean" ||
+      typeof rows[0]?.withdrawalsPaused !== "boolean") {
+    throw new Error("Unable to read native bridge pause state");
+  }
+  return rows[0];
+};
+
 export const hasNativeRedemptionCursorRewind = async (
   chainId: number,
   bridge: string,

@@ -14,6 +14,7 @@ import {
 import { NonEmptyArray, NativeWithdrawalInfo, NativeDepositInfo, ConfirmNativeDepositArgs } from "../types";
 import {
   getExternalWithdrawalsByStatus,
+  getNativeBridgePauseState,
   getNativeWithdrawalsByStatus,
   getNativeDepositsByStatus,
 } from "../services/cirrusService";
@@ -214,6 +215,7 @@ export const startNativeWithdrawalRequestPolling = (): void => {
       const initiatedWithdrawals: NativeWithdrawalInfo[] =
         await getNativeWithdrawalsByStatus("1");
       if (initiatedWithdrawals.length === 0) return;
+      const { withdrawalsPaused } = await getNativeBridgePauseState();
 
       const instantWithdrawals = initiatedWithdrawals.filter(
         (withdrawal) => withdrawal.useInstantPath,
@@ -224,12 +226,12 @@ export const startNativeWithdrawalRequestPolling = (): void => {
 
       for (const withdrawal of instantWithdrawals) {
         await processingIssueService.run(withdrawalProcessingContext("native", withdrawal),
-          () => finalizeNativeWithdrawalBatch([withdrawal]), String(withdrawal.bridgeStatus) !== "1");
+          () => finalizeNativeWithdrawalBatch([withdrawal], withdrawalsPaused), String(withdrawal.bridgeStatus) !== "1");
       }
 
       for (const withdrawal of approvalWithdrawals) {
         await processingIssueService.run(withdrawalProcessingContext("native", withdrawal),
-          () => queueManualNativeWithdrawalBatch([withdrawal]), String(withdrawal.bridgeStatus) !== "1");
+          () => queueManualNativeWithdrawalBatch([withdrawal], withdrawalsPaused), String(withdrawal.bridgeStatus) !== "1");
       }
     } catch (e: any) {
       healthMonitor.failPoll("startNativeWithdrawalRequestPolling");
@@ -258,6 +260,7 @@ export const startNativeWithdrawalTxPolling = (): void => {
       }
       const pending: NativeWithdrawalInfo[] = await getNativeWithdrawalsByStatus("2");
       if (!Array.isArray(pending) || pending.length === 0) return;
+      const { withdrawalsPaused } = await getNativeBridgePauseState();
 
       const pendingInstantExecution: NativeWithdrawalInfo[] = [];
       const pendingManualExecution: NativeWithdrawalInfo[] = [];
@@ -272,11 +275,11 @@ export const startNativeWithdrawalTxPolling = (): void => {
 
       for (const withdrawal of pendingInstantExecution) {
         await processingIssueService.run(withdrawalProcessingContext("native", withdrawal),
-          () => finalizeNativeWithdrawalBatch([withdrawal]), String(withdrawal.bridgeStatus) !== "1");
+          () => finalizeNativeWithdrawalBatch([withdrawal], withdrawalsPaused), String(withdrawal.bridgeStatus) !== "1");
       }
       for (const withdrawal of pendingManualExecution) {
         await processingIssueService.run(withdrawalProcessingContext("native", withdrawal),
-          () => queueManualNativeWithdrawalBatch([withdrawal]), String(withdrawal.bridgeStatus) !== "1");
+          () => queueManualNativeWithdrawalBatch([withdrawal], withdrawalsPaused), String(withdrawal.bridgeStatus) !== "1");
       }
     } catch (e: any) {
       healthMonitor.failPoll("startNativeWithdrawalTxPolling");

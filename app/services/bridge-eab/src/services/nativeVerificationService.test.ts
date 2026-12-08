@@ -199,6 +199,9 @@ test("native instant retries reuse submitted mints and Safe execution cannot byp
   let validitySeconds = 10n ** 9n;
   t.mock.method(mint, "getAttestationConfiguration", async () => ({ validitySeconds, signerSetVersion: 1n }));
   const submitted = t.mock.method(mint, "executeNativeMint", async () => "mint-hash");
+  const proposed = t.mock.method(mint, "proposeNativeMint", async () => "proposal-hash");
+  const operatorCalls: any[] = [];
+  t.mock.method(strato, "execute", async call => { operatorCalls.push(call); return {} as any; });
   let confirmed = false;
   const verified: string[] = [];
   t.mock.method(verification, "verifyNativeMint", async (_withdrawal, chain, source, hash) => {
@@ -210,10 +213,19 @@ test("native instant retries reuse submitted mints and Safe execution cannot byp
   t.mock.method(attestations, "attestNativeWithdrawal", async () => undefined);
   const calls: any[] = [];
   t.mock.method(strato, "executeAsRelayer", async (call: any) => { calls.push(call); return {} as any; });
-  await assert.rejects(bridge.finalizeNativeWithdrawalBatch([record]), /awaiting confirmations/);
+  await bridge.finalizeNativeWithdrawalBatch([record], true);
+  await bridge.queueManualNativeWithdrawalBatch(
+    [{ ...record, withdrawalId: "500", useInstantPath: false }],
+    true,
+  );
+  assert.equal(submitted.mock.callCount(), 0, "paused withdrawals must not mint externally");
+  assert.equal(proposed.mock.callCount(), 0, "paused withdrawals must not create Safe proposals");
+  assert.equal(operatorCalls.length, 0, "paused withdrawals must not advance on STRATO");
+  assert.equal(calls.length, 0, "paused withdrawals must not finalize on STRATO");
+  await assert.rejects(bridge.finalizeNativeWithdrawalBatch([record], false), /awaiting confirmations/);
   assert.equal(calls.length, 0);
   confirmed = true;
-  await bridge.finalizeNativeWithdrawalBatch([record]);
+  await bridge.finalizeNativeWithdrawalBatch([record], false);
   assert.equal(submitted.mock.callCount(), 1, "confirmation polling must not submit another mint");
   assert.deepEqual(verified, ["mint-hash", "mint-hash"]);
   assert.equal(calls[0].method, "finalizeWithdrawal");
@@ -223,10 +235,10 @@ test("native instant retries reuse submitted mints and Safe execution cannot byp
   t.mock.method(mint, "getNativeMintProposalExecution", async () => proposalExecution);
   const manual = { ...record, withdrawalId: "502", useInstantPath: false, nativeMintProposalHash: "a".repeat(64) };
   confirmed = false;
-  await bridge.queueManualNativeWithdrawalBatch([manual]);
+  await bridge.queueManualNativeWithdrawalBatch([manual], false);
   assert.equal(calls.length, 0, "Safe API success alone must not finalize custody accounting");
   confirmed = true;
-  await bridge.queueManualNativeWithdrawalBatch([manual]);
+  await bridge.queueManualNativeWithdrawalBatch([manual], false);
   assert.equal(calls[0].method, "finalizeWithdrawal");
   assert.equal(calls[0].args.externalTxHash, "safe-hash");
   const processing = await import("./processingIssueService");
@@ -234,27 +246,26 @@ test("native instant retries reuse submitted mints and Safe execution cannot byp
   t.mock.method(cirrus, "getNativeWithdrawalById", async () => current);
   t.mock.method(strato, "executeAsRelayer", async () => { throw new Error("SNB: bad state"); });
   t.mock.method(mint, "getExistingNativeMintTxHash", async () => "mint-hash");
-  assert.equal(await bridge.finalizeNativeWithdrawalBatch([record]), true, "matching completed mint is success");
+  assert.equal(await bridge.finalizeNativeWithdrawalBatch([record], false), true, "matching completed mint is success");
   for (const state of [undefined, { bridgeStatus: "4", externalTxHash: "mint-hash" }, { bridgeStatus: "3", externalTxHash: "other-hash" }, { bridgeStatus: "2", externalTxHash: "mint-hash" }]) {
     current = state;
-    await assert.rejects(bridge.finalizeNativeWithdrawalBatch([record]), /SNB: bad state/);
+    await assert.rejects(bridge.finalizeNativeWithdrawalBatch([record], false), /SNB: bad state/);
   }
   current = { bridgeStatus: "3", externalTxHash: "0xMINT-HASH" };
   t.mock.method(strato, "executeAsRelayer", async () => { throw new Error("SNB: tx hash already set"); });
-  assert.equal(await bridge.finalizeNativeWithdrawalBatch([record]), true);
+  assert.equal(await bridge.finalizeNativeWithdrawalBatch([record], false), true);
   const failures: unknown[] = [];
   t.mock.method(processing.processingIssueService, "record", async (_context, error) => { failures.push(error); return {} as any; });
   t.mock.method(processing.processingIssueService, "resolve", async () => {});
   current = { bridgeStatus: "3", externalTxHash: "0xSAFE-HASH" };
-  await bridge.queueManualNativeWithdrawalBatch([manual]);
+  await bridge.queueManualNativeWithdrawalBatch([manual], false);
   assert.equal(failures.length, 0, "matching Safe completion must not create a processing failure");
   current = { bridgeStatus: "4", externalTxHash: "safe-hash" };
-  await bridge.queueManualNativeWithdrawalBatch([manual]);
+  await bridge.queueManualNativeWithdrawalBatch([manual], false);
   assert.equal(failures.length, 1, "Safe abort must not be treated as completion");
-  const operatorCalls: any[] = [];
   t.mock.method(strato, "execute", async call => { operatorCalls.push(call); return {} as any; });
   proposalExecution = { status: "rejected" };
-  await bridge.queueManualNativeWithdrawalBatch([manual]);
+  await bridge.queueManualNativeWithdrawalBatch([manual], false);
   assert.equal(failures.length, 2);
   assert.equal((failures[1] as any).issues[0].code, "MANUAL_REVIEW");
   assert.equal((failures[1] as any).issues[0].details.operation, "requestWithdrawalCancellation");
@@ -264,18 +275,18 @@ test("native instant retries reuse submitted mints and Safe execution cannot byp
   const mintedBeforeExpiry = submitted.mock.callCount();
   const pendingCallsBeforeExpiry = operatorCalls.length;
   await assert.rejects(
-    bridge.finalizeNativeWithdrawalBatch([{ ...record, withdrawalId: "508", bridgeStatus: "1" }]),
+    bridge.finalizeNativeWithdrawalBatch([{ ...record, withdrawalId: "508", bridgeStatus: "1" }], false),
     /cancellation is required/,
   );
   assert.equal(operatorCalls.length, pendingCallsBeforeExpiry, "an expired initiated withdrawal must remain user-cancelable");
   await assert.rejects(
-    bridge.finalizeNativeWithdrawalBatch([{ ...record, withdrawalId: "509" }]),
+    bridge.finalizeNativeWithdrawalBatch([{ ...record, withdrawalId: "509" }], false),
     /governance cancellation is required/,
   );
   assert.equal(submitted.mock.callCount(), mintedBeforeExpiry, "an expired attestation must not submit another mint");
   proposalExecution = { status: "pending" };
   current = { bridgeStatus: "2" };
-  await bridge.queueManualNativeWithdrawalBatch([{ ...manual, withdrawalId: "510", nativeMintProposalHash: "b".repeat(64) }]);
+  await bridge.queueManualNativeWithdrawalBatch([{ ...manual, withdrawalId: "510", nativeMintProposalHash: "b".repeat(64) }], false);
   assert.equal((failures.at(-1) as any).issues[0].code, "MANUAL_REVIEW");
   assert.match((failures.at(-1) as any).message, /Safe nonce must be cleared by owners/);
   assert.equal(operatorCalls.length, 0, "an expired manual proposal must not be replaced");
@@ -283,7 +294,7 @@ test("native instant retries reuse submitted mints and Safe execution cannot byp
   confirmed = true;
   t.mock.method(strato, "executeAsRelayer", async () => ({} as any));
   const failuresBeforeExecuted = failures.length;
-  await bridge.queueManualNativeWithdrawalBatch([{ ...manual, withdrawalId: "512", nativeMintProposalHash: "c".repeat(64) }]);
+  await bridge.queueManualNativeWithdrawalBatch([{ ...manual, withdrawalId: "512", nativeMintProposalHash: "c".repeat(64) }], false);
   assert.equal(failures.length, failuresBeforeExecuted, "an executed mint must finalize even when Cirrus still shows the old status");
   validitySeconds = 10n ** 9n;
   const { processingKey } = await import("../utils/processingIssues");
@@ -296,7 +307,7 @@ test("native instant retries reuse submitted mints and Safe execution cannot byp
     },
   }) as any);
   const callsBeforePolicy = submitted.mock.callCount();
-  await assert.rejects(bridge.finalizeNativeWithdrawalBatch([rejected]), /rejected by verifiers/);
+  await assert.rejects(bridge.finalizeNativeWithdrawalBatch([rejected], false), /rejected by verifiers/);
   assert.equal(submitted.mock.callCount(), callsBeforePolicy, "a recorded verifier rejection must not mint again");
 
 });

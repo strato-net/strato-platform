@@ -1085,6 +1085,7 @@ const getNativeInstantWithdrawalDelayRemaining = (
 
 export const finalizeNativeWithdrawalBatch = async (
   withdrawals: NonEmptyArray<NativeWithdrawalInfo>,
+  withdrawalsPaused: boolean,
 ) => {
   if (!config.nativeBridge.address) {
     throw new Error("Native bridge address not configured");
@@ -1100,6 +1101,14 @@ export const finalizeNativeWithdrawalBatch = async (
         withdrawalId: withdrawal.withdrawalId,
         message: "native withdrawal is not instant-eligible",
       });
+      continue;
+    }
+
+    if (withdrawalsPaused) {
+      logInfo(
+        "BridgeService",
+        `Native withdrawal ${withdrawal.withdrawalId} remains unchanged while withdrawals are paused`,
+      );
       continue;
     }
 
@@ -1182,6 +1191,7 @@ export const finalizeNativeWithdrawalBatch = async (
 
 export const queueManualNativeWithdrawalBatch = async (
   withdrawals: NonEmptyArray<NativeWithdrawalInfo>,
+  withdrawalsPaused: boolean,
 ) => {
   if (!config.nativeBridge.address) {
     throw new Error("Native bridge address not configured");
@@ -1191,6 +1201,14 @@ export const queueManualNativeWithdrawalBatch = async (
 
   for (const withdrawal of withdrawals) {
     if (withdrawal.useInstantPath) {
+      continue;
+    }
+
+    if (withdrawalsPaused) {
+      logInfo(
+        "BridgeService",
+        `Native withdrawal ${withdrawal.withdrawalId} remains unchanged while withdrawals are paused`,
+      );
       continue;
     }
 
