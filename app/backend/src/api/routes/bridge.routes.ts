@@ -223,7 +223,10 @@ router.get("/networkConfigs", authHandler.authorizeRequest(true), BridgeControll
  *     description: >-
  *       Available at /api/bridge/transactions/{type} and
  *       /api/trade/bridge/transactions/{type}. External chain filters use
- *       direction-specific storage fields with an eq. prefix.
+ *       direction-specific storage fields with an eq. prefix. Bridge history
+ *       is public chain data: a wallet-authenticated request names its address
+ *       in X-Wallet-Address without proving ownership, and receives that
+ *       address's history.
  *     tags: [Bridge]
  *     parameters:
  *       - name: type

@@ -233,6 +233,7 @@ export const constants = (() => {
     EVENTS_DEFAULT_LIMIT: 10,
     EVENTS_MAX_LIMIT: 1000,
     ACTIVITIES_MAX_DEPTH: 10000, // limit + offset: the activities query fetches that many rows per contract group
+    BRIDGE_HISTORY_MAX_DEPTH: 10000, // limit + offset: bridge history fetches that many rows per bridge
     voucher,
   };
 })();

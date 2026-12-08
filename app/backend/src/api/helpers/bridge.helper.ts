@@ -184,6 +184,23 @@ const LEGACY_QUERY_CONFIGS: Record<string, QueryConfig> = {
   },
 };
 
+const HISTORY_FILTER_KEYS = ["key", "value->>bridgeStatus", "value->>stratoToken", "value->>externalChainId"];
+
+// Bridge history accepts only the filters, paging and order the UI sends; everything else is dropped so a
+// caller cannot add PostgREST filters or replace the bridge address and user filters.
+export const sanitizeHistoryParams = (
+  rawParams: Record<string, string | undefined>
+): Record<string, string> =>
+  Object.fromEntries(
+    Object.entries(rawParams).filter(([key, value]) =>
+      value !== undefined && (
+        HISTORY_FILTER_KEYS.includes(key) ? /^((eq|neq)\.[a-zA-Z0-9]+|in\.\([0-9]+(,[0-9]+)*\))$/.test(value)
+          : key === "limit" || key === "offset" ? /^[0-9]{1,9}$/.test(value)
+          : key === "order" && /^block_timestamp\.(asc|desc)$/.test(value)
+      )
+    )
+  ) as Record<string, string>;
+
 export function buildQueryParams(
   rawParams: Record<string, string | undefined>,
   userAddress: string | undefined,
@@ -192,7 +209,6 @@ export function buildQueryParams(
 ): Record<string, string> {
   const requestedStatus = rawParams["value->>bridgeStatus"];
   return {
-    address: `eq.${constants.externalAssetBridge}`,
     ...Object.fromEntries(
       Object.entries(rawParams).filter(
         ([key, v]) =>
@@ -202,6 +218,7 @@ export function buildQueryParams(
       )
     ),
     ...(requestedStatus && { "value->>status": requestedStatus }),
+    address: `eq.${constants.externalAssetBridge}`,
     ...(userAddress && {
       [`value->>${queryType === 'deposit' ? 'stratoRecipient' : 'stratoSender'}`]: `eq.${userAddress}`
     })

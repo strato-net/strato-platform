@@ -11,6 +11,7 @@ import { extractContractName, ensureHexPrefix } from "../../utils/utils";
 import { getTokenMetadata } from "../helpers/cirrusHelpers";
 import { 
   buildQueryParams, 
+  sanitizeHistoryParams,
   BridgeMappingRow,
   NativeBridgeAssetRow,
   enrichTransactionData, 
@@ -349,17 +350,17 @@ export const getBridgeTransactions = async (
   accessToken: string,
   type: 'withdrawal' | 'deposit',
   userAddress: string | undefined,
-  rawParams: Record<string, string | undefined> = {},
+  requestParams: Record<string, string | undefined> = {},
   source: BridgeHistorySource = "all"
 ): Promise<BridgeTransactionResponse> => {
+  const rawParams = sanitizeHistoryParams(requestParams);
   const config = QUERY_CONFIGS[type];
   const isDeposit = type === "deposit";
   const offset = Math.max(Number(rawParams.offset || 0), 0);
   const limit = rawParams.limit == null ? undefined : Math.max(Number(rawParams.limit), 0);
-  const sourceLimit = limit != null ? String(offset + limit) : undefined;
   const sourcePageParams = {
     order: rawParams.order || "block_timestamp.desc",
-    ...(sourceLimit ? { limit: sourceLimit } : {}),
+    limit: String(Math.min(limit != null ? offset + limit : Infinity, constants.BRIDGE_HISTORY_MAX_DEPTH)),
   };
   const queryParams = buildQueryParams(stripPagingParams(rawParams), userAddress, [], type);
 

@@ -19,6 +19,10 @@ test("RPC proxy allows deposit gas checks but rejects signing and submission, in
     res as any,
     error => { throw error; },
   );
+  await proxy(Array.from({ length: 11 }, () => call("eth_call")));
+  assert.equal(status, 400);
+  assert.deepEqual(body, { error: "RPC batch too large" });
+  assert.equal(forwarded.length, 0, "oversized batches never reach the upstream");
   const depositReads = ["eth_estimateGas", "eth_gasPrice", "eth_maxPriorityFeePerGas", "eth_getBlockByNumber", "eth_getBalance", "eth_call"];
   for (const method of depositReads) {
     const payload = call(method);
@@ -37,4 +41,24 @@ test("RPC proxy allows deposit gas checks but rejects signing and submission, in
       assert.equal(forwarded.length, allowedCount, "blocked requests never reach the upstream");
     }
   }
+});
+
+test("RPC fallback requests are bounded by a timeout", async (t) => {
+  t.mock.method(rpcConfig, "getRpcUpstream", () => ({ upstream: "https://rpc.example", fallback: "https://fallback.example" }));
+  const signals: unknown[] = [];
+  t.mock.method(globalThis, "fetch", async (url: unknown, init: RequestInit) => {
+    signals.push(init.signal);
+    if (url === "https://rpc.example") throw new Error("down");
+    return { ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }), json: async () => ({ jsonrpc: "2.0", id: 1, result: "0x1" }) } as Response;
+  });
+  let status = 0;
+  const res = { status: (value: number) => { status = value; return res; }, json: () => {} };
+  await RpcController.proxy(
+    { params: { chainId: "11155111" }, body: { jsonrpc: "2.0", id: 1, method: "eth_chainId", params: [] } } as any,
+    res as any,
+    error => { throw error; },
+  );
+  assert.equal(status, 200);
+  assert.equal(signals.length, 2);
+  assert.ok(signals.every(signal => signal instanceof AbortSignal));
 });

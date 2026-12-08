@@ -804,3 +804,35 @@ test("user cancellation reads stored ownership and policy, and fails closed on m
   assert.ok(dataQueries >= 2);
   assert.deepEqual(result, { data: [], totalCount: 0 });
 });
+
+test("bridge history forwards only allowlisted filters and keeps its own bridge and user filters", async (t) => {
+  const helper = await import("../helpers/bridge.helper");
+  const { getBridgeTransactions } = await import("./bridge.service");
+  const originalLegacy = config.mercataBridge;
+  const originalNative = config.stratoNativeBridge;
+  (config as any).mercataBridge = "";
+  (config as any).stratoNativeBridge = "";
+  t.after(() => { (config as any).mercataBridge = originalLegacy; (config as any).stratoNativeBridge = originalNative; });
+  const queries: Array<Record<string, string>> = [];
+  t.mock.method(helper, "executeParallelQueries", async (_token: string, _config: unknown, data: Record<string, string>, count: Record<string, string>) => {
+    queries.push(data, count);
+    return { results: [], totalCount: 0 };
+  });
+  await getBridgeTransactions("token", "withdrawal", "user", {
+    address: "eq.other", "value->>stratoSender": "eq.victim", or: "(id.gt.0)", select: "*", order: "id.desc",
+    limit: "abc", offset: "-1", "value->>stratoToken": "neq.abc,id.gt.0", "value->>bridgeStatus": "eq.4", "value->>externalChainId": "eq.1",
+  });
+  const filters = {
+    "value->>externalChainId": "eq.1", "value->>status": "eq.4",
+    address: `eq.${config.externalAssetBridge}`, "value->>stratoSender": "eq.user",
+  };
+  assert.deepEqual(queries[0], { select: queries[0].select, ...filters, order: "block_timestamp.desc", limit: "10000" });
+  assert.deepEqual(queries[1], { ...filters, select: "count()" });
+  await getBridgeTransactions("token", "deposit", "user", { key: "eq.1", limit: "5", offset: "5", order: "block_timestamp.asc", "value->>bridgeStatus": "in.(1,2)" });
+  assert.deepEqual(queries[2], {
+    select: queries[2].select, key: "eq.1", "value->>status": "in.(1,2)",
+    address: `eq.${config.externalAssetBridge}`, "value->>stratoRecipient": "eq.user", order: "block_timestamp.asc", limit: "10",
+  });
+  await getBridgeTransactions("token", "deposit", "user", { limit: "999999999", offset: "5" });
+  assert.equal(queries[4].limit, "10000", "no source is asked for more than 10,000 rows");
+});

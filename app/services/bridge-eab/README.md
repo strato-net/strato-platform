@@ -113,7 +113,7 @@ Before finalizing a native deposit, withdrawal, cancellation refund, or redempti
 - `CHAIN_${chainId}_EXTERNAL_BRIDGE_EXECUTOR_KMS_KEY_ID` - AWS KMS key ID or alias for executor signing
 - `CHAIN_${chainId}_EXTERNAL_BRIDGE_EXECUTOR_KMS_REGION` - AWS region containing the executor key
 - `CHAIN_${chainId}_EXTERNAL_BRIDGE_VERIFIER_URLS` - Comma-separated HTTPS URLs for three independent verifier services
-- `RUNTIME_ACCESS_ADDRESS`, `RUNTIME_ACCESS_KMS_KEY_ID`, `RUNTIME_ACCESS_KMS_REGION` - The runtime's KMS access key, required whenever verifier URLs are configured. The runtime calls each EAB and native verifier only with a token it signs for that verifier's URL and chain, valid for 5 minutes and renewed a minute before it expires; there are no static verifier API tokens. At start the runtime checks that every verifier's `/health` reports this address under `access.runtimeAccessAddress`
+- `RUNTIME_ACCESS_ADDRESS`, `RUNTIME_ACCESS_KMS_KEY_ID`, `RUNTIME_ACCESS_KMS_REGION` - The runtime's KMS access key, required whenever verifier URLs are configured. The runtime calls each EAB and native verifier only with a token it signs for that verifier's URL and chain, valid for 60 seconds and renewed 20 seconds before it expires; there are no static verifier API tokens. At start the runtime checks that every verifier's `/health` reports this address under `access.runtimeAccessAddress`
 
 The executor workload calls AWS KMS directly through workload identity and verifies each signature against `CHAIN_${chainId}_EXTERNAL_BRIDGE_EXECUTOR_ADDRESS` before broadcasting.
 

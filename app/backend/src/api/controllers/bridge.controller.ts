@@ -12,6 +12,7 @@ import {
 } from "../services/bridge.service";
 import { validateRequestWithdrawal, validateTransactionType } from "../validators/bridge.validators";
 import { validateRawParams } from "../validators/common.validators";
+import { constants } from "../../config/constants";
 import {
   NetworkConfig,
   BridgeToken,
@@ -191,6 +192,10 @@ const createBridgeController = (protocol: BridgeProtocol) => class BridgeControl
       const rawQueryParams = validateRawParams(req.query);
       
       const { context, ...queryParams } = rawQueryParams;
+      if (Number(queryParams.limit || 0) + Number(queryParams.offset || 0) > constants.BRIDGE_HISTORY_MAX_DEPTH) {
+        res.status(400).json({ error: `limit + offset must not exceed ${constants.BRIDGE_HISTORY_MAX_DEPTH}` });
+        return;
+      }
       
       const validatedType = validateTransactionType(type);
       
@@ -213,7 +218,11 @@ const createBridgeController = (protocol: BridgeProtocol) => class BridgeControl
   ): Promise<void> {
     try {
       const { accessToken, address: userAddress } = req;
-      const result: WithdrawalSummaryResponse = await getWithdrawalSummary(accessToken, userAddress as string, protocol);
+      if (!userAddress || !/^(0x)?[a-f0-9]{40}$/i.test(userAddress)) {
+        res.status(401).json({ error: "Authenticated account required" });
+        return;
+      }
+      const result: WithdrawalSummaryResponse = await getWithdrawalSummary(accessToken, userAddress, protocol);
       res.json(result);
     } catch (error: any) {
       next(error);

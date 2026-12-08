@@ -63,6 +63,33 @@ test("bridge endpoints bind their protocol server-side for every operation", asy
   }
 });
 
+test("bridge history rejects paging beyond 10,000 rows", async (t) => {
+  const read = t.mock.method(service, "getBridgeTransactions", async () => ({ data: [], totalCount: 0 }) as any);
+  t.mock.method(userService, "isUserAdmin", async () => false);
+  const request = async (query: Record<string, string>) => {
+    let status = 200;
+    const res: any = { status: (value: number) => { status = value; return res; }, json: () => {} };
+    await TradeBridgeController.getTransactions({ accessToken: "token", address: "1".repeat(40), params: { type: "deposit" }, query } as any, res, error => { throw error; });
+    return status;
+  };
+  assert.equal(await request({ limit: "999999999" }), 400);
+  assert.equal(await request({ limit: "10", offset: "9991" }), 400);
+  assert.equal(read.mock.callCount(), 0);
+  assert.equal(await request({ limit: "10", offset: "9990" }), 200);
+  assert.equal(read.mock.callCount(), 1);
+});
+
+test("withdrawal summary requires an account address", async (t) => {
+  const read = t.mock.method(service, "getWithdrawalSummary", async () => ({}) as any);
+  for (const address of [undefined, "", "not-an-address"]) {
+    let status = 0;
+    const res: any = { status: (value: number) => { status = value; return res; }, json: () => {} };
+    await TradeBridgeController.getWithdrawalSummary({ accessToken: "token", address } as any, res, error => { throw error; });
+    assert.equal(status, 401);
+  }
+  assert.equal(read.mock.callCount(), 0);
+});
+
 test("admin history includes every bridge while personal history retains its protocol and address", async t => {
   let admin = false;
   const calls: any[][] = [];
