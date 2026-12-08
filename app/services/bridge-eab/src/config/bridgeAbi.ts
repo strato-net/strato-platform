@@ -49,6 +49,14 @@ export const NATIVE_MINT_EVENT_ABI = [
   "event RepresentationMinted(uint256 sourceChainId,address indexed sourceBridge,uint256 indexed sourceWithdrawalId,address indexed stratoToken,address representationToken,address recipient,uint256 amount,bytes32 mintId)",
 ];
 
+// The representation bridge accepts an instant mint attestation for at most 30 minutes after notBefore
+// (MAX_INSTANT_ATTESTATION_VALIDITY_SECONDS); manual mints keep the bridge's configured validity.
+export const NATIVE_INSTANT_ATTESTATION_VALIDITY_SECONDS = 1800n;
+export const nativeMintValiditySeconds = (useInstantPath: boolean, bridgeValiditySeconds: bigint): bigint =>
+  useInstantPath && bridgeValiditySeconds > NATIVE_INSTANT_ATTESTATION_VALIDITY_SECONDS
+    ? NATIVE_INSTANT_ATTESTATION_VALIDITY_SECONDS
+    : bridgeValiditySeconds;
+
 export const NATIVE_MINT_V2_FIELDS = [
   { name: "sourceChainId", type: "uint256" }, { name: "sourceBridge", type: "address" },
   { name: "destinationChainId", type: "uint256" }, { name: "destinationBridge", type: "address" },

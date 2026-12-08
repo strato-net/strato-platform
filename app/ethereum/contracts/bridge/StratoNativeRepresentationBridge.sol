@@ -84,6 +84,9 @@ contract StratoNativeRepresentationBridge is
     mapping(address => MintPolicy) public mintPolicies;
     mapping(uint256 => bytes32) public redemptionCommitments;
     mapping(bytes32 => uint256) public redemptionRefundApprovalDeadline;
+    uint256 public constant MAX_INSTANT_ATTESTATION_VALIDITY_SECONDS = 30 minutes;
+    // STRATO bridges whose attestations this bridge accepts, by source chain.
+    mapping(uint256 => mapping(address => bool)) public sourceBridges;
 
     event MintPolicyUpdated(address indexed representationToken, uint256 capacity, uint256 refillRate);
 
@@ -202,6 +205,7 @@ contract StratoNativeRepresentationBridge is
             redemptionCommitments[a.redemptionId] !=
                 redemptionCommitment(a.representationToken, a.recipient, a.amount)
         ) revert InvalidRedemptionCommitment();
+        if (!sourceBridges[a.sourceChainId][a.sourceBridge]) revert SourceBridgeDisabled();
         if (a.deadline < block.timestamp) revert AttestationExpired();
         if (a.deadline > block.timestamp + maxAttestationValiditySeconds) revert InvalidAttestation();
         if (a.signerSetVersion != signerSetVersion) revert InvalidAttestation();
@@ -273,6 +277,7 @@ contract StratoNativeRepresentationBridge is
     event AttestationSignerUpdated(address indexed signer, bool enabled);
     event AttestationThresholdUpdated(uint8 threshold);
     event MaxAttestationValidityUpdated(uint256 previousValiditySeconds, uint256 newValiditySeconds);
+    event SourceBridgeUpdated(uint256 indexed sourceChainId, address indexed sourceBridge, bool enabled);
 
     error InvalidAddress();
     error ZeroAmount();
@@ -294,6 +299,7 @@ contract StratoNativeRepresentationBridge is
     error RouteHasSupply();
     error InvalidMintPolicy();
     error MintLimitExceeded();
+    error SourceBridgeDisabled();
 
     modifier whenMintsNotPaused() {
         if (mintsPaused) revert MintsPaused();
@@ -374,6 +380,7 @@ contract StratoNativeRepresentationBridge is
         if (attestation.sourceChainId == 0) revert InvalidAttestation();
         if (attestation.sourceBridge == address(0)) revert InvalidAttestation();
         if (attestation.sourceWithdrawalId == 0) revert InvalidAttestation();
+        if (!sourceBridges[attestation.sourceChainId][attestation.sourceBridge]) revert SourceBridgeDisabled();
         if (attestation.destinationChainId != block.chainid) revert InvalidAttestation();
         if (attestation.destinationBridge != address(this)) revert InvalidAttestation();
         if (attestation.recipient == address(0)) revert InvalidAddress();
@@ -382,7 +389,11 @@ contract StratoNativeRepresentationBridge is
         if (attestation.deadline < block.timestamp) revert AttestationExpired();
         if (attestation.deadline < attestation.notBefore) revert InvalidAttestation();
         if (attestation.signerSetVersion != signerSetVersion) revert InvalidAttestation();
-        if (attestation.deadline > attestation.notBefore + maxAttestationValiditySeconds) {
+        uint256 maxValiditySeconds = attestation.useInstantPath &&
+            maxAttestationValiditySeconds > MAX_INSTANT_ATTESTATION_VALIDITY_SECONDS
+            ? MAX_INSTANT_ATTESTATION_VALIDITY_SECONDS
+            : maxAttestationValiditySeconds;
+        if (attestation.deadline > attestation.notBefore + maxValiditySeconds) {
             revert InvalidAttestation();
         }
         address representationToken = stratoToRepresentation[attestation.stratoToken];
@@ -615,6 +626,16 @@ contract StratoNativeRepresentationBridge is
         emit MaxAttestationValidityUpdated(previousValiditySeconds, validitySeconds);
     }
 
+    function setSourceBridge(
+        uint256 sourceChainId,
+        address sourceBridge,
+        bool enabled
+    ) external onlyRole(ATTESTATION_ADMIN_ROLE) {
+        if (sourceChainId == 0 || sourceBridge == address(0)) revert InvalidAttestation();
+        sourceBridges[sourceChainId][sourceBridge] = enabled;
+        emit SourceBridgeUpdated(sourceChainId, sourceBridge, enabled);
+    }
+
     function setMintPaused(bool paused_) external {
         if (paused_) {
             _checkRole(PAUSER_ROLE);
@@ -646,7 +667,7 @@ contract StratoNativeRepresentationBridge is
     function _authorizeUpgrade(address) internal override onlyRole(UPGRADER_ROLE) {}
 
     function version() external pure returns (string memory) {
-        return "3.2.0";
+        return "1.2.0";
     }
 
 }

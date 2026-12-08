@@ -35,7 +35,7 @@ import {
 import { attestNativeCancellation } from "./settlementAttestationService";
 import { retry } from "../utils/api";
 import { DigestKmsSigner } from "../utils/kmsSigner";
-import { NATIVE_MINT_EVENT_ABI } from "../config/bridgeAbi";
+import { NATIVE_MINT_EVENT_ABI, nativeMintValiditySeconds } from "../config/bridgeAbi";
 
 export const NATIVE_INSTANT_POLICY_REJECTION = "Native verifier policy rejects instant execution";
 
@@ -183,7 +183,7 @@ export const buildNativeMintRequest = async (
     recipient: ensureHexPrefix(withdrawal.externalRecipient),
     amount: String(withdrawal.externalTokenAmount),
     notBefore: notBefore.toString(),
-    deadline: (notBefore + validitySeconds).toString(),
+    deadline: (notBefore + nativeMintValiditySeconds(withdrawal.useInstantPath === true, validitySeconds)).toString(),
     useInstantPath: withdrawal.useInstantPath === true,
     signerSetVersion: signerSetVersion.toString(),
   });

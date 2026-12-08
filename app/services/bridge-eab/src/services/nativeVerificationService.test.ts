@@ -310,6 +310,19 @@ test("native instant retries reuse submitted mints and Safe execution cannot byp
   await assert.rejects(bridge.finalizeNativeWithdrawalBatch([rejected], false), /rejected by verifiers/);
   assert.equal(submitted.mock.callCount(), callsBeforePolicy, "a recorded verifier rejection must not mint again");
 
+  current = { bridgeStatus: "2" };
+  proposed.mock.mockImplementation(async () => "proposal-hash");
+  const failuresBeforeReference = failures.length;
+  await bridge.queueManualNativeWithdrawalBatch([{ ...manual, withdrawalId: "520", nativeMintProposalHash: "" }], false);
+  assert.equal(failures.length, failuresBeforeReference + 1);
+  assert.match((failures.at(-1) as Error).message, /not a 32-byte hash/, "a malformed proposal reference is never recorded on STRATO");
+
+  t.mock.method(JsonRpcProvider.prototype, "getBlock", async () => ({ timestamp: 1802 } as any));
+  await assert.rejects(
+    bridge.finalizeNativeWithdrawalBatch([{ ...record, withdrawalId: "521", bridgeStatus: "1" }], false),
+    /cancellation is required/,
+    "an instant attestation expires 30 minutes after notBefore whatever the bridge allows",
+  );
 });
 
 test("verification binds every native route intent field and selects the correct redemption in multi-log receipts", async (t) => {

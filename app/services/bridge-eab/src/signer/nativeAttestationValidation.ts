@@ -1,6 +1,7 @@
 import { AbiCoder, Contract, getAddress, keccak256 } from "ethers";
 import { NativeDepositInfo } from "../types";
 import { NativeVerifierPolicy } from "./nativeVerifierPolicy";
+import { nativeMintValiditySeconds } from "../config/bridgeAbi";
 
 export interface NativeMintAttestation {
   sourceChainId: string;
@@ -115,7 +116,7 @@ export const validateNativeMintAttestation = async (
   }
   const notBefore = BigInt(attestation.notBefore);
   const deadline = BigInt(attestation.deadline);
-  const maxValidity = BigInt(await bridge.maxAttestationValiditySeconds());
+  const maxValidity = nativeMintValiditySeconds(useInstantPath, BigInt(await bridge.maxAttestationValiditySeconds()));
   if (
     latestTimestamp < notBefore ||
     latestTimestamp > deadline ||

@@ -25,6 +25,7 @@ import {
   proposeNativeMint,
   processNativeMintCancellation,
 } from "./nativeMintService";
+import { nativeMintValiditySeconds } from "../config/bridgeAbi";
 import {
   buildWithdrawalReview,
   buildWithdrawalAuthorization,
@@ -118,7 +119,7 @@ const nativeAttestationExpired = async (withdrawal: NativeWithdrawalInfo): Promi
   const { validitySeconds } = await getAttestationConfiguration(BigInt(withdrawal.externalChainId), destination);
   const latest = await getDestinationChainLatestTimestamp(withdrawal.externalChainId);
   if (latest == null) throw new Error("Native destination RPC unavailable: latest block is missing");
-  return latest > notBefore + validitySeconds;
+  return latest > notBefore + nativeMintValiditySeconds(withdrawal.useInstantPath === true, validitySeconds);
 };
 
 const cancellationRequired = (withdrawal: NativeWithdrawalInfo, clearSafeNonce: boolean) => Object.assign(
@@ -246,6 +247,9 @@ const recordNativeWithdrawalProposal = async (
   withdrawalId: string,
   proposalReference: string,
 ) => {
+  if (!/^0x[0-9a-f]{64}$/i.test(proposalReference)) {
+    throw new Error(`Native withdrawal ${withdrawalId} proposal reference is not a 32-byte hash`);
+  }
   await execute({
     contractName: "StratoNativeBridge",
     contractAddress: config.nativeBridge.address!,

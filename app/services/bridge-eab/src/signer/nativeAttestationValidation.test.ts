@@ -145,6 +145,13 @@ test("native mint validation binds source state, lane, and instant cap without s
     validateNativeMintAttestation(mint, policy, stratoGet, bridge, 999n),
     /validity window/,
   );
+  const weekBridge = { ...bridge, maxAttestationValiditySeconds: async () => 604800n } as unknown as Contract;
+  await assert.rejects(
+    validateNativeMintAttestation({ ...mint, deadline: "2801" }, policy, stratoGet, weekBridge, 1050n),
+    /validity window/,
+    "an instant mint is valid for at most 30 minutes after notBefore",
+  );
+  await validateNativeMintAttestation({ ...mint, deadline: "2800" }, policy, stratoGet, weekBridge, 1050n);
 });
 
 test("native refund validation binds the aborted deposit and unused redemption", async () => {

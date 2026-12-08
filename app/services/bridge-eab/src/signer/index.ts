@@ -1009,7 +1009,10 @@ app.post("/v1/attest-native-withdrawal", async (req, res) => {
     const withdrawalId = String(req.body?.withdrawalId || "");
     const externalTxHash = String(req.body?.externalTxHash || "");
     const nativeMintProposalHash = String(req.body?.nativeMintProposalHash || "");
-    if (!/^\d+$/.test(withdrawalId) || !/^0x[0-9a-f]{64}$/i.test(externalTxHash)) {
+    if (
+      !/^\d+$/.test(withdrawalId) || !/^0x[0-9a-f]{64}$/i.test(externalTxHash) ||
+      !/^(0x[0-9a-f]{64})?$/i.test(nativeMintProposalHash)
+    ) {
       throw new Error("Invalid native withdrawal settlement identity");
     }
     const withdrawal = await getNativeSourceRecord<NativeWithdrawalInfo>(
