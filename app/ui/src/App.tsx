@@ -33,6 +33,7 @@ import SyncingPage from "./pages/SyncingPage";
 import StratoStats from "./pages/StratoStats";
 import Explore from "./pages/Explore";
 import Rewards from "./pages/Rewards";
+import Vesting from "./pages/Vesting";
 import Claim from "./pages/Claim";
 import ProductLanding from "./pages/ProductLanding";
 import CommunityRewardsOnePager from "./pages/CommunityRewardsOnePager";
@@ -43,7 +44,6 @@ import EarnLending from "./pages/EarnLending";
 import EarnPools from "./pages/EarnPools";
 import EarnYieldVault from "./pages/EarnYieldVault";
 import EarnStaking from "./pages/EarnStaking";
-import OnrampPage from "./pages/OnrampPage";
 
 // Import dashboard components
 
@@ -55,9 +55,9 @@ import ProtectedRoute from "./components/ProtectedRoute";
 import GuestAccessibleRoute from "./components/GuestAccessibleRoute";
 import {
   coinbaseWallet,
-  metaMaskWallet,
   walletConnectWallet,
 } from "@rainbow-me/rainbowkit/wallets";
+import { metaMaskWallet } from "@/lib/metaMaskWallet";
 import { stratoWallet } from "@/lib/stratoWallet";
 import { initStratoChain, getStratoChain } from "@/lib/stratoChain";
 import AdminRoute from "./components/AdminRoute";
@@ -471,21 +471,20 @@ const App = () => {
                                                     </GuestAccessibleRoute>
                                                   }
                                                 />
+                                                <Route
+                                                  path="/dashboard/vesting"
+                                                  element={
+                                                    <GuestAccessibleRoute>
+                                                      <Vesting />
+                                                    </GuestAccessibleRoute>
+                                                  }
+                                                />
       
                                                 <Route
                                                   path="/dashboard/trading-desk"
                                                   element={
                                                     <ProtectedRoute>
                                                       <PriceTracking />
-                                                    </ProtectedRoute>
-                                                  }
-                                                />
-      
-                                                <Route
-                                                  path="/dashboard/onramp"
-                                                  element={
-                                                    <ProtectedRoute>
-                                                      <OnrampPage />
                                                     </ProtectedRoute>
                                                   }
                                                 />

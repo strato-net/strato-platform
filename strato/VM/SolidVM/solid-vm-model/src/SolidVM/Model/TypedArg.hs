@@ -101,7 +101,7 @@ valueToTypedArg v = case v of
   SString s -> pure $ Just (TAString s)
   SBytes b -> pure $ Just (TABytes b)
   SEnumVal _ _ w32 -> pure $ Just (TAInt (fromIntegral w32))
-  SArray vec -> do
+  SArray _ vec -> do
     args <- traverse variableToTypedArg (V.toList vec)
     pure $ Just $ TAArray (catMaybes args)
   STuple vec -> do
@@ -116,6 +116,6 @@ valueToTypedArg v = case v of
 -- | Resolve an aggregate's 'Variable' back to a 'TypedArg', reading
 -- the IORef when present.
 variableToTypedArg :: MonadIO m => Variable -> m (Maybe TypedArg)
-variableToTypedArg (Variable ref) = liftIO (readIORef ref) >>= valueToTypedArg
+variableToTypedArg (Variable _ ref) = liftIO (readIORef ref) >>= valueToTypedArg
 variableToTypedArg (TypedVariable _ var) = variableToTypedArg var
 variableToTypedArg (Constant val) = valueToTypedArg val

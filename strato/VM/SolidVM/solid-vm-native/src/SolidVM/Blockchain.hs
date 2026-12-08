@@ -35,7 +35,6 @@ import Blockchain.Data.BlockHeader (BlockHeader)
 import qualified Blockchain.Data.BlockHeader as BlockHeader
 import Blockchain.Data.ExecResults
 import qualified Control.Monad.Composable.StateDB as MP
-import Blockchain.SolidVM.Execution
 import Blockchain.SolidVM.CodeCollectionDB
 import qualified Blockchain.SolidVM.Environment as Env
 import Blockchain.SolidVM.Exception
@@ -171,6 +170,7 @@ createReturnEnv blockData sender' origin' proposer' availableGas newAddress code
 
     opts <- parseOptionsForCurrentBlock
     (hsh, cc) <- codeCollectionFromSourceWith opts isRunningTests False $ DT.encodeUtf8 initCode
+    rejectCodelessImports opts $ DT.encodeUtf8 initCode
     addNewCodeCollection hsh cc
     let eArgExps = traverse (Fast.parseArg initialParserState "") argsStrings
         !argExps = either ((throw . ParseError "create arguments") . show) id eArgExps
@@ -674,7 +674,7 @@ argsToVals = traverse literalValue
         CC.AddressLiteral _ a -> pure $ SAddress a False
         CC.BoolLiteral _ b -> pure $ SBool b
         CC.HexaLiteral _ s -> pure $ SBytes $ either ((throw . ParseError "hexadecimal argument")) id (B16.decode (DT.encodeUtf8 s))
-        CC.ArrayExpression _ xs -> SArray . V.fromList . map Constant <$> traverse literalValue xs
+        CC.ArrayExpression _ xs -> SArray undeterminedType . V.fromList . map Constant <$> traverse literalValue xs
         CC.ObjectLiteral _ fields -> SStruct "" . M.map Constant <$> traverse literalValue fields
         _ -> throw (InvalidArguments "transaction argument must be a literal" (unparseExpression expression))
 
@@ -710,13 +710,29 @@ createCode salt name source args = do
   when ro $ throw (InvalidWrite "contract creation during read-only access" (T.unpack name))
   let name' = T.unpack name
       source' = T.unpack source
-  case salt of
-    Nothing -> ContractBuiltins.create @Native name' source' args
-    Just value -> ContractBuiltins.create2 @Native value name' source' args
+  ContractBuiltins.chargeCreation source'
+  ContractBuiltins.checkCreation salt name' source' args
+  creator <- getCurrentAddress
+  (hsh, cc) <- compileForCreation source'
+  address <- ContractBuiltins.creationAddress salt creator hsh name' args
+  ContractBuiltins.createdAddress <$> create' creator address hsh cc (stringToLabel name') args
 
-instance MonadContractCreation Native SM where
-  prepareContractSource = compileSourceForCreation False
-  runContractConstructor = create'
+-- | Compile the source of a contract being created. The native compiler
+-- checks its types, so the type checker is not run here.
+compileForCreation :: String -> SM (Keccak256, CC.CodeCollection)
+compileForCreation source = do
+  -- Because of the current testnet stateroot problem with contracts using an older version of
+  -- create/create2 with incomplete codeptrs, this pragma will allow new contract using the
+  -- create/create2 features to work correctly but unfortunately, even without the pragma, the contracts
+  -- will still work but will have incorrect codeptrs.
+  -- Thus, when the testnet wipes, this pragma can largely be removed because the old contracts on the
+  -- testnet won't exist anymore and the stateroot mismatches will be fixed.
+  isRunningTests <- Env.runningTests <$> getEnv
+  opts <- parseOptionsForCurrentBlock
+  pair@(hsh, cc) <- codeCollectionFromSourceWith opts isRunningTests False (DT.encodeUtf8 $ T.pack source)
+  rejectCodelessImports opts (DT.encodeUtf8 $ T.pack source)
+  addNewCodeCollection hsh cc
+  pure pair
 
 selfdestruct :: Address -> SM Bool
 selfdestruct target = do

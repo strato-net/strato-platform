@@ -1,7 +1,7 @@
 import React from 'react';
 import { useAccount, useDisconnect } from 'wagmi';
 import { ConnectButton, useConnectModal } from '@rainbow-me/rainbowkit';
-import { Copy } from 'lucide-react';
+import { Copy, X } from 'lucide-react';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { useToast } from '@/hooks/use-toast';
 import { suppressStratoReconnect, allowStratoReconnect, markExternalWalletActive, clearExternalWalletActive } from '@/lib/stratoWallet';
@@ -25,13 +25,17 @@ const CONNECT_BUTTON_CLASS =
 const isStratoConnector = (connector: { id: string; name: string }) =>
   connector.id === 'stratoWallet' || connector.name === 'STRATO Wallet';
 
-const BridgeWalletStatus: React.FC<BridgeWalletStatusProps> = ({
+export interface BridgeWalletStatusHandle {
+  connectExternal: () => void;
+}
+
+const BridgeWalletStatus = React.forwardRef<BridgeWalletStatusHandle, BridgeWalletStatusProps>(function BridgeWalletStatus({
   guestMode = false,
   externalOnly = false,
   connectedLabel = 'Wallet Connected',
   connectLabel = 'Connect Wallet',
   copiedDescription = 'Wallet address copied to clipboard',
-}) => {
+}, ref) {
   const { address, connector, isConnected } = useAccount();
   const { disconnect } = useDisconnect();
   const { connectModalOpen, openConnectModal } = useConnectModal();
@@ -149,6 +153,8 @@ const BridgeWalletStatus: React.FC<BridgeWalletStatusProps> = ({
     }
   };
 
+  React.useImperativeHandle(ref, () => ({ connectExternal: handleExternalConnect }));
+
   const connectControl = externalOnly ? (
     <button
       type="button"
@@ -166,17 +172,18 @@ const BridgeWalletStatus: React.FC<BridgeWalletStatusProps> = ({
     <div className="w-full mb-4">
       {hasConnectedWallet ? (
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 sm:gap-3 w-full">
-          <div
-            onClick={() => { clearExternalWalletActive(); disconnect(); }}
-            className="relative group cursor-pointer flex-1"
-          >
-            <div className="px-3 sm:px-4 py-2 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 rounded-xl font-semibold group-hover:opacity-0 transition-opacity w-full text-center h-[38px] sm:h-[42px] flex items-center justify-center text-sm sm:text-base">
+          <div className="group flex-1">
+            <div className="px-3 sm:px-4 py-2 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 rounded-xl font-semibold w-full text-center h-[38px] sm:h-[42px] flex items-center justify-center gap-2 text-sm sm:text-base">
               {connectedLabel}
-            </div>
-            <div className="absolute inset-0 bg-destructive/10 border border-destructive/20 rounded-xl opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
-              <span className="text-destructive font-semibold text-sm sm:text-base">
-                Disconnect
-              </span>
+              <button
+                type="button"
+                aria-label="Disconnect wallet"
+                title="Disconnect"
+                onClick={() => { clearExternalWalletActive(); disconnect(); }}
+                className="p-1 text-muted-foreground hover:text-destructive transition-colors"
+              >
+                <X size={12} />
+              </button>
             </div>
           </div>
           <TooltipProvider>
@@ -208,6 +215,6 @@ const BridgeWalletStatus: React.FC<BridgeWalletStatusProps> = ({
       )}
     </div>
   );
-};
+});
 
 export default BridgeWalletStatus;

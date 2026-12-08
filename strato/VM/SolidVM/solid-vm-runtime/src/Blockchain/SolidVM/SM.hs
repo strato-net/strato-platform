@@ -24,6 +24,7 @@
 module Blockchain.SolidVM.SM
   ( parseOptionsForCurrentBlock,
     rlpForkValues,
+    memoryReferenceForkActive,
     CallInfo (..),
     SState (..),
     SM,
@@ -37,10 +38,13 @@ module Blockchain.SolidVM.SM
     getCurrentCodeAddress,
     withCallInfo,
     withContractConstruction,
+    assertNotConstructing,
     getCodeHashForDerivation,
     withStaticCallInfo,
     attempt,
     caughtFailureForkActive,
+    argReferenceForkActive,
+    rejectCodelessImports,
     trimCallStackToDepth,
     purgeStorageOnCommit,
     withLocalVars,
@@ -94,7 +98,7 @@ import Blockchain.EthConf (ethConf)
 import qualified Blockchain.EthConf.Model as Conf
 import qualified Blockchain.SolidVM.Environment as Env
 import Blockchain.SolidVM.CodeCollectionDB
-import Blockchain.Forks (isOperatorPrecedenceForkActive, isConstructorPublicationForkActive, isRlpEncodeForkActive, isCaughtFailureForkActive)
+import Blockchain.Forks (isOperatorPrecedenceForkActive, isConstructorPublicationForkActive, isRlpEncodeForkActive, isCaughtFailureForkActive, isArgReferenceForkActive, isCodelessImportForkActive, isMemoryReferenceForkActive)
 import Blockchain.SolidVM.Exception
 import Blockchain.Data.VmTrace
 import Blockchain.SolidVM.GasInfo
@@ -945,6 +949,18 @@ withContractConstruction address f = do
                 _action = _action previous
               })
 
+-- An address whose constructor is still running holds a bare, code-less account
+-- record (construction publishes the code only once the constructor finishes),
+-- which getNewAddressWithSalt's bare-account check would treat as reusable.
+-- Refuse to re-enter construction at an address already being constructed, so a
+-- salted CREATE2 cannot build the same contract twice at one address from inside
+-- its own constructor.
+assertNotConstructing :: MonadSM m => Address -> m ()
+assertNotConstructing address = do
+  constructing <- gets constructingContracts
+  when (S.member address constructing) $
+    throw (DuplicateContract $ "The address " ++ show address ++ " already exists. Try using a different salt or constructor arguments.")
+
 getCodeHashForDerivation :: MonadSM m => Address -> m Keccak256
 getCodeHashForDerivation address = do
   constructing <- gets constructingContracts
@@ -989,6 +1005,18 @@ attempt f = do
 caughtFailureForkActive :: MonadSM m => m Bool
 caughtFailureForkActive =
   isCaughtFailureForkActive . blockHeaderBlockNumber . Env.blockHeader <$> getEnv
+
+argReferenceForkActive :: MonadSM m => m Bool
+argReferenceForkActive =
+  isArgReferenceForkActive . blockHeaderBlockNumber . Env.blockHeader <$> getEnv
+
+-- | Fail a creation whose source imports an address without SolidVM code.
+rejectCodelessImports :: MonadSM m => ParseOptions -> BC.ByteString -> m ()
+rejectCodelessImports opts source = do
+  forked <- isCodelessImportForkActive . blockHeaderBlockNumber . Env.blockHeader <$> getEnv
+  when forked $ codelessImports opts source >>= \case
+    [] -> pure ()
+    addresses -> throw . TypeError "import" $ "no contract code at imported address: " ++ unwords (format <$> addresses)
 
 trimCallStackToDepth :: MonadSM m => Int -> m ()
 trimCallStackToDepth depth = Mod.modify_ (Mod.Proxy @[CallInfo]) $ \stack ->
@@ -1231,14 +1259,37 @@ getContractNameAndHash address' = do
 parseOptionsForCurrentBlock :: MonadSM m => m ParseOptions
 parseOptionsForCurrentBlock = do
   blockNum <- blockHeaderBlockNumber . Env.blockHeader <$> getEnv
-  pure defaultParseOptions {parseLegacyOperatorPrecedence = not (isOperatorPrecedenceForkActive blockNum)}
+  pure defaultParseOptions
+    { parseLegacyOperatorPrecedence = not (isOperatorPrecedenceForkActive blockNum),
+      parseCheckImportTargets = isCodelessImportForkActive blockNum
+    }
 
 -- | Values as 'rlpEncodeValue' should see them at the current block: before
 -- 'isRlpEncodeForkActive', every non-data value encoded as an empty list.
-rlpForkValues :: (Monad m, Mod.Accessible Env.Environment m) => [Value] -> m [Value]
+-- Elements held in cells are read first, so that a value encodes by its contents.
+rlpForkValues :: (MonadIO m, Mod.Accessible Env.Environment m) => [Value] -> m [Value]
 rlpForkValues vs = do
   forked <- isRlpEncodeForkActive . blockHeaderBlockNumber . Env.blockHeader <$> Mod.access (Mod.Proxy @Env.Environment)
-  pure $ if forked then vs else rlpLegacyValue <$> vs
+  vs' <- traverse readCells vs
+  pure $ if forked then vs' else rlpLegacyValue <$> vs'
+  where
+    readCells value = case value of
+      SArray t cells -> SArray t <$> traverse readCell cells
+      STuple cells -> STuple <$> traverse readCell cells
+      SStruct name fields -> SStruct name <$> traverse readCell fields
+      SMap k v entries -> SMap k v <$> traverse readCell entries
+      SVariadic values -> SVariadic <$> traverse readCells values
+      _ -> pure value
+    readCell cell = case cell of
+      Variable _ ref -> fmap Constant . readCells =<< liftIO (readIORef ref)
+      Constant plain -> Constant <$> readCells plain
+      TypedVariable t inner -> TypedVariable t <$> readCell inner
+
+-- | Whether memory arrays are references at the block being executed. See
+-- 'isMemoryReferenceForkActive'.
+memoryReferenceForkActive :: (Functor m, Mod.Accessible Env.Environment m) => m Bool
+memoryReferenceForkActive =
+  isMemoryReferenceForkActive . blockHeaderBlockNumber . Env.blockHeader <$> Mod.access (Mod.Proxy @Env.Environment)
 
 getCodeAndCollection :: MonadSM m => Address -> m (CC.Contract, Keccak256, CC.CodeCollection)
 getCodeAndCollection = getCodeAndCollectionWithTypeCheck True

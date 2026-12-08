@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        app: [data-plane, core-cell, api-tier, app-tier, observability]
+        app: [ha-node/data-plane, ha-node/core-cell, ha-node/api-tier, ha-node/app-tier, ha-node/observability, node-failover]
     defaults:
       run:
         working-directory: infra/${{ matrix.app }}
@@ -43,11 +43,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Shell scripts parse
         run: |
-          for f in infra/scripts/ha.sh infra/core-cell/bootstrap/cell-bootstrap.sh \
-                   infra/core-cell/bootstrap/strato-cell-upgrade infra/core-cell/bootstrap/strato-cell-health; do
+          for f in infra/ha-node/scripts/ha.sh infra/ha-node/core-cell/bootstrap/cell-bootstrap.sh \
+                   infra/ha-node/core-cell/bootstrap/strato-cell-upgrade infra/ha-node/core-cell/bootstrap/strato-cell-health; do
             bash -n "$f"
           done
       - name: The example environment file is complete and well-formed
         env:
           AWS_EC2_METADATA_DISABLED: "true"
-        run: infra/scripts/ha.sh example state
+        run: infra/ha-node/scripts/ha.sh example state

@@ -11,12 +11,13 @@ import Blockchain.Data.BlockSummary (blockHeaderToBSum)
 import Blockchain.Data.ProposalFacts (noProposalFacts)
 import Blockchain.Event (BlockDelta (..), BlockVerificationFailureDetails (..))
 import Blockchain.Verifier (checkTimestampMonotonic)
+import qualified BlockBuiltinsSpec
+import qualified EthCallSpec
 --import qualified Blockchain.Blockstanbul.BenchmarkLib as BML
 --import Blockchain.DB.CodeDB
 --import Blockchain.Data.AddressStateDB
 --import qualified Blockchain.Data.Block as BDB
 --import Blockchain.Data.ExecResults
-import Control.Monad.Composable.StateDB as MP
 --import Blockchain.EVM
 --import qualified Blockchain.EVM.MutableStack as MS
 --import Blockchain.EVM.Opcodes
@@ -57,6 +58,8 @@ main = do
 
 spec :: Spec
 spec = do
+  BlockBuiltinsSpec.spec
+  EthCallSpec.spec
   {-
   describe "monad transformer over map tests" $ do
     it "stateT get its puts for a map" $ do

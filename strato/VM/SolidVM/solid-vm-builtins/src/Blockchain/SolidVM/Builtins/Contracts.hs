@@ -1,18 +1,17 @@
-{-# LANGUAGE AllowAmbiguousTypes #-}
-{-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeApplications #-}
 
-module Blockchain.SolidVM.Builtins.Contracts (payable, selfdestruct, create, create2, contractCast, contractCode) where
+module Blockchain.SolidVM.Builtins.Contracts (payable, selfdestruct, checkCreation, creationAddress, createdAddress, contractCast, contractCode) where
 
-import Blockchain.SolidVM.Execution
-import Blockchain.Data.ExecResults (erException, erNewContractAddress)
+import Blockchain.Data.ExecResults (ExecResults, erException, erNewContractAddress)
 import Blockchain.SolidVM.Exception (SolidException (InternalError, InvalidArguments, InvalidWrite))
 import Control.Exception (displayException, throw)
+import BlockApps.Logging (MonadLogger)
+import qualified Blockchain.SolidVM.Environment as Env
 import Control.Monad (when)
+import Control.Monad.IO.Class (MonadIO)
 import Text.Format (format)
-import SolidVM.Model.SolidString (stringToLabel)
 import SolidVM.Model.Value (Value (..), ValList, renderValueShallow)
 import Blockchain.VMContext (getNewAddress, getNewAddressWithSalt)
 import Data.Maybe (fromMaybe)
@@ -41,29 +40,27 @@ selfdestruct recipient = do
   purgeStorageOnCommit contract
   pure sent
 
-create :: forall engine m. MonadContractCreation engine m => String -> String -> ValList -> m Address
-create name source args = createContract @engine Nothing name source args
-
-create2 :: forall engine m. MonadContractCreation engine m => Value -> String -> String -> ValList -> m Address
-create2 salt name source args = createContract @engine (Just salt) name source args
-
-createContract :: forall engine m. MonadContractCreation engine m => Maybe Value -> String -> String -> ValList -> m Address
-createContract salt name source args
+-- | What must hold before a contract is created: a name, a source, and a
+-- call that may write.
+checkCreation :: Mod.Modifiable [CallInfo] m => Maybe Value -> String -> String -> ValList -> m ()
+checkCreation salt name source args
   | null name || null source = throw (InvalidArguments
       ("The contract name and src arguments for the " ++ maybe "create" (const "create2") salt ++ " function should not be empty")
       (format (map renderValueShallow (maybe [] (: []) salt ++ [SString name, SString source] ++ args))))
   | otherwise = do
       frames <- Mod.get (Mod.Proxy @[CallInfo])
       when (any readOnly $ take 1 frames) $ throw (InvalidWrite "Invalid contract creation during read-only access" name)
-      creator <- getCurrentAddress
-      (hsh, cc) <- prepareContractSource @engine source
-      address <- case salt of
-        Nothing -> getNewAddress creator
-        Just value -> getNewAddressWithSalt creator value hsh =<< rlpForkValues (SString name : args)
-      result <- runContractConstructor @engine creator address hsh cc (stringToLabel name) args
-      --Need to check that this is a UserRegistry contract before creating cirrus table!  Add this code
 
-      pure $ fromMaybe (throw (InternalError ("a call to create did not create an address: " ++ (maybe "no VM exception" (either displayException displayException) $ erException result)))) (erNewContractAddress result)
+-- | The address a contract created by this creator gets: the creator's next
+-- one, or the one its salt, name and arguments fix.
+creationAddress :: (MonadIO m, MonadLogger m, HasAccountDB m, Mod.Accessible Env.Environment m) => Maybe Value -> Address -> Keccak256 -> String -> ValList -> m Address
+creationAddress salt creator hsh name args = case salt of
+  Nothing -> getNewAddress creator
+  Just value -> getNewAddressWithSalt creator value hsh =<< rlpForkValues (SString name : args)
+
+-- | The address of the contract a constructor run created.
+createdAddress :: ExecResults -> Address
+createdAddress result = fromMaybe (throw (InternalError ("a call to create did not create an address: " ++ (maybe "no VM exception" (either displayException displayException) $ erException result)))) (erNewContractAddress result)
 
 contractCast :: a -> a
 contractCast = id

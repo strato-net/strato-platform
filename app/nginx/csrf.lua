@@ -140,7 +140,7 @@ function _M.is_browser_request()
         "curl/", "Wget/", "python%-requests/", "python%-urllib", "Go%-http%-client",
         "PostmanRuntime/", "insomnia/", "HTTPie/", "node%-fetch", "axios/",
         "okhttp/", "Java/", "Apache%-HttpClient", "Dart/", "Ruby", "PHP/", "RestSharp/",
-        "restish", "Stripe/"
+        "restish"
     }
 
     for _, pattern in ipairs(api_client_patterns) do
@@ -336,6 +336,7 @@ local wallet_auth_routes = {
 }
 
 local wallet_auth_route_prefixes = {
+    "/api/airdrop/",
     "/api/cdp/",
     "/api/earn/",
     "/api/lend/",
@@ -349,7 +350,8 @@ local wallet_auth_route_prefixes = {
     "/api/swap-pools/",
     "/api/tokens/",
     "/api/trade/",
-    "/api/user/admin/"
+    "/api/user/admin/",
+    "/api/vesting/"
 }
 
 -- STRATO node endpoints used by self-custody (external wallet) signing flows,
@@ -415,10 +417,6 @@ function _M.protect_api()
     local session_id = _M.get_session_id()
     local request_uri = ngx.var.request_uri or ""
 
-    if request_uri:find("^/auth/", 1, true) then
-        return
-    end
-    
     if not _M.is_browser_request() then
         return
     end

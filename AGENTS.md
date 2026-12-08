@@ -33,6 +33,16 @@
 - Watch what rebuilds. A warm `make` is well under a minute; ~4 min or more means something is wrong unless the reason is known (fresh clone, deliberate compiler-flag experiment). If packages or docker images rebuild that have no changed inputs, tell the user — do not just wait it out.
 - Known Makefile behaviour: docker image tags embed the commit SHA (`VERSION-HASH`), so every new HEAD rebuilds every image even when its content hash is unchanged.
 
+## Infrastructure topology
+
+- `infra/ha-node/TOPOLOGY.md` holds the diagram (Mermaid) and the reachability tables of one HA deployment. A change under `infra/ha-node/` that adds or removes a stack, a service, a container, a port, a CloudFront path or a security-group rule updates that file in the same change.
+
+## Cirrus row limit: stay at 10,000 or below
+
+- Cirrus (PostgREST) returns at most `POSTGREST_MAX_ROWS` rows per response and drops the rest without an error. The limit is 50,000 today (`postgrest-packager/Dockerfile`) and will be lowered to 10,000.
+- New code must not send a Cirrus `limit` above 10,000, and must not rely on a request without a `limit` returning more than 10,000 rows. Read a larger set in pages with a stable `order`, or ask Cirrus for `count()` / `sum()` instead of the rows.
+- The change that lowers the limit to 10,000 updates the default in `postgrest-packager/Dockerfile`, its README and this section.
+
 ## Learned Workspace Facts
 
 - STRATO network IDs exceed JS `Number.MAX_SAFE_INTEGER`; must guard with `Number.isSafeInteger()` before passing to viem/wagmi; MetaMask crashes on oversized chain IDs (`initProvider` → `numberToHex`)

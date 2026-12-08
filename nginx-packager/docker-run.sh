@@ -43,6 +43,10 @@ RPC_PORT=${RPC_PORT:-8545}
 # connector signs transactions client-side and submits via eth_sendRawTransaction
 # over /rpc, so deployments that expose the SMD wallet must set JSONRPC_ENABLED=true.
 JSONRPC_ENABLED=${JSONRPC_ENABLED:-false}
+# Rate limits of /rpc in requests per second: for one client address, and for
+# all clients together.
+RPC_RATE_LIMIT_PER_IP=${RPC_RATE_LIMIT_PER_IP:-25}
+RPC_RATE_LIMIT_TOTAL=${RPC_RATE_LIMIT_TOTAL:-200}
 # Whether app-backend and app-ui run next to this nginx (the bundled node) or
 # on their own tier. Unbundled, the app locations are dropped (their upstreams
 # would not resolve and nginx would refuse to start) and "/" redirects to
@@ -131,11 +135,14 @@ fi
 if [[ -n "${VAULT_PORT}" ]]; then
   VAULT_PORT=":${VAULT_PORT}"
 fi
+VAULT_SSL_VERIFY=on
 # In --localAuth mode vaultUrl points back at this nginx (its /vault/ location),
 # so loop back over 127.0.0.1: the resolver cannot look up the node's public
 # host name when it is only known from /etc/hosts.
 if [[ "${OAUTH_DISCOVERY_URL:-}" == *"local-auth"* ]]; then
   VAULT_HOSTNAME=127.0.0.1
+  # The node's certificate does not name 127.0.0.1
+  VAULT_SSL_VERIFY=off
 fi
 
 # If container is running for the first time - generate config:
@@ -192,6 +199,14 @@ if [ ! -f /usr/local/openresty/nginx/conf/nginx.conf ]; then
   else
     sed -i 's/[[:space:]]*#TEMPLATE_MARK_STRATO_RPC_GUARD//g' /tmp/nginx.conf
   fi
+
+  for name in RPC_RATE_LIMIT_PER_IP RPC_RATE_LIMIT_TOTAL; do
+    if [[ ! "${!name}" =~ ^[1-9][0-9]*$ ]]; then
+      echo "$name must be a whole number of requests per second (got: ${!name}). Exit"
+      exit 8
+    fi
+    sed -i "s/__${name}__/${!name}/g" /tmp/nginx.conf
+  done
 
   # Remove tracking-links routes unless the tracking service is deployed
   if [ "$TRACKING_ENABLED" != true ]; then
@@ -282,12 +297,28 @@ if [ ! -f /usr/local/openresty/nginx/conf/nginx.conf ]; then
   sed -i "s|__VAULT_HOSTNAME__|$VAULT_HOSTNAME|g" /tmp/nginx.conf
   sed -i "s|__VAULT_PORT__|$VAULT_PORT|g" /tmp/nginx.conf
   sed -i "s|__VAULT_PATH__|$VAULT_PATH|g" /tmp/nginx.conf
+  sed -i "s|__VAULT_SSL_VERIFY__|$VAULT_SSL_VERIFY|g" /tmp/nginx.conf
   sed -i "s|__INTERNAL_VAULT_URL__|$INTERNAL_VAULT_URL|g" /tmp/nginx.conf
   sed -i "s|__HTTP_PORT__|$HTTP_PORT|g" /tmp/nginx.conf
   sed -i "s|__RPC_PORT__|$RPC_PORT|g" /tmp/nginx.conf
   
   DOCKER_NETWORK_CIDR=$(ip route | awk '/src/ {print $1}')
   sed -i "s|__DOCKER_NETWORK_CIDR__|$DOCKER_NETWORK_CIDR|g" /tmp/nginx.conf
+
+  # Generate the rate limit exemptions of the node's own services that reach
+  # nginx from outside the docker network (an app backend on another host).
+  # They get the value 2, which the simulate and /rpc limits do not exempt.
+  RATE_LIMIT_BYPASS_LINES=""
+  if [ -n "${NGINX_RATE_LIMIT_BYPASS_CIDRS:-}" ]; then
+    IFS=',' read -ra CIDRS <<< "$NGINX_RATE_LIMIT_BYPASS_CIDRS"
+    for cidr in "${CIDRS[@]}"; do
+      cidr=$(echo "$cidr" | xargs) # trim whitespace
+      if [ -n "$cidr" ]; then
+        RATE_LIMIT_BYPASS_LINES="${RATE_LIMIT_BYPASS_LINES}      ${cidr}   2;\n"
+      fi
+    done
+  fi
+  sed -i "s|__RATE_LIMIT_BYPASS_CIDRS__|${RATE_LIMIT_BYPASS_LINES%\\\\n}|g" /tmp/nginx.conf
 
   # Generate set_real_ip_from directives for trusted proxy IPs
   TRUST_PROXY_LINES=""
@@ -314,13 +345,9 @@ if [ ! -f /usr/local/openresty/nginx/conf/nginx.conf ]; then
   sed -i 's*<OAUTH_DISCOVERY_URL_PLACEHOLDER>*'"$OAUTH_DISCOVERY_URL"'*g' /tmp/vault-openid.lua
 
   if [ "$ssl" = true ] ; then
-    sed -i 's/<IS_SSL_PLACEHOLDER_YES_NO>/yes/g' /tmp/openid.lua
     sed -i "s/<REDIRECT_URI_SCHEME_PLACEHOLDER_HTTP_HTTPS>/${PUBLIC_SCHEME:-https}/g" /tmp/openid.lua
-    sed -i 's/<IS_SSL_PLACEHOLDER_YES_NO>/yes/g' /tmp/vault-openid.lua
   else
-    sed -i 's/<IS_SSL_PLACEHOLDER_YES_NO>/no/g' /tmp/openid.lua
     sed -i "s/<REDIRECT_URI_SCHEME_PLACEHOLDER_HTTP_HTTPS>/${PUBLIC_SCHEME:-http}/g" /tmp/openid.lua
-    sed -i 's/<IS_SSL_PLACEHOLDER_YES_NO>/no/g' /tmp/vault-openid.lua
   fi
 
   ########

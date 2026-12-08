@@ -128,7 +128,7 @@ interface RecentTransactionsProps {
 }
 
 const RecentTransactions = ({ fundingMode = "bridge", metalRefreshKey = 0 }: RecentTransactionsProps) => {
-  const { isLoggedIn } = useUser();
+  const { isLoggedIn, userAddress } = useUser();
   const {
     fetchDepositTransactions, fetchWithdrawTransactions,
     availableNetworks, depositRefreshKey, withdrawalRefreshKey,
@@ -151,6 +151,8 @@ const RecentTransactions = ({ fundingMode = "bridge", metalRefreshKey = 0 }: Rec
 
   const [bridgeTxs, setBridgeTxs] = useState<RecentTx[]>([]);
   const [bridgeLoading, setBridgeLoading] = useState(false);
+  const [bridgeFailed, setBridgeFailed] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
   const bridgeLoadedRef = useRef(false);
 
   const metal = useMetalTransactions(recentLimit, isLoggedIn);
@@ -165,8 +167,9 @@ const RecentTransactions = ({ fundingMode = "bridge", metalRefreshKey = 0 }: Rec
       fetchDepositTransactions(params, "deposits"),
       fetchWithdrawTransactions(params, "deposits"),
     ]).then(([depositResult, withdrawalResult]) => {
+      setBridgeFailed(!!(depositResult.failed || withdrawalResult.failed));
       const apiDeposits = (depositResult.data || []) as unknown as Record<string, unknown>[];
-      const { remaining } = mergePendingDeposits(apiDeposits);
+      const { remaining } = mergePendingDeposits(apiDeposits, userAddress);
       const all = [
         ...remaining.map((p: Record<string, unknown>) => mapDeposit(p, 'pending')),
         ...apiDeposits.map((tx) => mapDeposit(tx, 'api')),
@@ -176,8 +179,17 @@ const RecentTransactions = ({ fundingMode = "bridge", metalRefreshKey = 0 }: Rec
       setBridgeTxs(all);
       setBridgeLoading(false);
       bridgeLoadedRef.current = true;
-    }).catch(() => { setBridgeTxs([]); setBridgeLoading(false); bridgeLoadedRef.current = true; });
-  }, [isLoggedIn, fundingMode, fetchDepositTransactions, fetchWithdrawTransactions, depositRefreshKey, withdrawalRefreshKey, recentLimit]);
+    }).catch(() => { setBridgeTxs([]); setBridgeFailed(true); setBridgeLoading(false); bridgeLoadedRef.current = true; });
+  }, [isLoggedIn, userAddress, fundingMode, fetchDepositTransactions, fetchWithdrawTransactions, depositRefreshKey, withdrawalRefreshKey, recentLimit, reloadKey]);
+
+  // Poll while a deposit from the last 30 minutes is still Initiated, so it turns Complete without a reload
+  const hasRecentInitiated = bridgeTxs.some((tx) => tx._type === 'deposit' && String(tx.status) === '1'
+    && Date.now() - new Date(tx.block_timestamp || 0).getTime() < 30 * 60 * 1000);
+  useEffect(() => {
+    if (!hasRecentInitiated || fundingMode !== "bridge") return;
+    const id = setInterval(() => setReloadKey((k) => k + 1), 10_000);
+    return () => clearInterval(id);
+  }, [hasRecentInitiated, fundingMode]);
 
   if (fundingMode === "metals" && isLoggedIn && lastMetalRefreshKey !== metalRefreshKey) {
     setLastMetalRefreshKey(metalRefreshKey);
@@ -238,6 +250,15 @@ const RecentTransactions = ({ fundingMode = "bridge", metalRefreshKey = 0 }: Rec
     </div>
   ) : <p className="text-sm text-muted-foreground px-4 py-4">No recent transactions.</p>;
 
+  const loadError = (
+    <div className="flex items-center justify-between px-4 py-3 text-sm">
+      <span className="text-muted-foreground">Couldn&apos;t load recent transactions.</span>
+      <button type="button" onClick={() => setReloadKey((k) => k + 1)} className="font-semibold text-blue-500 hover:text-blue-700">
+        Retry
+      </button>
+    </div>
+  );
+
   const skeleton = (
     <div className="divide-y divide-border/40">
       {Array.from({ length: isMobile ? 4 : 6 }).map((_, i) => (
@@ -266,9 +287,11 @@ const RecentTransactions = ({ fundingMode = "bridge", metalRefreshKey = 0 }: Rec
           ? <p className="text-sm text-muted-foreground px-4 py-4">Sign in to view your recent activity.</p>
           : activeLoading
             ? skeleton
-            : !activeTxs.length
-              ? emptyState
-              : renderTxRows(activeTxs)
+            : isBridge && bridgeFailed
+              ? <>{loadError}{activeTxs.length > 0 && renderTxRows(activeTxs)}</>
+              : !activeTxs.length
+                ? emptyState
+                : renderTxRows(activeTxs)
         }
         {!metalPurchasesEnabled && isBridge && isLoggedIn && (
           <div className="border-t border-border/70 px-4 py-3">

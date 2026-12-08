@@ -46,6 +46,7 @@ import qualified Data.UUID                             as UUID
 import qualified Data.UUID.V4                          as UUID
 import           System.IO.Unsafe                      (unsafePerformIO)
 import           Database.Esqueleto.Legacy
+import           Data.Int                              (Int64)
 import qualified Database.Persist.Sql                  as SQL
 import           Database.Persist.SqlBackend           (getRDBMS)
 import           Database.Redis                        (Redis, RedisCtx)
@@ -285,6 +286,10 @@ instance HasPeerStore m => HasSyncDB m where
     connectionId <- liftIO syncConnectionId
     now <- liftIO getCurrentTime
     let oneMinuteAgo = addUTCTime (-60) now
+        -- An integer: Integer persists as text, and SQLite orders every
+        -- integer below every text value, so the bound never held there.
+        -- Clamped to 0..maxBound first, so the conversion cannot wrap.
+        chiliadLimit = SQL.PersistInt64 . fromInteger . max 0 . min (toInteger (maxBound :: Int64)) $ 1 + highestBlockNum `div` 1000
     rdbms <- getRDBMS <$> ask
 
     -- The SQLite peer store has no row locks (a writer holds the whole file
@@ -341,14 +346,14 @@ instance HasPeerStore m => HasSyncDB m where
               SELECT (SELECT COALESCE(MAX("chiliad") + 1, 0) FROM "sync_task"), ?, ?, 'Assigned', ?
               WHERE (SELECT COALESCE(MAX("chiliad") + 1, 0) FROM "sync_task") < ?
               RETURNING ??
-            |] [toPersistValue now, toPersistValue host, toPersistValue connectionId, toPersistValue $ 1 + highestBlockNum `div` 1000]
+            |] [toPersistValue now, toPersistValue host, toPersistValue connectionId, chiliadLimit]
           else SQL.rawSql
             [r|
               INSERT INTO sync_task (host, connection_id)
               SELECT ?, ?
               WHERE (SELECT CASE WHEN is_called THEN last_value + 1 ELSE last_value END FROM chiliad) < ?
               RETURNING ??
-            |] [toPersistValue host, toPersistValue connectionId, toPersistValue $ 1 + highestBlockNum `div` 1000]
+            |] [toPersistValue host, toPersistValue connectionId, chiliadLimit]
 
         case results of
           [v] -> return $ Just $ SQL.entityVal v

@@ -24,8 +24,8 @@ module Blockchain.Event
 where
 
 import           BlockApps.Logging
-import           Blockchain.Blockstanbul.Authentication (authenticate, bodyMatchesHeader, verifyCommitmentSeal)
-import           Blockchain.Blockstanbul.Messages      (InEvent (IMsg), TrustedMessage (Commit, Preprepare), WireMessage (..))
+import           Blockchain.Blockstanbul.Authentication (authenticate, bodyMatchesHeader, isHistoricBlock, verifyCommitmentSeal)
+import           Blockchain.Blockstanbul.Messages      (InEvent (IMsg), MessageKind (PreprepareK), TrustedMessage (Commit, Preprepare), View (..), WireMessage (..), categorize, messageView, wireMessageId)
 import           Blockchain.Blockstanbul               (blockstanbulSender)
 import           Blockchain.Context
 import           Blockchain.Data.Block
@@ -49,7 +49,6 @@ import           Blockchain.Model.WrappedBlock
 import           Blockchain.Sequencer.Event
 import           Blockchain.Strato.Discovery.Data.Peer
 import           Blockchain.Strato.Model.Class
-import           Blockchain.Strato.Model.Keccak256
 import           Blockchain.Strato.Model.MicroTime
 import           Blockchain.SyncDB
 import           Control.Monad
@@ -309,58 +308,79 @@ handleEvents peer = awaitForever $ \case
     -- up or recovered. Anyone can send one, and each would otherwise reach the
     -- sequencer and push real messages out of the seen-message caches. What the
     -- signature does not cover must check out as well, or copies altered there
-    -- would pass as new messages: a PREPREPARE's body against its header, and a
-    -- COMMIT's seal against its sender.
+    -- would pass as new messages: a PREPREPARE's body against its header (and it
+    -- carries no commit seals yet), and a COMMIT's seal against its sender.
     admitted <- lift admitPbftMessage
     if not admitted
       then $logDebugS "handleEvents/Blockstanbul" . T.pack $ "Dropping a consensus message from " ++ peerString peer ++ ": over " ++ show maxPbftMessagesPerSecond ++ " this second"
       else do
-        validators <- lift $ bestSequencedBlockValidators <$> Mod.get (Proxy @BestSequencedBlock)
+        BestSequencedBlock _ myNumber validators _ _ <- lift $ Mod.get (Proxy @BestSequencedBlock)
         signed <- authenticate (Conf.networkID $ networkConfig ethConf) (IMsg auth tm)
         let sender' = blockstanbulSender wm
             unsignedPartsHold = case tm of
-              Preprepare _ blk -> bodyMatchesHeader blk
+              Preprepare _ blk -> bodyMatchesHeader blk && not (isHistoricBlock blk)
               Commit _ di seal -> (verifyCommitmentSeal di seal :: Either String Address) == Right sender'
               _ -> True
+            -- A view's sequence is the last committed block and its votes are
+            -- for the next, so a message below this node's last block is about
+            -- a decided block. Only an old PREPREPARE still means something (its
+            -- proposer is behind: LeadFound); old votes change nothing, so they
+            -- are dropped here.
+            decided = toInteger (_sequence $ messageView tm) < myNumber
         -- Cheapest test first: a sender outside the set costs no signature
         -- recovery, and no trie rebuild or seal recovery for the unsigned parts.
         if not (Validator sender' `elem` validators && signed && unsignedPartsHold)
           then $logDebugS "handleEvents/Blockstanbul" . T.pack $ "Dropping a consensus message from " ++ peerString peer ++ " not signed by a current validator"
+          else if decided && categorize tm /= PreprepareK
+          then $logDebugS "handleEvents/Blockstanbul" . T.pack $ "Dropping a vote on decided block #" ++ show (_sequence (messageView tm) + 1) ++ " from " ++ peerString peer
           else do
             lift $ do
               stampActionTimestamp
               setPeerAddrIfUnset $ blockstanbulSender wm
               peerAddr <- unPeerAddress <$> access (Proxy @PeerAddress)
               $logInfoS "handleEvents/Blockstanbul" . T.pack $ "blockstanbulPeerAddr: " ++ show peerAddr
-            let msgHash = rlpHash wm
+            let msgHash = wireMessageId wm
             lift $ insert (Proxy @(Proxy (Outbound WireMessage))) (pPeerHost peer, msgHash) Proxy
-            msgExists <- lift $ exists (Proxy @(Proxy (Inbound WireMessage))) msgHash
-            if msgExists
-              then
+            -- The sequencer passes each validator's round change for a new
+            -- round, and its first vote in a view, on to every peer. Unbounded,
+            -- a seated validator signing round changes for one far round after
+            -- another had every honest node relay them all to all its peers,
+            -- filling each link's maxPbftMessagesPerSecond and pushing honest
+            -- votes past it. So each validator gets maxPbftMessagesPerSigner of
+            -- this node's second. An old PREPREPARE is not counted: none is
+            -- passed on, and counting them would let anyone replay a
+            -- proposer's old proposals to use up its share.
+            lift (admitConsensusMessage msgHash $ if decided then Nothing else Just sender') >>= \case
+              Duplicate ->
                 $logInfoS "handleEvents/Blockstanbul" . T.pack $
                   concat
                     [ "Already seen inbound wire message ",
                       format msgHash,
                       ". Not forwarding to Sequencer."
                     ]
-              else do
+              OverBudget ->
+                $logDebugS "handleEvents/Blockstanbul" . T.pack $
+                  "Dropping a consensus message signed by " ++ format sender' ++ ": over " ++ show maxPbftMessagesPerSigner ++ " from that validator this second"
+              Admitted -> do
                 $logInfoS "handleEvents/Blockstanbul" . T.pack $
                   concat
                     [ "First time seeing inbound wire message ",
                       format msgHash,
                       ". Forwarding to Sequencer."
                     ]
-                lift $ insert (Proxy @(Proxy (Inbound WireMessage))) msgHash Proxy
                 yieldL $ ToUnseq [IEBlockstanbul wm]
 
   -- private chains
   MsgEvt (GetChainDetails _) -> return ()
   MsgEvt (ChainDetails _) -> return ()
 
-  -- TODO: Optimize/do security checking (a peer can spam you with random hashes and keep you busy forever)
+  -- Each requested node is a lookup in the VM's main loop, so a peer gets only
+  -- so many a second (see admitMPNodes).
   MsgEvt (GetMPNodes srs) -> do
-    let txo = Origin.PeerString (peerString peer)
-    yieldL $ ToUnseq [IEGetMPNodesRequest txo srs]
+    admitted <- lift $ admitMPNodes srs
+    unless (null admitted) $ do
+      let txo = Origin.PeerString (peerString peer)
+      yieldL $ ToUnseq [IEGetMPNodesRequest txo admitted]
   MsgEvt (MPNodes nds) -> do
     yieldL $ ToUnseq [IEMPNodesReceived nds]
   MsgEvt (Disconnect _) -> do
@@ -405,7 +425,7 @@ handleEvents peer = awaitForever $ \case
 -}
               let outbound = Blockstanbul msg
               $logDebugS "handleEvents/P2pBlockstanbul" . T.pack $ "Outgoing mesage: " ++ show outbound
-              let !msgHash = rlpHash msg
+              let !msgHash = wireMessageId msg
               lift $ insert (Proxy @(Proxy (Inbound WireMessage))) msgHash Proxy
               msgExists <- lift $ exists (Proxy @(Proxy (Outbound WireMessage))) (pPeerHost peer, msgHash)
               if msgExists

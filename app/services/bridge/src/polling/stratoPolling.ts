@@ -87,15 +87,22 @@ export const startDepositInitiatedPolling = (): void => {
       
       const results: ConfirmDepositArgs[] = deposits.map((deposit) => {
         const error = verificationResults.get(deposit.externalTxHash);
+        const base = {
+          externalChainId: deposit.externalChainId,
+          externalTxHash: deposit.externalTxHash,
+          stratoRecipient: deposit.stratoRecipient,
+          stratoToken: deposit.stratoToken,
+          stratoTokenAmount: deposit.stratoTokenAmount,
+        };
         if (error) {
           logError("StratoPolling", error, {
             operation: "verifyDepositTransferEvents",
             externalChainId: deposit.externalChainId,
             externalTxHash: deposit.externalTxHash,
           });
-          return { externalChainId: deposit.externalChainId, externalTxHash: deposit.externalTxHash, stratoRecipient: deposit.stratoRecipient, verified: false as const };
+          return { ...base, verified: false as const };
         }
-        return { externalChainId: deposit.externalChainId, externalTxHash: deposit.externalTxHash, stratoRecipient: deposit.stratoRecipient, verified: true as const };
+        return { ...base, verified: true as const };
       });
 
       const { verifiedDeposits, failedDeposits } = results.reduce(
@@ -160,6 +167,8 @@ export const startNativeDepositInitiatedPolling = (): void => {
         externalRedemptionId: deposit.externalRedemptionId,
         depositId: deposit.depositId,
         stratoRecipient: deposit.stratoRecipient,
+        stratoToken: deposit.stratoToken,
+        stratoTokenAmount: deposit.stratoTokenAmount,
         verified: verificationResults.get(deposit.depositId) === true,
       }));
 

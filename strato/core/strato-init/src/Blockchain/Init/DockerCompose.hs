@@ -127,12 +127,6 @@ generateDockerCompose role = do
             , ("STRATO_NATIVE_BRIDGE", "${STRATO_NATIVE_BRIDGE:-}")
             , ("STRATO_NATIVE_CUSTODY_VAULT", "${STRATO_NATIVE_CUSTODY_VAULT:-}")
             , ("WAGMI_PROJECT_ID", "${WAGMI_PROJECT_ID:-}")
-            , ("STRIPE_SECRET_KEY", "${STRIPE_SECRET_KEY:-}")
-            , ("STRIPE_PUBLISHABLE_KEY", "${STRIPE_PUBLISHABLE_KEY:-}")
-            , ("STRIPE_WEBHOOK_SECRET", "${STRIPE_WEBHOOK_SECRET:-}")
-            , ("ONRAMP_HOT_WALLET_ADDRESS", "${ONRAMP_HOT_WALLET_ADDRESS:-}")
-            , ("BA_USERNAME", "${BA_USERNAME:-}")
-            , ("BA_PASSWORD", "${BA_PASSWORD:-}")
             , ("SAVE_USDST_VAULT", "${SAVE_USDST_VAULT:-}")
             , ("SENDGRID_API_KEY", "${SENDGRID_API_KEY:-}")
             , ("PARTNER_REFERRALS_URL", "${PARTNER_REFERRALS_URL:-}")
@@ -321,6 +315,11 @@ generateDockerCompose role = do
             -- Extra set_real_ip_from CIDRs, taken from the host environment
             -- at compose up; empty by default.
             , ("NGINX_TRUST_PROXY_CIDRS", "${NGINX_TRUST_PROXY_CIDRS:-}")
+            -- Rate limits of /rpc in requests per second, taken the same
+            -- way: per client address (25 when empty) and for all clients
+            -- together (200 when empty).
+            , ("RPC_RATE_LIMIT_PER_IP", "${RPC_RATE_LIMIT_PER_IP:-}")
+            , ("RPC_RATE_LIMIT_TOTAL", "${RPC_RATE_LIMIT_TOTAL:-}")
             ]
             -- The node processes answer by service name, not on the host.
             ++ containerOnly [("API_UPSTREAM_HOST", "strato")]
