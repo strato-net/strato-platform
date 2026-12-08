@@ -1162,7 +1162,16 @@ export const finalizeNativeWithdrawalBatch = async (
         externalTxHash,
       );
 
-      await verifyNativeMint(withdrawal, sourceChainId, config.nativeBridge.address!, externalTxHash);
+      try {
+        await verifyNativeMint(withdrawal, sourceChainId, config.nativeBridge.address!, externalTxHash);
+      } catch (error) {
+        // Keep the hash only while its receipt is canonical and waiting for confirmations. A missing, reorged or
+        // failed mint is looked up again on the next poll, which also restores the expiry and rejection checks.
+        if (!classifyProcessingError(error).some((issue) => issue.code === "CONFIRMATIONS_PENDING" && issue.details.observedConfirmations)) {
+          pendingNativeInstantWithdrawalTxHashes.delete(withdrawal.withdrawalId);
+        }
+        throw error;
+      }
       await finalizeVerifiedNativeWithdrawal(withdrawal, externalTxHash, "");
 
       pendingNativeInstantWithdrawalTxHashes.delete(withdrawal.withdrawalId);

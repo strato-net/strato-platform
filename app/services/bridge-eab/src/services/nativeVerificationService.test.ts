@@ -202,13 +202,15 @@ test("native instant retries reuse submitted mints and Safe execution cannot byp
   const proposed = t.mock.method(mint, "proposeNativeMint", async () => "proposal-hash");
   const operatorCalls: any[] = [];
   t.mock.method(strato, "execute", async call => { operatorCalls.push(call); return {} as any; });
-  let confirmed = false;
+  let confirmed = false, reorged = false;
   const verified: string[] = [];
   t.mock.method(verification, "verifyNativeMint", async (_withdrawal, chain, source, hash) => {
     assert.equal(chain, 9007199254740993123n);
     assert.equal(source, address("1"));
     verified.push(hash);
-    if (!confirmed) throw new Error("Native mint awaiting confirmations");
+    if (reorged) throw new Error("Native receipt block is not canonical");
+    if (!confirmed) throw Object.assign(new Error("Native mint awaiting confirmations"),
+      { issues: [{ code: "CONFIRMATIONS_PENDING", details: { observedConfirmations: "3" } }] });
   });
   t.mock.method(attestations, "attestNativeWithdrawal", async () => undefined);
   const calls: any[] = [];
@@ -229,12 +231,22 @@ test("native instant retries reuse submitted mints and Safe execution cannot byp
   assert.equal(submitted.mock.callCount(), 0, "a new mint attempt waits for its recorded retry time");
   await assert.rejects(bridge.finalizeNativeWithdrawalBatch([record], false), /awaiting confirmations/);
   assert.equal(calls.length, 0);
+  await assert.rejects(bridge.finalizeNativeWithdrawalBatch([record], false), /awaiting confirmations/);
+  assert.equal(submitted.mock.callCount(), 1, "confirmation polling must not submit another mint");
+  reorged = true;
+  await assert.rejects(bridge.finalizeNativeWithdrawalBatch([record], false), /not canonical/);
+  reorged = false;
+  validitySeconds = 10n;
+  await assert.rejects(bridge.finalizeNativeWithdrawalBatch([record], false), /governance cancellation is required/,
+    "a reorged mint is forgotten, so the expiry check runs again");
+  validitySeconds = 10n ** 9n;
+  submitted.mock.mockImplementationOnce(async () => "second-mint-hash");
   confirmed = true;
   await bridge.finalizeNativeWithdrawalBatch([record], false);
-  assert.equal(submitted.mock.callCount(), 1, "confirmation polling must not submit another mint");
-  assert.deepEqual(verified, ["mint-hash", "mint-hash"]);
+  assert.equal(submitted.mock.callCount(), 2, "a reorged mint is submitted again while the attestation is valid");
+  assert.deepEqual(verified, ["mint-hash", "mint-hash", "mint-hash", "second-mint-hash"]);
   assert.equal(calls[0].method, "finalizeWithdrawal");
-  assert.equal(calls[0].args.externalTxHash, "mint-hash");
+  assert.equal(calls[0].args.externalTxHash, "second-mint-hash");
   calls.length = 0;
   let proposalExecution: any = { status: "executed", txHash: "safe-hash" };
   t.mock.method(mint, "getNativeMintProposalExecution", async () => proposalExecution);
