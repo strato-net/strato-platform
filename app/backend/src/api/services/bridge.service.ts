@@ -106,7 +106,8 @@ const nativeTransactionParams = (
   delete params["value->>bridgeStatus"];
   const nativeStatusFilter = type === "deposit" && statusFilter === "eq.9" ? "eq.9"
     : type === "deposit" && statusFilter === "eq.8" ? "eq.7"
-    : type === "deposit" && statusFilter === "eq.6" ? "eq.8" : toLegacyStatusFilter(statusFilter);
+    : type === "deposit" && statusFilter === "eq.6" ? "eq.8"
+    : type === "withdrawal" && statusFilter === "in.(1,2,3,10)" ? "in.(1,2,10)" : toLegacyStatusFilter(statusFilter);
 
   return {
     ...params,
@@ -615,15 +616,16 @@ export const getBridgeableTokens = async (accessToken: string, chainId?: string,
   );
   for (const token of tokens) {
     const factor = rebaseFactorMap.get(token.stratoToken.toLowerCase().replace(/^0x/, ''));
+    // Rebasing is EAB-only: a Native route never takes a factor, even if its tuple matches an EAB entry.
     const requiresRebase =
-      legacy || token.routeType === "native" ||
+      token.routeType === "standard" && (legacy ||
       rebasingRoutes.has(
         depositActionRouteKey(
           token.externalToken,
           String(token.externalChainId),
           token.stratoToken
         )
-      );
+      ));
     if (!legacy && token.routeType === "standard") token.rebaseRequired = requiresRebase;
     if (requiresRebase && factor) token.rebaseFactor = factor;
     if (!legacy) {

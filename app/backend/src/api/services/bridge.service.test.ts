@@ -345,9 +345,14 @@ test("withdrawal summary uses normalized route balances with WAD-scaled USD valu
   t.mock.method(cirrus, "get", async (_token: string, path: string, request?: any) => {
     const params = request?.params || {};
 
-    if (path === "/mapping" || path === `/${constants.ExternalAssetBridge}-routes` || path === `/${constants.ExternalAssetBridge}-routeRebaseRequired`
+    if (path === "/mapping" || path === `/${constants.ExternalAssetBridge}-routes`
       || path === `/${constants.ExternalAssetBridge}-depositActionConfigs`) {
       return { status: 200, data: [] };
+    }
+
+    // An EAB rebase entry on the Native route's own tuple must not apply to it.
+    if (path === `/${constants.ExternalAssetBridge}-routeRebaseRequired`) {
+      return { status: 200, data: [{ key: "4444444444444444444444444444444444444444", key2: "1", key3: stratoToken, value: true }] };
     }
 
     if (path === `/${constants.StratoNativeBridge}-autoRouteEnabled`) {
@@ -400,7 +405,7 @@ test("withdrawal summary uses normalized route balances with WAD-scaled USD valu
     }
 
     if (path === `/${constants.PriceOracle}-rebaseFactors`) {
-      return { status: 200, data: [] };
+      return { status: 200, data: [{ asset: stratoToken, factor: "2000000000000000000" }] };
     }
 
     if (path === `/${constants.Token}-_balances`) {
@@ -442,6 +447,8 @@ test("withdrawal summary uses normalized route balances with WAD-scaled USD valu
   // The catalog joins the on-chain auto-route flag onto each route.
   const [route] = await getBridgeableTokens("access-token");
   assert.equal(route.autoRouteEnabled, true);
+  assert.equal(route.rebaseFactor, undefined, "the Native bridge does not rebase");
+  assert.equal((await getBridgeableTokens("access-token", undefined, "legacy")).find(token => token.routeType === "native")?.rebaseFactor, undefined);
 });
 
 const encodeAbiString = (value: string): string => {
@@ -719,9 +726,8 @@ test("withdrawal status groups map to each bridge's stored statuses", async (t) 
   }
 
   assert.deepEqual(filters.get(`/${constants.ExternalAssetBridge}-withdrawals`), new Set(["in.(1,2,3,10)", "in.(4,5,6,7)"]));
-  for (const table of [`/${constants.MercataBridge}-withdrawals`, `/${constants.StratoNativeBridge}-withdrawals`]) {
-    assert.deepEqual(filters.get(table), new Set(["in.(1,2)", "in.(3,4)"]));
-  }
+  assert.deepEqual(filters.get(`/${constants.MercataBridge}-withdrawals`), new Set(["in.(1,2)", "in.(3,4)"]));
+  assert.deepEqual(filters.get(`/${constants.StratoNativeBridge}-withdrawals`), new Set(["in.(1,2,10)", "in.(3,4)"]), "native cancellation-pending stays in the incomplete group");
 });
 
 test("native deposit refunds normalize pending/completed states and expose the confirmed return hash", async t => {

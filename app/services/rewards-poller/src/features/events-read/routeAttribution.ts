@@ -26,10 +26,10 @@ export const resolveRoutedActivityUser = ({
   if (!/^[a-f0-9]{40}$/.test(caller) || caller === ZERO_ADDRESS) {
     throw new Error("Routed activity caller is unresolved; retry before advancing rewards cursor");
   }
-  const bridges = [externalAssetBridge, nativeBridge].filter((address): address is string => !!address)
-    .map(normalizeAddressNoPrefix);
+  // Both bridges must be known: an unset one would be rewarded as if it were the user.
+  const bridges = [externalAssetBridge, nativeBridge].map(address => normalizeAddressNoPrefix(address || ""));
   if (bridges.some(address => !/^[a-f0-9]{40}$/.test(address) || address === ZERO_ADDRESS)) {
-    throw new Error("Invalid configured bridge address; cannot attribute routed rewards safely");
+    throw new Error("Missing or invalid configured bridge address; cannot attribute routed rewards safely");
   }
   if (bridges.includes(caller)) {
     if (!isPositionDeposit) return null;

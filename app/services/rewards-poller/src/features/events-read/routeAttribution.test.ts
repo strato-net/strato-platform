@@ -58,19 +58,19 @@ test("attributes bridge-routed position deposits to the route recipient", () => 
   }
 });
 
-test("optional bridges do not block direct routes or the configured bridge", () => {
+test("a missing bridge address stops routed attribution instead of rewarding the bridge", () => {
   for (const missing of [undefined, ""]) {
-    assert.equal(resolveRoutedActivityUser({ ...route, nativeBridge: missing, routedCaller: "3".repeat(40) }), "3".repeat(40));
-    assert.equal(resolveRoutedActivityUser({ ...route, nativeBridge: missing, routedCaller: route.externalAssetBridge }), null);
-    assert.equal(resolveRoutedActivityUser({ ...route, externalAssetBridge: missing, routedCaller: route.nativeBridge }), null);
-    assert.equal(resolveRoutedActivityUser({ ...route, externalAssetBridge: missing, nativeBridge: missing, routedCaller: "3".repeat(40) }), "3".repeat(40));
+    for (const routedCaller of ["3".repeat(40), route.externalAssetBridge, route.nativeBridge]) {
+      assert.throws(() => resolveRoutedActivityUser({ ...route, nativeBridge: missing, routedCaller }), /Missing or invalid configured bridge/);
+      assert.throws(() => resolveRoutedActivityUser({ ...route, externalAssetBridge: missing, routedCaller }), /Missing or invalid configured bridge/);
+    }
   }
 });
 
 test("malformed configured bridges stop attribution instead of dropping rewards", () => {
   for (const invalid of [" ", "0".repeat(40), `0x${"0".repeat(40)}`, "2".repeat(39), "g".repeat(40)]) {
-    assert.throws(() => resolveRoutedActivityUser({ ...route, externalAssetBridge: invalid, routedCaller: "3".repeat(40) }), /Invalid configured bridge/);
-    assert.throws(() => resolveRoutedActivityUser({ ...route, nativeBridge: invalid, routedCaller: "3".repeat(40) }), /Invalid configured bridge/);
+    assert.throws(() => resolveRoutedActivityUser({ ...route, externalAssetBridge: invalid, routedCaller: "3".repeat(40) }), /Missing or invalid configured bridge/);
+    assert.throws(() => resolveRoutedActivityUser({ ...route, nativeBridge: invalid, routedCaller: "3".repeat(40) }), /Missing or invalid configured bridge/);
   }
 });
 
@@ -220,10 +220,8 @@ test("event ingestion attributes batched routes independently and fully paginate
   assert.equal(events.length, 66);
   assert.equal(events.find(event => event.block_number === 100)?.transaction_sender, carol);
   config.nativeBridge.address = undefined;
-  for (const completion of completions) {
-    if (completion.attributes.caller === route.nativeBridge) completion.attributes.caller = route.externalAssetBridge;
-  }
-  assert.equal((await read()).length, 66, "EAB-only ingestion retains bridge-routed position rewards");
+  await assert.rejects(read(), /Missing or invalid configured bridge/, "an unset bridge must block routed rewards");
+  config.nativeBridge.address = route.nativeBridge;
   unavailable = true;
   await assert.rejects(read(), /Route lookup unavailable/, "incomplete boundary reads must not produce partial rewards");
 });

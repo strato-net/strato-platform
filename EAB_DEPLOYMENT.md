@@ -450,7 +450,7 @@ EXTERNAL_ASSET_BRIDGE_ADDRESS=<EAB_PROXY>
 TOKEN_ROUTER=<TOKEN_ROUTER_PROXY>
 ```
 
-For a combined or native rollout, also set `STRATO_NATIVE_BRIDGE=<STRATO_NATIVE_BRIDGE_PROXY>`. Preserve the poller's existing state and cursor when restarting it.
+Also set `STRATO_NATIVE_BRIDGE=<STRATO_NATIVE_BRIDGE_PROXY>`: the poller stops at the first routed activity if either bridge address is missing, so deploy the StratoNativeBridge proxy before TokenRouter routes go live, even for an EAB-first rollout. Preserve the poller's existing state and cursor when restarting it.
 
 If the legacy MercataBridge remains active in parallel, keep its existing rewards activity and mapping; adding ExternalAssetBridge does not replace it. Verify that the intended EAB and routed-trade activities are configured in the Rewards contract, then confirm the poller is healthy before route activation or the first canary.
 
