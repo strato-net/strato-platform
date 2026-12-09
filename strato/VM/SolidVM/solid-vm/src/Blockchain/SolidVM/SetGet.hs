@@ -15,6 +15,8 @@ module Blockchain.SolidVM.SetGet
     memoryValue,
     getStorageValue,
     getVar,
+    storageCopyForkActive,
+    memoryCopy,
     getMemberBase,
     getIntForBoundsCheck,
     getIntEither,
@@ -49,12 +51,13 @@ import qualified Blockchain.Data.BlockHeader as BlockHeader
 import Blockchain.Data.Util
 import Blockchain.DB.SolidStorageDB
 import qualified Blockchain.SolidVM.Builtins.Operations.Metered as Metered
-import Blockchain.SolidVM.GasInfo (MonadBuiltinGas)
+import Blockchain.SolidVM.GasInfo (MonadBuiltinGas (..))
 import Blockchain.SolidVM.Builtins.Size.Values (basicSize, chargeNested)
 import qualified Blockchain.SolidVM.Environment as Env
 import Blockchain.SolidVM.Exception
 import Blockchain.SolidVM.SM
 import Blockchain.EthConf (ethConf, networkConfig)
+import Blockchain.Forks (isStorageCopyForkActive)
 import qualified Blockchain.EthConf.Model as Conf
 import Blockchain.Strato.Model.Address
 import Control.Monad
@@ -66,6 +69,7 @@ import qualified Data.ByteString.Base16 as B16
 import qualified Data.ByteString.UTF8 as UTF8
 import Data.Decimal
 import qualified Data.Map as M
+import Data.Maybe (fromMaybe)
 import qualified Data.Text as T
 import Data.Text.Encoding (decodeUtf8', encodeUtf8)
 import qualified Data.Vector as V
@@ -178,6 +182,7 @@ storageValueType :: MonadSM m => MS.StoragePath -> m (Maybe SVMType.Type)
 storageValueType (MS.StoragePath pieces) = do
   contract <- getCurrentContract
   (_, cc) <- getCurrentCodeCollection
+  qualifies <- storageCopyForkActive
   let descend _ t [] = Just t
       descend owner (SVMType.UserDefined _ actual) rest = descend owner actual rest
       descend owner (SVMType.Mapping _ key element _ _) (MS.Index index : rest) = do
@@ -193,13 +198,104 @@ storageValueType (MS.StoragePath pieces) = do
       descend owner (SVMType.UnknownLabel name) (MS.Field field : rest) = do
         defs <- M.lookup name (owner ^. CC.structs) <|> M.lookup name (cc ^. CC.flStructs)
         typ <- lookup (stringToLabel $ BC.unpack field) [(n, CC.fieldTypeType f) | (n, f, _) <- defs]
-        descend owner typ rest
+        descend owner (named owner typ) rest
       descend _ _ _ = Nothing
-  pure $ case pieces of
+      named owner t = if qualifies then qualify owner t else t
+      -- From the storage-copy fork, a struct or enum another contract declares,
+      -- named as the current contract names it.
+      qualify owner t = case t of
+        SVMType.UnknownLabel n
+          | owner ^. CC.contractName /= contract ^. CC.contractName,
+            M.member n (owner ^. CC.structs) || M.member n (owner ^. CC.enums) ->
+              SVMType.UnknownLabel (owner ^. CC.contractName <> "." <> n)
+        SVMType.Array element size -> SVMType.Array (qualify owner element) size
+        SVMType.Mapping dynamic key element a b -> SVMType.Mapping dynamic key (qualify owner element) a b
+        _ -> t
+  case pieces of
     MS.Field name : rest -> do
-      def <- M.lookup (stringToLabel $ BC.unpack name) (contract ^. CC.storageDefs)
-      descend contract (def ^. CC.varType) rest
-    _ -> Nothing
+      let root = stringToLabel $ BC.unpack name
+      -- From the storage-copy fork, a library function's storage parameter
+      -- resolves in the contract whose storage it names.
+      owner <-
+        if qualifies && not (M.member root (contract ^. CC.storageDefs))
+          then fromMaybe contract <$> storageDeclarer root
+          else pure contract
+      pure $ do
+        def <- M.lookup root (owner ^. CC.storageDefs)
+        descend owner (named owner $ def ^. CC.varType) rest
+    _ -> pure Nothing
+
+storageCopyForkActive :: MonadSM m => m Bool
+storageCopyForkActive = isStorageCopyForkActive . BlockHeader.number . Env.blockHeader <$> getEnv
+
+-- | What reading an unwritten storage slot of the given type gives, from
+-- 'isStorageCopyForkActive' on: a value type's zero. Before it, and for an
+-- array, mapping or struct, whose slot stands for its members, the slot's
+-- reference is read.
+unwrittenValue :: MonadSM m => SVMType.Type -> m (Maybe Value)
+unwrittenValue t = storageCopyForkActive >>= \case
+  False -> pure Nothing
+  True -> do
+    contract <- getCurrentContract
+    (_, cc) <- getCurrentCodeCollection
+    pure $ storageZero contract cc t
+
+-- | The zero of a value type, or Nothing for an array, mapping, struct or a
+-- label that names no enum or contract here.
+storageZero :: CC.Contract -> CC.CodeCollection -> SVMType.Type -> Maybe Value
+storageZero contract cc t = case t of
+  SVMType.Int {} -> Just $ defaultValue contract t
+  SVMType.String {} -> Just $ defaultValue contract t
+  SVMType.Bytes {} -> Just $ defaultValue contract t
+  SVMType.Decimal -> Just $ defaultValue contract t
+  SVMType.Bool -> Just $ defaultValue contract t
+  SVMType.Address {} -> Just $ defaultValue contract t
+  SVMType.Contract name -> Just $ SContract name 0
+  SVMType.UserDefined _ actual -> storageZero contract cc actual
+  SVMType.Enum _ name _ -> enumZero name
+  SVMType.UnknownLabel name -> enumZero name <|> (SContract name 0 <$ M.lookup name (cc ^. CC.contracts))
+  _ -> Nothing
+  where
+    enumZero name = do
+      let (owner, inner) = labelOwner contract cc name
+      (firstValue : _, _) <- M.lookup inner (owner ^. CC.enums) <|> M.lookup inner (cc ^. CC.flEnums)
+      pure $ SEnumVal inner firstValue 0
+
+-- | The name and field names of a struct type, or Nothing for any other type.
+storageStruct :: CC.Contract -> CC.CodeCollection -> SVMType.Type -> Maybe (SolidString, [SolidString])
+storageStruct contract cc t = case t of
+  SVMType.Struct _ name -> fields name
+  SVMType.UnknownLabel name -> fields name
+  _ -> Nothing
+  where
+    fields name =
+      let (owner, inner) = labelOwner contract cc name
+       in (name,) . map (\(f, _, _) -> f) <$> (M.lookup inner (owner ^. CC.structs) <|> M.lookup inner (cc ^. CC.flStructs))
+
+-- | A storage array or struct read into a new memory value, element by element
+-- and field by field, as Solidity copies storage to memory; any other slot as
+-- 'getVar' reads it. A fixed-size array copies its declared size. Each member
+-- costs 1 gas, as a memory value's default does, so members with nothing to
+-- read in storage still pay.
+memoryCopy :: MonadSM m => MS.StoragePath -> m Value
+memoryCopy path = do
+  contract <- getCurrentContract
+  (_, cc) <- getCurrentCodeCollection
+  let member piece = chargeBuiltinGas 1 >> (createVar =<< memoryCopy (path `MS.snoc` piece))
+  storageValueType path >>= \case
+    Just (SVMType.Array element size) -> do
+      len <- maybe (getInt (Constant $ SReference $ path `MS.snoc` MS.Field "length")) (pure . toInteger) size
+      SArray element . V.fromList <$> forM [0 .. len - 1] (member . MS.Index . BC.pack . show)
+    Just t | Just (name, fields) <- storageStruct contract cc t ->
+      SStruct name . M.fromList <$> forM fields (\f -> (f,) <$> member (MS.Field . BC.pack $ labelToString f))
+    _ -> getVar (Constant $ SReference path)
+
+-- | The contract that declares a label written Owner.Name, and the name within
+-- it. Any other label belongs to the current contract.
+labelOwner :: CC.Contract -> CC.CodeCollection -> SolidString -> (CC.Contract, SolidString)
+labelOwner contract cc name = case T.splitOn "." name of
+  prefix : rest | not (null rest), Just owner <- M.lookup prefix (cc ^. CC.contracts) -> (owner, T.intercalate "." rest)
+  _ -> (contract, name)
 
 setVal :: MonadSM m => Value -> Value -> m ()
 -- If val is a simple value, assign it. If it
@@ -207,13 +303,29 @@ setVal :: MonadSM m => Value -> Value -> m ()
 
 setVal (SUserDefined a _ _) (SUserDefined _ _ _) =
   throw (UnsupportedFeature "user defined type assignment" (labelToString a))
-setVal (SReference dst) (SReference src) = do
-  len <- getInt (Constant $ SReference $ src `MS.snoc` MS.Field "length")
-  setVal (SReference $ dst `MS.snoc` MS.Field "length") $ SInteger len
-  forM_ [0 .. len - 1] $ \i -> do
-    let i' = BC.pack $ show i
-    setVal (SReference $ dst `MS.snoc` MS.Index i')
-      =<< getVar (Constant $ SReference $ src `MS.snoc` MS.Index i')
+setVal (SReference dst) (SReference src) = storageCopyForkActive >>= \case
+  True -> do
+    contract <- getCurrentContract
+    (_, cc) <- getCurrentCodeCollection
+    storageValueType src >>= \case
+      Just t
+        | Just _ <- storageZero contract cc t -> setVal (SReference dst) =<< getVar (Constant $ SReference src)
+        | Just (_, fields) <- storageStruct contract cc t -> forM_ fields $ \f -> do
+            let field path = path `MS.snoc` MS.Field (BC.pack $ labelToString f)
+            setVal (SReference $ field dst) =<< getVar (Constant $ SReference $ field src)
+      Just (SVMType.Array _ (Just size)) -> copyElements $ toInteger size
+      _ -> copyArray
+  False -> copyArray
+  where
+    copyArray = do
+      len <- getInt (Constant $ SReference $ src `MS.snoc` MS.Field "length")
+      setVal (SReference $ dst `MS.snoc` MS.Field "length") $ SInteger len
+      copyElements len
+    copyElements len =
+      forM_ [0 .. len - 1] $ \i -> do
+        let i' = BC.pack $ show i
+        setVal (SReference $ dst `MS.snoc` MS.Index i')
+          =<< getVar (Constant $ SReference $ src `MS.snoc` MS.Index i')
 setVal (SReference dst) (SStruct _ fs) = do
   forM_ (M.toList fs) $ \(f, var) -> do
     setVal (SReference $ dst `MS.snoc` MS.Field (BC.pack $ labelToString f)) =<< weakGetVar var
@@ -285,8 +397,11 @@ getIntForBoundsCheck variable = getInt variable
 getVar :: MonadSM m => Variable -> m Value
 getVar (Constant (SReference key)) = do
   ca <- currentAddress <$> getCurrentCallInfo
-  value <- getStorageValue ca key
+  stored <- getStorageValue ca key
   typ <- storageValueType key
+  value <- case (stored, typ) of
+    (SReference _, Just t) -> fromMaybe stored <$> unwrittenValue t
+    _ -> pure stored
   maybe (pure value) (`enforceUnsignedType` value) typ
 getVar (Constant (SStruct s ma)) = do
   resolved <-
@@ -405,7 +520,10 @@ getAddressVal v' = case toNull v' of
   SString s -> case readMaybe s of
     Nothing -> throw (TypeError "getAddress" s)
     Just a -> pure a
-  SBytes b -> pure $ addressFromByteString b
+  -- An address takes 20 bytes; decoding fewer is a Haskell error, not a revert.
+  SBytes b
+    | BC.length b < 20 -> throw (TypeError "getAddress" "fewer than 20 bytes")
+    | otherwise -> pure $ addressFromByteString b
   SNULL -> pure 0
   v -> throw (TypeError "getAddress" $ T.unpack (renderValueShallow v))
 

@@ -37,6 +37,8 @@ module Blockchain.Forks
     isArgReferenceForkActive,
     codelessImportForkBlock,
     isCodelessImportForkActive,
+    storageCopyForkBlock,
+    isStorageCopyForkActive,
     forkNotScheduled,
     heliumNetworkID,
     upquarkNetworkID
@@ -135,7 +137,7 @@ heliumFeeConsensusDeltaForkBlock :: Integer
 heliumFeeConsensusDeltaForkBlock = heliumConsensusFromStateForkBlock
 
 forktestFeeConsensusDeltaForkBlock :: Integer
-forktestFeeConsensusDeltaForkBlock = forkNotScheduled
+forktestFeeConsensusDeltaForkBlock = forktestForkBlock
 
 isFeeConsensusDeltaForkActive :: Integer -> Bool
 isFeeConsensusDeltaForkActive blockNum =
@@ -173,10 +175,10 @@ isFeeConsensusDeltaForkActive blockNum =
 heliumConsensusFromStateForkBlock :: Integer
 heliumConsensusFromStateForkBlock = 1200000
 
--- A placeholder for the rehearsal network: just past its idle tip, and the same
--- height as forktestProportionalSelectionBlock in strato-model.
+-- The rehearsal network's flag day, and the same height as
+-- forktestProportionalSelectionBlock in strato-model.
 forktestConsensusFromStateForkBlock :: Integer
-forktestConsensusFromStateForkBlock = 1500
+forktestConsensusFromStateForkBlock = forktestForkBlock
 
 isConsensusFromStateForkActive :: Integer -> Bool
 isConsensusFromStateForkActive blockNum =
@@ -222,13 +224,13 @@ forkNotScheduled = 2 ^ (62 :: Int)
 -- AST on every node at every height, so this needs a fork height on any network
 -- that already has blocks. The code-collection cache is keyed by the flag.
 heliumOperatorPrecedenceForkBlock :: Integer
-heliumOperatorPrecedenceForkBlock = forkNotScheduled
+heliumOperatorPrecedenceForkBlock = 1300000
 
 upquarkOperatorPrecedenceForkBlock :: Integer
-upquarkOperatorPrecedenceForkBlock = forkNotScheduled
+upquarkOperatorPrecedenceForkBlock = 1200000
 
 forktestOperatorPrecedenceForkBlock :: Integer
-forktestOperatorPrecedenceForkBlock = forkNotScheduled
+forktestOperatorPrecedenceForkBlock = forktestForkBlock
 
 isOperatorPrecedenceForkActive :: Integer -> Bool
 isOperatorPrecedenceForkActive blockNum =
@@ -339,6 +341,30 @@ codelessImportForkBlock net
 isCodelessImportForkActive :: Integer -> Bool
 isCodelessImportForkActive blockNum =
   blockNum >= codelessImportForkBlock (Conf.networkID $ networkConfig ethConf)
+
+-- | Block from which an unwritten storage slot of a value type reads as its
+-- type's zero, assigning one storage struct to another copies its fields, and
+-- a storage array or struct is copied where a memory variable, parameter or
+-- return is declared.
+--
+-- Before it, reading a value-typed slot that holds zero gave a reference to the
+-- slot. Assigning that to another slot took the array copy, which wrote a zero
+-- length and left the destination's value in place, so @a = b@ with @b == 0@
+-- changed nothing, and a local initialized from @b@ went on reading the slot.
+-- Assigning a storage struct took the same array copy and copied no field.
+-- Contracts work around it with @a = b + 0@. A memory variable, parameter or
+-- return given a storage array or struct named the storage itself, so it saw
+-- later writes to storage and its own writes went to storage.
+storageCopyForkBlock :: Integer -> Integer
+storageCopyForkBlock net
+  | net == heliumNetworkID = 1300000
+  | net == upquarkNetworkID = 1200000
+  | net == forktestNetworkID = forktestForkBlock
+  | otherwise = 0
+
+isStorageCopyForkActive :: Integer -> Bool
+isStorageCopyForkActive blockNum =
+  blockNum >= storageCopyForkBlock (Conf.networkID $ networkConfig ethConf)
 
 -- | Publish SolidVM runtime code only after construction succeeds.
 constructorPublicationForkBlock :: Integer -> Integer
