@@ -182,6 +182,7 @@ storageValueType :: MonadSM m => MS.StoragePath -> m (Maybe SVMType.Type)
 storageValueType (MS.StoragePath pieces) = do
   contract <- getCurrentContract
   (_, cc) <- getCurrentCodeCollection
+  qualifies <- storageCopyForkActive
   let descend _ t [] = Just t
       descend owner (SVMType.UserDefined _ actual) rest = descend owner actual rest
       descend owner (SVMType.Mapping _ key element _ _) (MS.Index index : rest) = do
@@ -197,8 +198,14 @@ storageValueType (MS.StoragePath pieces) = do
       descend owner (SVMType.UnknownLabel name) (MS.Field field : rest) = do
         defs <- M.lookup name (owner ^. CC.structs) <|> M.lookup name (cc ^. CC.flStructs)
         typ <- lookup (stringToLabel $ BC.unpack field) [(n, CC.fieldTypeType f) | (n, f, _) <- defs]
-        descend owner typ rest
+        descend owner (if qualifies then qualify owner typ else typ) rest
       descend _ _ _ = Nothing
+      -- From the storage-copy fork, a struct another contract declares, named as
+      -- the current contract names it.
+      qualify owner t = case t of
+        SVMType.UnknownLabel n | owner ^. CC.contractName /= contract ^. CC.contractName, M.member n (owner ^. CC.structs) -> SVMType.UnknownLabel (owner ^. CC.contractName <> "." <> n)
+        SVMType.Array element size -> SVMType.Array (qualify owner element) size
+        _ -> t
   pure $ case pieces of
     MS.Field name : rest -> do
       def <- M.lookup (stringToLabel $ BC.unpack name) (contract ^. CC.storageDefs)
@@ -291,12 +298,15 @@ setVal (SReference dst) (SReference src) = storageCopyForkActive >>= \case
         | Just (_, fields) <- storageStruct contract cc t -> forM_ fields $ \f -> do
             let field path = path `MS.snoc` MS.Field (BC.pack $ labelToString f)
             setVal (SReference $ field dst) =<< getVar (Constant $ SReference $ field src)
+      Just (SVMType.Array _ (Just size)) -> copyElements $ toInteger size
       _ -> copyArray
   False -> copyArray
   where
     copyArray = do
       len <- getInt (Constant $ SReference $ src `MS.snoc` MS.Field "length")
       setVal (SReference $ dst `MS.snoc` MS.Field "length") $ SInteger len
+      copyElements len
+    copyElements len =
       forM_ [0 .. len - 1] $ \i -> do
         let i' = BC.pack $ show i
         setVal (SReference $ dst `MS.snoc` MS.Index i')

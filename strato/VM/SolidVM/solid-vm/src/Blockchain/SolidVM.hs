@@ -869,7 +869,7 @@ runStatement s@(CC.SimpleStatement (CC.VariableDefinition entries maybeExpressio
                   SVMType.Struct{} -> True
                   SVMType.UnknownLabel name -> M.member name (contract ^. CC.structs) || M.member name (cc ^. CC.flStructs)
                   _ -> False
-            copies <- if aggregate && maybeLoc == Just CC.Memory then storageCopyForkActive else pure False
+            copies <- if maybeLoc == Just CC.Memory then storageCopyForkActive else pure False
             if copies then memoryCopy path else if aggregate then getMemberBase (Constant rhs) else getVar (Constant rhs)
           (_, c) -> return c
 
@@ -894,7 +894,7 @@ runStatement s@(CC.SimpleStatement (CC.VariableDefinition entries maybeExpressio
       let nonBlanks = [(n, typ, loc, v) | (CC.VarDefEntry typ loc n _, v) <- zip entries $ V.toList variables]
       --We get the values first so in the case of (x,y) = (y,x) we can still set the variables to the correct values
       nonBlanks' <- forM nonBlanks $ \(n, typ, loc, v) -> do
-        v' <- getVar v
+        v' <- (if loc == Just CC.Memory then memoryCopyOf else pure) =<< getVar v
         return (n, typ, loc, v')
       forM_ nonBlanks' $ \(name', typ, loc, v) -> do
         logAssigningVariable v
@@ -1578,11 +1578,12 @@ expToVar' (CC.TupleExpression _ exps) = do
   vars <- for exps $ maybe (return $ Constant SNULL) $ expToVar
   return $ Constant $ STuple $ V.fromList vars
 expToVar' (CC.ArrayExpression _ exps) = do
-  -- an element holds the value its variable had here, not the variable's cell
+  -- an element holds the value its variable had here, not the variable's cell,
+  -- and from the storage-copy fork a copy of the storage it named
   let snapshot var = case var of
-        Variable _ cell -> Constant <$> liftIO (readIORef cell)
+        Variable _ cell -> snapshot . Constant =<< liftIO (readIORef cell)
         TypedVariable t inner -> TypedVariable t <$> snapshot inner
-        Constant _ -> pure var
+        Constant value -> Constant <$> memoryCopyOf value
   vars <- for exps $ snapshot <=< expToVar
   --  return $ Constant $ SArray (error "array type from array literal not known") $ V.fromList vars
   return $ Constant $ SArray undeterminedType $ V.fromList vars
@@ -1823,15 +1824,16 @@ expToVar' (CC.FunctionCall _ e args) = do
               return . Constant . fromMaybe SNULL $ res
             Constant (SStructDef structName) -> do
               contract' <- getCurrentContract
+              fieldVals <- traverse memoryCopyOf argVals
               case M.lookup structName $ contract' ^. CC.structs of
                 Just vals -> do
                   return . Constant . SStruct structName . fmap Constant . M.fromList $
-                    zipStructFields vals argVals
+                    zipStructFields vals fieldVals
                 Nothing -> do
                   cc <- getCurrentCodeCollection
                   let !vals' = fromMaybe (throw (MissingType "struct constructor not found" (labelToString structName))) $ M.lookup structName $ (snd cc) ^. CC.flStructs
                   return . Constant . SStruct structName . fmap Constant . M.fromList $
-                    zipStructFields vals' argVals
+                    zipStructFields vals' fieldVals
             Constant (SContractDef contractName') -> do
               convertedArgs <- Builtin.contractCast argVals
               case convertedArgs of
@@ -3106,12 +3108,27 @@ runTheCallWithVars address' codeAddr contract' funcName hsh cc theFunction argVa
 
 -- | From the storage-copy fork, a storage array or struct assigned to memory is
 -- copied: to a local declared memory, or to a field or element of a memory
--- value. Any other destination, a storage pointer among them, gets it as is.
+-- value, also as part of a tuple. Any other destination, a storage pointer
+-- among them, gets it as is.
 memoryAssignment :: MonadSM m => CC.Expression -> Variable -> Value -> m Value
-memoryAssignment destination variable value = case (value, destination) of
-  (SReference _, CC.Variable _ name) -> isMemoryLocal name >>= bool (pure value) (memoryCopyOf value)
-  (SReference _, _) | inMemory variable -> memoryCopyOf value
+memoryAssignment destination variable value = case (value, destination, variable) of
+  (SReference _, _, _) -> memoryDestination destination variable >>= bool (pure value) (memoryCopyOf value)
+  (STuple sources, CC.TupleExpression _ targets, Constant (STuple variables))
+    | V.length variables == V.length sources ->
+        storageCopyForkActive >>= bool (pure value) (STuple <$> V.zipWithM part (V.zip (V.fromList targets) variables) sources)
   _ -> pure value
+  where
+    part (Just target, var) source = weakGetVar source >>= \case
+      given@(SReference _) -> memoryDestination target var >>= bool (pure source) (Constant <$> memoryCopyOf given)
+      _ -> pure source
+    part _ source = pure source
+
+-- | Whether an assignment's destination is memory: a local declared memory, or
+-- a field or element of a memory value.
+memoryDestination :: MonadSM m => CC.Expression -> Variable -> m Bool
+memoryDestination destination variable = case destination of
+  CC.Variable _ name -> isMemoryLocal name
+  _ -> pure $ inMemory variable
   where
     inMemory (Constant _) = False
     inMemory (TypedVariable _ var) = inMemory var

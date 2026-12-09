@@ -27,7 +27,8 @@ atHeight height = argsBlockData %~ (\header -> header {Header.number = height})
 -- slots named zero, off, none, empty, first or h.
 probe :: T.Text
 probe = T.unlines
-  [ "contract Probe {"
+  [ "contract Lib { struct T { uint a; } struct O { T inner; } }"
+  , "contract Probe {"
   , "  enum E { A, B }"
   , "  struct S { uint a; uint b; }"
   , "  struct L { uint a; uint[] xs; }"
@@ -36,6 +37,8 @@ probe = T.unlines
   , "  bool on; bool off; address who; address none; string word; string empty;"
   , "  E e; E first; bytes32 h;"
   , "  S p; S q; S r; L l; L k; uint[3] fixedArr;"
+  , "  struct F { uint[3] xs; }"
+  , "  Lib.T lt; Lib.O lo; F f1; F f2; uint[3] fixedArr2;"
   , "  mapping(uint => S) ms;"
   , "  mapping(uint => uint) m;"
   , "  uint[] arr; uint[] arr2;"
@@ -79,6 +82,15 @@ probe = T.unlines
   , "  function assignField() returns (uint) { q.a = 1; W memory w; w.inner = q; q.a = 5; return w.inner.a; }"
   , "  function assignElement() returns (uint) { q.a = 1; S[] memory list = new S[](1); list[0] = q; q.a = 5; return list[0].a; }"
   , "  function rebindStoragePointer() returns (uint) { S storage s = q; s = r; s.a = 6; return r.a * 10 + q.a; }"
+  , "  function qualifiedMemory() returns (uint) { Lib.T storage s = lt; s.a = 1; Lib.T memory c = lt; c.a = 9; return s.a; }"
+  , "  function qualifiedNested() returns (uint) { Lib.O storage s = lo; s.inner.a = 1; Lib.O memory c = lo; c.inner.a = 9; return s.inner.a; }"
+  , "  function constructorCopy() returns (uint) { q.a = 1; W memory w = W(q); q.a = 5; return w.inner.a; }"
+  , "  function literalCopy() returns (uint) { a = 1; uint[2] memory list = [a, a]; a = 5; return list[0]; }"
+  , "  function tupleDeclaration() returns (uint) { q.a = 1; r.a = 2; (S memory x, S memory y) = (q, r); x.a = 9; y.a = 8; return q.a * 10 + r.a; }"
+  , "  function tupleAssignment() returns (uint) { q.a = 1; r.a = 2; S memory x = S(0, 0); S memory y = S(0, 0); (x, y) = (q, r); q.a = 5; r.a = 6; return x.a * 10 + y.a; }"
+  , "  function tupleStoragePointers() returns (uint) { S storage x = q; S storage y = r; (x, y) = (r, q); x.a = 7; return r.a; }"
+  , "  function structFixedArray() returns (uint) { f1.xs[1] = 7; f2 = f1; return f2.xs[1]; }"
+  , "  function fixedArrayCopy() returns (uint) { fixedArr[1] = 7; fixedArr2 = fixedArr; return fixedArr2[1]; }"
   , "}"
   ]
 
@@ -124,6 +136,15 @@ cases =
   , ("a storage struct assigned to a memory struct's field", "assignField", 1, 5)
   , ("a storage struct assigned to a memory array's element", "assignElement", 1, 5)
   , ("a storage pointer assigned another storage struct refers to it", "rebindStoragePointer", 60, 60)
+  , ("a memory struct of another contract's type initialized from storage", "qualifiedMemory", 1, 9)
+  , ("a struct field of another contract's struct type copied into memory", "qualifiedNested", 1, 9)
+  , ("a storage struct passed to a struct constructor", "constructorCopy", 1, 5)
+  , ("a storage value in an array literal", "literalCopy", 1, 5)
+  , ("storage structs declared memory in a tuple", "tupleDeclaration", 12, 98)
+  , ("storage structs assigned to memory locals in a tuple", "tupleAssignment", 12, 56)
+  , ("storage pointers assigned in a tuple refer to storage", "tupleStoragePointers", 7, 7)
+  , ("a storage struct copied with a fixed-size array field", "structFixedArray", 7, 0)
+  , ("a fixed-size storage array copied", "fixedArrayCopy", 7, 0)
   ]
 
 spec :: Spec
