@@ -47,13 +47,22 @@ import qualified Data.Text as T
 import Prelude hiding (id)
 import Prometheus (MonadMonitor)
 import Text.Format (format)
+import Control.Exception (displayException)
+import UnliftIO.Exception (catchAny)
 
 -- | Like runJsonRpcCommandSandboxed, but additionally handles the
 -- block-replay trace command, which needs the block-processing machinery.
+-- Anyone can send these commands for free, and they run on the VM that also
+-- executes blocks, so a command that fails, even with an internal error,
+-- becomes an error response instead of stopping the VM.
 runJsonRpcCommandTraced :: JsonRpcCommand -> ContextM JsonRpcResponse
-runJsonRpcCommandTraced (JRCTraceBlockTxs header txs mTarget opts id) =
-  evalSandboxedContextM (traceBlockTxs header txs mTarget opts id)
-runJsonRpcCommandTraced c = runJsonRpcCommandSandboxed c
+runJsonRpcCommandTraced c = run c `catchAny` \e -> do
+  $logErrorS "runJsonRpcCommandTraced" . T.pack $ format c ++ " failed: " ++ displayException e
+  return $ Error (jrcId c) "internal error while running the command"
+  where
+    run (JRCTraceBlockTxs header txs mTarget opts id) =
+      evalSandboxedContextM (traceBlockTxs header txs mTarget opts id)
+    run c' = runJsonRpcCommandSandboxed c'
 
 traceBlockTxs ::
   (VMBase m, MonadMonitor m) =>
