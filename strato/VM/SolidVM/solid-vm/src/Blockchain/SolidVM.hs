@@ -1008,7 +1008,9 @@ runStatement (CC.Return maybeExpression pos) = do
   case maybeExpression of
     Just e -> do
       var <- expToVar e
-      var' <- getVar var
+      returned <- getVar var
+      locations <- returnLocations <$> getCurrentCallInfo
+      var' <- fromMaybe returned <$> memoryReturns locations (Just returned)
       onTraced $ liftIO $ putStrLn $ (C.green ">> Returned value: ") ++ show var'
       return $ Just var'
     Nothing -> return $ Just SNULL
@@ -2674,6 +2676,7 @@ runTheConstructors from to hsh cc contractName' argVals' = do
 
   void . withCallInfo to to contract' "constructor" hsh cc (M.fromList [(n, v) | (Just n, v) <- zipped, n /= ""]) False False . pushSender from $ do
     setCallArguments (map snd zipped)
+    mapM_ markMemoryLocal [n | (Just n, CC.IndexedType _ _ (Just CC.Memory)) <- argPairs]
 
     forM_ [(n, e) | (n, CC.VariableDecl _ _ (Just e) _ _) <- M.toList $ contract' ^. CC.storageDefs] $ \(n, e) -> do
       v <- expToVar e
@@ -3037,6 +3040,7 @@ runTheCallWithVars address' codeAddr contract' funcName hsh cc theFunction argVa
   val' <- withCallInfo address' codeAddr contract' funcName hsh cc (M.fromList [(n, v) | (Just n, v) <- localVars1, n /= ""]) ro ff $ do -- [(n, (t, Constant v)) | (n, (t, v)) <- locals]
     setCallArguments (map snd $ take (length argsWithLoc) localVars1)
     mapM_ markMemoryLocal [n | (Just n, CC.IndexedType _ _ (Just CC.Memory)) <- CC._funcArgs theFunction ++ CC._funcVals theFunction]
+    setReturnLocations $ map (CC.indexedTypeLocation . snd) $ CC._funcVals theFunction
     matchedArgvals <- forM theModifiers $ \modi -> do
       let !margList =
               fromMaybe []
@@ -3098,7 +3102,7 @@ runTheCallWithVars address' codeAddr contract' funcName hsh cc theFunction argVa
       Nothing -> findNamedReturns >>= checkMissingReturn
       Just SNULL -> findNamedReturns >>= checkMissingReturn
       Just {} -> pure val
-    memoryReturns (map (CC.indexedTypeLocation . snd) $ CC._funcVals theFunction) val'
+    pure val'
 
   for_ val' $ \v -> do
     mTracer <- Mod.get (Mod.Proxy @(Maybe VmTracer))
@@ -3151,7 +3155,8 @@ memoryArgument (Just CC.Memory) (SReference path) offered = storageCopyForkActiv
 memoryArgument _ value offered = pure (value, offered)
 
 -- | From the storage-copy fork, a storage array or struct returned where the
--- function declares a memory return is copied into memory.
+-- function declares a memory return is copied into memory, when the return
+-- statement runs and before any modifier code after its @_@.
 memoryReturns :: MonadSM m => [Maybe CC.Location] -> Maybe Value -> m (Maybe Value)
 memoryReturns locations returned = storageCopyForkActive >>= \case
   False -> pure returned

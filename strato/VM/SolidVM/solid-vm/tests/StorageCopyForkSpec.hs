@@ -13,6 +13,7 @@ import Control.Lens
 import Control.Monad (forM_)
 import Control.Monad.Composable.Base (runEff)
 import Control.Monad.IO.Class (liftIO)
+import Data.Maybe (isJust)
 import qualified Data.Text as T
 import SolidVM.Model.Value (Value (SIntegral))
 import Test.Hspec
@@ -27,7 +28,16 @@ atHeight height = argsBlockData %~ (\header -> header {Header.number = height})
 -- slots named zero, off, none, empty, first or h.
 probe :: T.Text
 probe = T.unlines
-  [ "contract Lib { struct T { uint a; } struct O { T inner; } }"
+  [ "struct G { uint a; uint b; }"
+  , "library Ops {"
+  , "  enum F { X, Y }"
+  , "  struct U { uint a; F f; }"
+  , "  function setY(U storage u) internal { u.f = F.Y; }"
+  , "  function snapshot(G storage s) internal returns (uint) { G memory c = s; s.a = 5; return c.a; }"
+  , "  function zeroCopy(G storage s, G storage t) internal { s.a = t.a; }"
+  , "}"
+  , "contract Lib { struct T { uint a; } struct O { T inner; } }"
+  , "contract Ctor { uint[] arr; uint public result; constructor(uint[] memory p) { arr.push(1); p = arr; arr[0] = 5; result = p[0]; } }"
   , "contract Probe {"
   , "  enum E { A, B }"
   , "  struct S { uint a; uint b; }"
@@ -39,6 +49,8 @@ probe = T.unlines
   , "  S p; S q; S r; L l; L k; uint[3] fixedArr;"
   , "  struct F { uint[3] xs; }"
   , "  Lib.T lt; Lib.O lo; F f1; F f2; uint[3] fixedArr2;"
+  , "  G g; G g2; Ops.U ot; uint[0][1000000] hollow;"
+  , "  modifier bump() { _; q.a = 5; }"
   , "  mapping(uint => S) ms;"
   , "  mapping(uint => uint) m;"
   , "  uint[] arr; uint[] arr2;"
@@ -91,6 +103,13 @@ probe = T.unlines
   , "  function tupleStoragePointers() returns (uint) { S storage x = q; S storage y = r; (x, y) = (r, q); x.a = 7; return r.a; }"
   , "  function structFixedArray() returns (uint) { f1.xs[1] = 7; f2 = f1; return f2.xs[1]; }"
   , "  function fixedArrayCopy() returns (uint) { fixedArr[1] = 7; fixedArr2 = fixedArr; return fixedArr2[1]; }"
+  , "  function _bumped() internal bump returns (S memory) { q.a = 1; return q; }"
+  , "  function modifierReturn() returns (uint) { return _bumped().a; }"
+  , "  function constructorParam() returns (uint) { uint[] memory p = new uint[](0); Ctor c = new Ctor(p); return c.result(); }"
+  , "  function qualifiedEnum() returns (uint) { Ops.U memory c = ot; Ops.setY(ot); return uint(c.f) + 7; }"
+  , "  function libraryCopy() returns (uint) { g.a = 1; return Ops.snapshot(g); }"
+  , "  function libraryZero() returns (uint) { g.a = 4; Ops.zeroCopy(g, g2); return g.a; }"
+  , "  function emptyCopy() returns (uint) { uint[0][1000000] memory c = hollow; return 1; }"
   , "}"
   ]
 
@@ -98,6 +117,8 @@ returned :: ExecResults -> Maybe Integer
 returned result = case erReturnVal result of
   Just (SIntegral n) -> Just n
   _ -> Nothing
+
+data Outcome = Returns Integer | Fails
 
 -- What each probe returns after activation, and before it.
 cases :: [(String, T.Text, Integer, Integer)]
@@ -145,6 +166,17 @@ cases =
   , ("storage pointers assigned in a tuple refer to storage", "tupleStoragePointers", 7, 7)
   , ("a storage struct copied with a fixed-size array field", "structFixedArray", 7, 0)
   , ("a fixed-size storage array copied", "fixedArrayCopy", 7, 0)
+  , ("a storage struct returned as memory before a modifier changes it", "modifierReturn", 1, 5)
+  , ("a storage array assigned to a constructor's memory parameter", "constructorParam", 1, 5)
+  , ("a storage struct copied into memory in a library function", "libraryCopy", 1, 5)
+  , ("a zero copied between storage structs in a library function", "libraryZero", 0, 4)
+  , ("an enum field another contract declares copied into memory", "qualifiedEnum", 7, 8)
+  ]
+
+-- A probe that fails on one side of activation.
+failures :: [(String, T.Text, Outcome, Outcome)]
+failures =
+  [ ("copying storage into memory pays gas for every member", "emptyCopy", Fails, Returns 1)
   ]
 
 spec :: Spec
@@ -163,7 +195,7 @@ spec = describe "storage-copy activation" $ do
 
   let boundaries = [("before", activation - 1, False), ("at", activation, True), ("after", activation + 1, True)]
   forM_ (filter (\(_, height, _) -> height >= 0) boundaries) $ \(label, height, active) ->
-    forM_ cases $ \(description, function, fixed, broken) ->
+    forM_ ([(d, f, Returns fixed, Returns broken) | (d, f, fixed, broken) <- cases] ++ failures) $ \(description, function, fixed, broken) ->
       it (label ++ ": " ++ description) $ runContext $ do
         created <- create $ def & createNewAddress .~ 0x2000 & createContractName .~ "Probe"
           & createCode .~ Code probe & createArgs %~ atHeight height
@@ -171,5 +203,8 @@ spec = describe "storage-copy activation" $ do
           & callArgs %~ atHeight height & callArgs . argsSender .~ (0x1000 :: Address)
         liftIO $ do
           erException created `shouldBe` Nothing
-          erException result `shouldBe` Nothing
-          returned result `shouldBe` Just (if active then fixed else broken)
+          case if active then fixed else broken of
+            Returns n -> do
+              erException result `shouldBe` Nothing
+              returned result `shouldBe` Just n
+            Fails -> erException result `shouldSatisfy` isJust

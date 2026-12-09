@@ -50,6 +50,8 @@ module Blockchain.SolidVM.SM
     withLocalVars,
     markMemoryLocal,
     isMemoryLocal,
+    setReturnLocations,
+    storageDeclarer,
     getCurrentCallInfo,
     setCallArguments,
     getCallStackDepth,
@@ -165,6 +167,9 @@ data CallInfo = CallInfo
     -- | Per scope, as 'localVariables': the names of the locals declared
     -- memory, which a storage array or struct assigned to is copied into.
     memoryLocals :: NE.NonEmpty (S.Set SolidString),
+    -- | Where the function this call runs declares its return values, so a
+    -- return statement can copy storage it returns as memory.
+    returnLocations :: [Maybe CC.Location],
     callArguments :: [Variable],
     stateMap :: !(M.Map Address AddressStateModification),
     storageMap :: !(M.Map (Address, MS.StoragePath) MS.BasicValue),
@@ -887,6 +892,7 @@ addCallInfo a codeAddr c fn hsh cc initialLocalVariables ro ff = do
             collectionHash = hsh,
             localVariables = NE.singleton initialLocalVariables,
             memoryLocals = NE.singleton S.empty,
+            returnLocations = [],
             callArguments = [],
             stateMap = M.empty,
             storageMap = M.empty,
@@ -949,6 +955,24 @@ markMemoryLocal name = Mod.modify_ (Mod.Proxy @[CallInfo]) $ \case
 -- | Whether the local a name refers to in the current scope was declared memory.
 isMemoryLocal :: MonadSM m => SolidString -> m Bool
 isMemoryLocal name = S.member name . NE.head . memoryLocals <$> getCurrentCallInfo
+
+-- | Record where the function the current call runs declares its return values.
+setReturnLocations :: MonadSM m => [Maybe CC.Location] -> m ()
+setReturnLocations locations = Mod.modify_ (Mod.Proxy @[CallInfo]) $ \case
+  [] -> throw (InternalError "setReturnLocations was called with an empty stack")
+  (curFrame : rest) -> pure $ curFrame{returnLocations = locations} : rest
+
+-- | The contract that declares a state variable of the account the current call
+-- runs on: the current contract, or in a library function the nearest caller
+-- on the same account that declares it.
+storageDeclarer :: MonadSM m => SolidString -> m (Maybe CC.Contract)
+storageDeclarer name = do
+  stack <- Mod.get (Mod.Proxy @[CallInfo])
+  pure $ case stack of
+    [] -> Nothing
+    current : _ ->
+      currentContract
+        <$> find (\frame -> currentAddress frame == currentAddress current && M.member name (CC._storageDefs $ currentContract frame)) stack
 
 withContractConstruction :: MonadSM m => Address -> (Bool -> m a) -> m a
 withContractConstruction address f = do

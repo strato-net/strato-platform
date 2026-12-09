@@ -51,7 +51,7 @@ import qualified Blockchain.Data.BlockHeader as BlockHeader
 import Blockchain.Data.Util
 import Blockchain.DB.SolidStorageDB
 import qualified Blockchain.SolidVM.Builtins.Operations.Metered as Metered
-import Blockchain.SolidVM.GasInfo (MonadBuiltinGas)
+import Blockchain.SolidVM.GasInfo (MonadBuiltinGas (..))
 import Blockchain.SolidVM.Builtins.Size.Values (basicSize, chargeNested)
 import qualified Blockchain.SolidVM.Environment as Env
 import Blockchain.SolidVM.Exception
@@ -198,19 +198,32 @@ storageValueType (MS.StoragePath pieces) = do
       descend owner (SVMType.UnknownLabel name) (MS.Field field : rest) = do
         defs <- M.lookup name (owner ^. CC.structs) <|> M.lookup name (cc ^. CC.flStructs)
         typ <- lookup (stringToLabel $ BC.unpack field) [(n, CC.fieldTypeType f) | (n, f, _) <- defs]
-        descend owner (if qualifies then qualify owner typ else typ) rest
+        descend owner (named owner typ) rest
       descend _ _ _ = Nothing
-      -- From the storage-copy fork, a struct another contract declares, named as
-      -- the current contract names it.
+      named owner t = if qualifies then qualify owner t else t
+      -- From the storage-copy fork, a struct or enum another contract declares,
+      -- named as the current contract names it.
       qualify owner t = case t of
-        SVMType.UnknownLabel n | owner ^. CC.contractName /= contract ^. CC.contractName, M.member n (owner ^. CC.structs) -> SVMType.UnknownLabel (owner ^. CC.contractName <> "." <> n)
+        SVMType.UnknownLabel n
+          | owner ^. CC.contractName /= contract ^. CC.contractName,
+            M.member n (owner ^. CC.structs) || M.member n (owner ^. CC.enums) ->
+              SVMType.UnknownLabel (owner ^. CC.contractName <> "." <> n)
         SVMType.Array element size -> SVMType.Array (qualify owner element) size
+        SVMType.Mapping dynamic key element a b -> SVMType.Mapping dynamic key (qualify owner element) a b
         _ -> t
-  pure $ case pieces of
+  case pieces of
     MS.Field name : rest -> do
-      def <- M.lookup (stringToLabel $ BC.unpack name) (contract ^. CC.storageDefs)
-      descend contract (def ^. CC.varType) rest
-    _ -> Nothing
+      let root = stringToLabel $ BC.unpack name
+      -- From the storage-copy fork, a library function's storage parameter
+      -- resolves in the contract whose storage it names.
+      owner <-
+        if qualifies && not (M.member root (contract ^. CC.storageDefs))
+          then fromMaybe contract <$> storageDeclarer root
+          else pure contract
+      pure $ do
+        def <- M.lookup root (owner ^. CC.storageDefs)
+        descend owner (named owner $ def ^. CC.varType) rest
+    _ -> pure Nothing
 
 storageCopyForkActive :: MonadSM m => m Bool
 storageCopyForkActive = isStorageCopyForkActive . BlockHeader.number . Env.blockHeader <$> getEnv
@@ -246,7 +259,7 @@ storageZero contract cc t = case t of
     enumZero name = do
       let (owner, inner) = labelOwner contract cc name
       (firstValue : _, _) <- M.lookup inner (owner ^. CC.enums) <|> M.lookup inner (cc ^. CC.flEnums)
-      pure $ SEnumVal name firstValue 0
+      pure $ SEnumVal inner firstValue 0
 
 -- | The name and field names of a struct type, or Nothing for any other type.
 storageStruct :: CC.Contract -> CC.CodeCollection -> SVMType.Type -> Maybe (SolidString, [SolidString])
@@ -261,12 +274,14 @@ storageStruct contract cc t = case t of
 
 -- | A storage array or struct read into a new memory value, element by element
 -- and field by field, as Solidity copies storage to memory; any other slot as
--- 'getVar' reads it. A fixed-size array copies its declared size.
+-- 'getVar' reads it. A fixed-size array copies its declared size. Each member
+-- costs 1 gas, as a memory value's default does, so members with nothing to
+-- read in storage still pay.
 memoryCopy :: MonadSM m => MS.StoragePath -> m Value
 memoryCopy path = do
   contract <- getCurrentContract
   (_, cc) <- getCurrentCodeCollection
-  let member piece = createVar =<< memoryCopy (path `MS.snoc` piece)
+  let member piece = chargeBuiltinGas 1 >> (createVar =<< memoryCopy (path `MS.snoc` piece))
   storageValueType path >>= \case
     Just (SVMType.Array element size) -> do
       len <- maybe (getInt (Constant $ SReference $ path `MS.snoc` MS.Field "length")) (pure . toInteger) size
