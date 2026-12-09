@@ -85,13 +85,15 @@ parseTypeDescriptor s
       let bits = drop 3 s
        in if null bits
             then Just (TInt 256)
-            else if all isDigit bits then Just (TInt (read bits)) else Nothing
+            else if all isDigit bits then signedWidth (read bits) else Nothing
   | "bytes" `isPrefixOf` s =
       let n = drop 5 s
        in if all isDigit n && not (null n) then Just (TBytesN (read n)) else Nothing
   | otherwise = Nothing
   where
     isSuffixOf suffix str = drop (length str - length suffix) str == suffix
+    -- decodeInt cannot take a width below 1 (the digits can also wrap to one).
+    signedWidth w = if w > 0 then Just (TInt w) else Nothing
 
 abiEncode :: [(Bool, B.ByteString)] -> B.ByteString
 abiEncode vals =
@@ -122,10 +124,14 @@ decodeUint :: B.ByteString -> Int -> Integer
 decodeUint bs offset = bytesToIntegerBE (B.take 32 (B.drop offset bs))
 
 decodeInt :: Int -> B.ByteString -> Int -> Integer
-decodeInt bits bs offset =
-  let raw = decodeUint bs offset
-      maxPos = 2 ^ (bits - 1) - 1
-  in if raw > maxPos then raw - 2 ^ bits else raw
+decodeInt bits bs offset
+  -- A 32-byte word never exceeds 2^(bits-1) - 1 for a wider type, so skip
+  -- computing it: a width like int2147483647 would allocate without bound.
+  | bits > 256 = raw
+  | raw > 2 ^ (bits - 1) - 1 = raw - 2 ^ bits
+  | otherwise = raw
+  where
+    raw = decodeUint bs offset
 
 decodeAddress :: B.ByteString -> Int -> Integer
 decodeAddress bs offset = bytesToIntegerBE $ B.drop 12 $ B.take 32 (B.drop offset bs)
