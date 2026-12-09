@@ -55,6 +55,7 @@ import qualified Blockchain.SolidVM.Environment as Env
 import Blockchain.SolidVM.Exception
 import Blockchain.SolidVM.SM
 import Blockchain.EthConf (ethConf, networkConfig)
+import Blockchain.Forks (isStorageCopyForkActive)
 import qualified Blockchain.EthConf.Model as Conf
 import Blockchain.Strato.Model.Address
 import Control.Monad
@@ -66,6 +67,7 @@ import qualified Data.ByteString.Base16 as B16
 import qualified Data.ByteString.UTF8 as UTF8
 import Data.Decimal
 import qualified Data.Map as M
+import Data.Maybe (fromMaybe)
 import qualified Data.Text as T
 import Data.Text.Encoding (decodeUtf8', encodeUtf8)
 import qualified Data.Vector as V
@@ -201,19 +203,86 @@ storageValueType (MS.StoragePath pieces) = do
       descend contract (def ^. CC.varType) rest
     _ -> Nothing
 
+storageCopyForkActive :: MonadSM m => m Bool
+storageCopyForkActive = isStorageCopyForkActive . BlockHeader.number . Env.blockHeader <$> getEnv
+
+-- | What reading an unwritten storage slot of the given type gives, from
+-- 'isStorageCopyForkActive' on: a value type's zero. Before it, and for an
+-- array, mapping or struct, whose slot stands for its members, the slot's
+-- reference is read.
+unwrittenValue :: MonadSM m => SVMType.Type -> m (Maybe Value)
+unwrittenValue t = storageCopyForkActive >>= \case
+  False -> pure Nothing
+  True -> do
+    contract <- getCurrentContract
+    (_, cc) <- getCurrentCodeCollection
+    pure $ storageZero contract cc t
+
+-- | The zero of a value type, or Nothing for an array, mapping, struct or a
+-- label that names no enum or contract here.
+storageZero :: CC.Contract -> CC.CodeCollection -> SVMType.Type -> Maybe Value
+storageZero contract cc t = case t of
+  SVMType.Int {} -> Just $ defaultValue contract t
+  SVMType.String {} -> Just $ defaultValue contract t
+  SVMType.Bytes {} -> Just $ defaultValue contract t
+  SVMType.Decimal -> Just $ defaultValue contract t
+  SVMType.Bool -> Just $ defaultValue contract t
+  SVMType.Address {} -> Just $ defaultValue contract t
+  SVMType.Contract name -> Just $ SContract name 0
+  SVMType.UserDefined _ actual -> storageZero contract cc actual
+  SVMType.Enum _ name _ -> enumZero name
+  SVMType.UnknownLabel name -> enumZero name <|> (SContract name 0 <$ M.lookup name (cc ^. CC.contracts))
+  _ -> Nothing
+  where
+    enumZero name = do
+      let (owner, inner) = labelOwner contract cc name
+      (firstValue : _, _) <- M.lookup inner (owner ^. CC.enums) <|> M.lookup inner (cc ^. CC.flEnums)
+      pure $ SEnumVal name firstValue 0
+
+-- | The field names of a struct type, or Nothing for any other type.
+storageStructFields :: CC.Contract -> CC.CodeCollection -> SVMType.Type -> Maybe [SolidString]
+storageStructFields contract cc t = case t of
+  SVMType.Struct _ name -> fields name
+  SVMType.UnknownLabel name -> fields name
+  _ -> Nothing
+  where
+    fields name =
+      let (owner, inner) = labelOwner contract cc name
+       in map (\(f, _, _) -> f) <$> (M.lookup inner (owner ^. CC.structs) <|> M.lookup inner (cc ^. CC.flStructs))
+
+-- | The contract that declares a label written Owner.Name, and the name within
+-- it. Any other label belongs to the current contract.
+labelOwner :: CC.Contract -> CC.CodeCollection -> SolidString -> (CC.Contract, SolidString)
+labelOwner contract cc name = case T.splitOn "." name of
+  prefix : rest | not (null rest), Just owner <- M.lookup prefix (cc ^. CC.contracts) -> (owner, T.intercalate "." rest)
+  _ -> (contract, name)
+
 setVal :: MonadSM m => Value -> Value -> m ()
 -- If val is a simple value, assign it. If it
 -- is deeper, read the subfields and assign to their adjustment
 
 setVal (SUserDefined a _ _) (SUserDefined _ _ _) =
   throw (UnsupportedFeature "user defined type assignment" (labelToString a))
-setVal (SReference dst) (SReference src) = do
-  len <- getInt (Constant $ SReference $ src `MS.snoc` MS.Field "length")
-  setVal (SReference $ dst `MS.snoc` MS.Field "length") $ SInteger len
-  forM_ [0 .. len - 1] $ \i -> do
-    let i' = BC.pack $ show i
-    setVal (SReference $ dst `MS.snoc` MS.Index i')
-      =<< getVar (Constant $ SReference $ src `MS.snoc` MS.Index i')
+setVal (SReference dst) (SReference src) = storageCopyForkActive >>= \case
+  True -> do
+    contract <- getCurrentContract
+    (_, cc) <- getCurrentCodeCollection
+    storageValueType src >>= \case
+      Just t
+        | Just _ <- storageZero contract cc t -> setVal (SReference dst) =<< getVar (Constant $ SReference src)
+        | Just fields <- storageStructFields contract cc t -> forM_ fields $ \f -> do
+            let field path = path `MS.snoc` MS.Field (BC.pack $ labelToString f)
+            setVal (SReference $ field dst) =<< getVar (Constant $ SReference $ field src)
+      _ -> copyArray
+  False -> copyArray
+  where
+    copyArray = do
+      len <- getInt (Constant $ SReference $ src `MS.snoc` MS.Field "length")
+      setVal (SReference $ dst `MS.snoc` MS.Field "length") $ SInteger len
+      forM_ [0 .. len - 1] $ \i -> do
+        let i' = BC.pack $ show i
+        setVal (SReference $ dst `MS.snoc` MS.Index i')
+          =<< getVar (Constant $ SReference $ src `MS.snoc` MS.Index i')
 setVal (SReference dst) (SStruct _ fs) = do
   forM_ (M.toList fs) $ \(f, var) -> do
     setVal (SReference $ dst `MS.snoc` MS.Field (BC.pack $ labelToString f)) =<< weakGetVar var
@@ -285,8 +354,11 @@ getIntForBoundsCheck variable = getInt variable
 getVar :: MonadSM m => Variable -> m Value
 getVar (Constant (SReference key)) = do
   ca <- currentAddress <$> getCurrentCallInfo
-  value <- getStorageValue ca key
+  stored <- getStorageValue ca key
   typ <- storageValueType key
+  value <- case (stored, typ) of
+    (SReference _, Just t) -> fromMaybe stored <$> unwrittenValue t
+    _ -> pure stored
   maybe (pure value) (`enforceUnsignedType` value) typ
 getVar (Constant (SStruct s ma)) = do
   resolved <-

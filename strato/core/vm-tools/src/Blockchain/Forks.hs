@@ -37,6 +37,8 @@ module Blockchain.Forks
     isArgReferenceForkActive,
     codelessImportForkBlock,
     isCodelessImportForkActive,
+    storageCopyForkBlock,
+    isStorageCopyForkActive,
     forkNotScheduled,
     heliumNetworkID,
     upquarkNetworkID
@@ -339,6 +341,26 @@ codelessImportForkBlock net
 isCodelessImportForkActive :: Integer -> Bool
 isCodelessImportForkActive blockNum =
   blockNum >= codelessImportForkBlock (Conf.networkID $ networkConfig ethConf)
+
+-- | Block from which an unwritten storage slot of a value type reads as its
+-- type's zero, and assigning one storage struct to another copies its fields.
+--
+-- Before it, reading a value-typed slot that holds zero gave a reference to the
+-- slot. Assigning that to another slot took the array copy, which wrote a zero
+-- length and left the destination's value in place, so @a = b@ with @b == 0@
+-- changed nothing, and a local initialized from @b@ went on reading the slot.
+-- Assigning a storage struct took the same array copy and copied no field.
+-- Contracts work around it with @a = b + 0@.
+storageCopyForkBlock :: Integer -> Integer
+storageCopyForkBlock net
+  | net == heliumNetworkID = 1300000
+  | net == upquarkNetworkID = 1200000
+  | net == forktestNetworkID = forktestForkBlock
+  | otherwise = 0
+
+isStorageCopyForkActive :: Integer -> Bool
+isStorageCopyForkActive blockNum =
+  blockNum >= storageCopyForkBlock (Conf.networkID $ networkConfig ethConf)
 
 -- | Publish SolidVM runtime code only after construction succeeds.
 constructorPublicationForkBlock :: Integer -> Integer
