@@ -137,7 +137,7 @@ heliumFeeConsensusDeltaForkBlock :: Integer
 heliumFeeConsensusDeltaForkBlock = heliumConsensusFromStateForkBlock
 
 forktestFeeConsensusDeltaForkBlock :: Integer
-forktestFeeConsensusDeltaForkBlock = forkNotScheduled
+forktestFeeConsensusDeltaForkBlock = forktestForkBlock
 
 isFeeConsensusDeltaForkActive :: Integer -> Bool
 isFeeConsensusDeltaForkActive blockNum =
@@ -175,10 +175,10 @@ isFeeConsensusDeltaForkActive blockNum =
 heliumConsensusFromStateForkBlock :: Integer
 heliumConsensusFromStateForkBlock = 1200000
 
--- A placeholder for the rehearsal network: just past its idle tip, and the same
--- height as forktestProportionalSelectionBlock in strato-model.
+-- The rehearsal network's flag day, and the same height as
+-- forktestProportionalSelectionBlock in strato-model.
 forktestConsensusFromStateForkBlock :: Integer
-forktestConsensusFromStateForkBlock = 1500
+forktestConsensusFromStateForkBlock = forktestForkBlock
 
 isConsensusFromStateForkActive :: Integer -> Bool
 isConsensusFromStateForkActive blockNum =
@@ -224,13 +224,13 @@ forkNotScheduled = 2 ^ (62 :: Int)
 -- AST on every node at every height, so this needs a fork height on any network
 -- that already has blocks. The code-collection cache is keyed by the flag.
 heliumOperatorPrecedenceForkBlock :: Integer
-heliumOperatorPrecedenceForkBlock = forkNotScheduled
+heliumOperatorPrecedenceForkBlock = 1300000
 
 upquarkOperatorPrecedenceForkBlock :: Integer
-upquarkOperatorPrecedenceForkBlock = forkNotScheduled
+upquarkOperatorPrecedenceForkBlock = 1200000
 
 forktestOperatorPrecedenceForkBlock :: Integer
-forktestOperatorPrecedenceForkBlock = forkNotScheduled
+forktestOperatorPrecedenceForkBlock = forktestForkBlock
 
 isOperatorPrecedenceForkActive :: Integer -> Bool
 isOperatorPrecedenceForkActive blockNum =
