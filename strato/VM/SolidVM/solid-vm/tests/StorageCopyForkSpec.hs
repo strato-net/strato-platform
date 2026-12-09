@@ -31,6 +31,7 @@ probe = T.unlines
   , "  enum E { A, B }"
   , "  struct S { uint a; uint b; }"
   , "  struct L { uint a; uint[] xs; }"
+  , "  struct W { S inner; }"
   , "  uint a; uint zero; uint four;"
   , "  bool on; bool off; address who; address none; string word; string empty;"
   , "  E e; E first; bytes32 h;"
@@ -68,6 +69,16 @@ probe = T.unlines
   , "  function memoryReturns() returns (uint) { q.a = 1; r.a = 2; (S memory x, S memory y) = _two(); q.a = 5; r.a = 6; return x.a * 10 + y.a; }"
   , "  function storagePointer() returns (uint) { q.a = 1; S storage s = q; q.a = 5; s.b = 3; return s.a * 10 + q.b; }"
   , "  function lateStoragePointer() returns (uint) { S storage s; s = q; s.a = 5; return q.a; }"
+  , "  function _reassign(S memory s) internal returns (uint) { s = q; q.a = 5; return s.a; }"
+  , "  function _named() internal returns (S memory n) { n = q; q.a = 5; }"
+  , "  function assignLocal() returns (uint) { q.a = 1; S memory c = S(0, 0); c = q; q.a = 5; return c.a; }"
+  , "  function assignLocalWrite() returns (uint) { q.a = 1; S memory c = S(0, 0); c = q; c.a = 9; return q.a; }"
+  , "  function assignUninitialized() returns (uint) { q.a = 1; S memory c; c = q; q.a = 5; return c.a; }"
+  , "  function assignParam() returns (uint) { q.a = 1; S memory m = S(0, 0); return _reassign(m); }"
+  , "  function assignNamedReturn() returns (uint) { q.a = 1; return _named().a; }"
+  , "  function assignField() returns (uint) { q.a = 1; W memory w; w.inner = q; q.a = 5; return w.inner.a; }"
+  , "  function assignElement() returns (uint) { q.a = 1; S[] memory list = new S[](1); list[0] = q; q.a = 5; return list[0].a; }"
+  , "  function rebindStoragePointer() returns (uint) { S storage s = q; s = r; s.a = 6; return r.a * 10 + q.a; }"
   , "}"
   ]
 
@@ -105,6 +116,14 @@ cases =
   , ("storage structs returned as memory in a tuple", "memoryReturns", 12, 56)
   , ("a storage pointer refers to storage", "storagePointer", 53, 53)
   , ("a storage pointer bound after its declaration refers to storage", "lateStoragePointer", 5, 5)
+  , ("a storage struct assigned to a memory local", "assignLocal", 1, 5)
+  , ("a write to a memory local assigned a storage struct leaves storage", "assignLocalWrite", 1, 9)
+  , ("a storage struct assigned to a memory local declared without a value", "assignUninitialized", 1, 5)
+  , ("a storage struct assigned to a memory parameter", "assignParam", 1, 5)
+  , ("a storage struct assigned to a named memory return", "assignNamedReturn", 1, 5)
+  , ("a storage struct assigned to a memory struct's field", "assignField", 1, 5)
+  , ("a storage struct assigned to a memory array's element", "assignElement", 1, 5)
+  , ("a storage pointer assigned another storage struct refers to it", "rebindStoragePointer", 60, 60)
   ]
 
 spec :: Spec

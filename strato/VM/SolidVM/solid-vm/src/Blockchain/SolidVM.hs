@@ -784,7 +784,7 @@ runStatement st@(CC.SimpleStatement (CC.ExpressionStatement ep@(CC.Binary _ "=" 
       case indVal of
         SIntegral ind -> do
           when ((ind >= toInteger (V.length fs) || 0 > ind)) (throw (InvalidWrite "Cannot assign a value outside the allocated space for an array" (unparseStatement st)))
-          setArrayElement pVar elementT fs (fromIntegral ind) srcVal
+          setArrayElement pVar elementT fs (fromIntegral ind) =<< memoryCopyOf srcVal
           return Nothing
         _ -> throw (TypeError ("array index value (" ++ (T.unpack (renderValueShallow indVal)) ++ ") is not an integer") (unparseStatement st))
     SMap keyT valueT theMap -> do
@@ -792,7 +792,7 @@ runStatement st@(CC.SimpleStatement (CC.ExpressionStatement ep@(CC.Binary _ "=" 
       case pVar of
         TypedVariable (SVMType.Mapping _ keyType _ _ _) _ -> void $ enforceUnsignedType keyType theIndex
         _ -> pure ()
-      cell <- liftIO $ Variable valueT <$> newIORef srcVal
+      cell <- liftIO . fmap (Variable valueT) . newIORef =<< memoryCopyOf srcVal
       let newMap = M.insert theIndex cell theMap
       setVar pVar (SMap keyT valueT newMap)
       return Nothing
@@ -815,7 +815,7 @@ runStatement st@(CC.SimpleStatement (CC.ExpressionStatement ep@(CC.Binary _ "=" 
     _ -> do
       -- If it's a mapping, (expToVar dst) IS a reference, so we can set directly to it
       dstVar <- expToVar dst
-      setVar dstVar srcVal
+      setVar dstVar =<< memoryAssignment dst dstVar srcVal
       return Nothing
 runStatement st@(CC.SimpleStatement (CC.ExpressionStatement (CC.Binary _ "=" (CC.IndexAccess _ _ Nothing) _)) pos) = do
   solidVMBreakpoint pos
@@ -823,7 +823,7 @@ runStatement st@(CC.SimpleStatement (CC.ExpressionStatement (CC.Binary _ "=" (CC
 runStatement (CC.SimpleStatement (CC.ExpressionStatement (CC.Binary _ "=" dst src)) pos) = do
   solidVMBreakpoint pos
   dstVar <- expToVar dst
-  srcVal <- getVar =<< expToVar src
+  srcVal <- memoryAssignment dst dstVar =<< getVar =<< expToVar src
 
   setVar dstVar srcVal
 
@@ -885,18 +885,21 @@ runStatement s@(CC.SimpleStatement (CC.VariableDefinition entries maybeExpressio
     withSrcPos pos $ printf "             to: %s\n" valueString
 
   case (entries, value) of
-    ([CC.VarDefEntry typ _ name _], _) -> maybe (addLocalVariable name value) (\t -> addTypedLocalVariable t name value) typ
+    ([CC.VarDefEntry typ _ name _], _) -> do
+      maybe (addLocalVariable name value) (\t -> addTypedLocalVariable t name value) typ
+      when (maybeLoc == Just CC.Memory) $ markMemoryLocal name
     ([CC.BlankEntry], _) -> throw (ParseError "cannot declare single nameless variable" (unparseStatement s))
     (_, STuple variables) -> do
       checkArity "var declaration tuple" (V.length variables) (length entries)
-      let nonBlanks = [(n, typ, v) | (CC.VarDefEntry typ _ n _, v) <- zip entries $ V.toList variables]
+      let nonBlanks = [(n, typ, loc, v) | (CC.VarDefEntry typ loc n _, v) <- zip entries $ V.toList variables]
       --We get the values first so in the case of (x,y) = (y,x) we can still set the variables to the correct values
-      nonBlanks' <- forM nonBlanks $ \(n, typ, v) -> do
+      nonBlanks' <- forM nonBlanks $ \(n, typ, loc, v) -> do
         v' <- getVar v
-        return (n, typ, v')
-      forM_ nonBlanks' $ \(name', typ, v) -> do
+        return (n, typ, loc, v')
+      forM_ nonBlanks' $ \(name', typ, loc, v) -> do
         logAssigningVariable v
         maybe (addLocalVariable name' v) (\t -> addTypedLocalVariable t name' v) typ
+        when (loc == Just CC.Memory) $ markMemoryLocal name'
     _ -> throw (TypeError "VariableDefinition expected a tuple" $ T.unpack (renderValueShallow value))
 
   return Nothing
@@ -2004,7 +2007,7 @@ expToVar' ep@(CC.Binary _ "=" dst@(CC.IndexAccess _ parent (Just indExp)) src) =
       case indVal of
         SIntegral ind -> do
           when ((ind >= toInteger (V.length fs) || 0 > ind)) (throw (InvalidWrite "Cannot assign a value outside the allocated space for an array" (unparseExpression ep)))
-          setArrayElement pVar elementT fs (fromIntegral ind) srcVal
+          setArrayElement pVar elementT fs (fromIntegral ind) =<< memoryCopyOf srcVal
           return $ Constant $ SBool True
         _ -> throw (TypeError ("array index value (" ++ (T.unpack (renderValueShallow indVal)) ++ ") is not an integer") (unparseExpression ep))
     SMap keyT valueT theMap -> do
@@ -2012,7 +2015,7 @@ expToVar' ep@(CC.Binary _ "=" dst@(CC.IndexAccess _ parent (Just indExp)) src) =
       case pVar of
         TypedVariable (SVMType.Mapping _ keyType _ _ _) _ -> void $ enforceUnsignedType keyType theIndex
         _ -> pure ()
-      cell <- liftIO $ Variable valueT <$> newIORef srcVal
+      cell <- liftIO . fmap (Variable valueT) . newIORef =<< memoryCopyOf srcVal
       let newMap = M.insert theIndex cell theMap
       setVar pVar (SMap keyT valueT newMap)
       return $ Constant $ SBool True
@@ -2035,13 +2038,15 @@ expToVar' ep@(CC.Binary _ "=" dst@(CC.IndexAccess _ parent (Just indExp)) src) =
     _ -> do
       -- If it's a mapping, (expToVar dst) IS a reference, so we can set directly to it
       dstVar <- expToVar dst
-      setVar dstVar srcVal
-      assignmentValue dstVar srcVal
+      assigned <- memoryAssignment dst dstVar srcVal
+      setVar dstVar assigned
+      assignmentValue dstVar assigned
 expToVar' ep@(CC.Binary _ "=" (CC.IndexAccess _ _ Nothing) _) = do
   throw (MissingField "index value cannot be empty" (unparseExpression ep))
 expToVar' (CC.Binary _ "=" dst src) = do
-  srcVal <- getVar =<< expToVar src
+  given <- getVar =<< expToVar src
   dstVar <- expToVar dst
+  srcVal <- memoryAssignment dst dstVar given
 
   setVar dstVar srcVal
 
@@ -2811,11 +2816,13 @@ addLocalBinding name newVariable = unless (name == "") $ do
     [] -> throw (InternalError ("addLocalVariable called with an empty stack: " ++ format (name, newVariable)))
     (currentSlice : rest) -> do
       let lvs NE.:| lvs' = localVariables currentSlice
+          mls NE.:| mls' = memoryLocals currentSlice
       Mod.put (Mod.Proxy @[CallInfo]) $
         currentSlice
           { localVariables =
               M.insert name newVariable lvs
-                NE.:| lvs'
+                NE.:| lvs',
+            memoryLocals = S.delete name mls NE.:| mls'
           } :
         rest
 
@@ -3027,6 +3034,7 @@ runTheCallWithVars address' codeAddr contract' funcName hsh cc theFunction argVa
 
   val' <- withCallInfo address' codeAddr contract' funcName hsh cc (M.fromList [(n, v) | (Just n, v) <- localVars1, n /= ""]) ro ff $ do -- [(n, (t, Constant v)) | (n, (t, v)) <- locals]
     setCallArguments (map snd $ take (length argsWithLoc) localVars1)
+    mapM_ markMemoryLocal [n | (Just n, CC.IndexedType _ _ (Just CC.Memory)) <- CC._funcArgs theFunction ++ CC._funcVals theFunction]
     matchedArgvals <- forM theModifiers $ \modi -> do
       let !margList =
               fromMaybe []
@@ -3095,6 +3103,26 @@ runTheCallWithVars address' codeAddr contract' funcName hsh cc theFunction argVa
     traceSetLastOutput mTracer (renderValueShallow v)
 
   return val'
+
+-- | From the storage-copy fork, a storage array or struct assigned to memory is
+-- copied: to a local declared memory, or to a field or element of a memory
+-- value. Any other destination, a storage pointer among them, gets it as is.
+memoryAssignment :: MonadSM m => CC.Expression -> Variable -> Value -> m Value
+memoryAssignment destination variable value = case (value, destination) of
+  (SReference _, CC.Variable _ name) -> isMemoryLocal name >>= bool (pure value) (memoryCopyOf value)
+  (SReference _, _) | inMemory variable -> memoryCopyOf value
+  _ -> pure value
+  where
+    inMemory (Constant _) = False
+    inMemory (TypedVariable _ var) = inMemory var
+    inMemory (Variable _ _) = True
+
+-- | From the storage-copy fork, a storage array or struct as a new memory value;
+-- before it, and for any other value, the value itself.
+memoryCopyOf :: MonadSM m => Value -> m Value
+memoryCopyOf value = case value of
+  SReference path -> storageCopyForkActive >>= bool (pure value) (memoryCopy path)
+  _ -> pure value
 
 -- | From the storage-copy fork, a storage array or struct passed for a memory
 -- parameter is copied into memory, as Solidity does. Before it the parameter
