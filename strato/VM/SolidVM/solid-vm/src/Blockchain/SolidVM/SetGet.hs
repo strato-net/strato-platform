@@ -15,6 +15,8 @@ module Blockchain.SolidVM.SetGet
     memoryValue,
     getStorageValue,
     getVar,
+    storageCopyForkActive,
+    memoryCopy,
     getMemberBase,
     getIntForBoundsCheck,
     getIntEither,
@@ -239,16 +241,32 @@ storageZero contract cc t = case t of
       (firstValue : _, _) <- M.lookup inner (owner ^. CC.enums) <|> M.lookup inner (cc ^. CC.flEnums)
       pure $ SEnumVal name firstValue 0
 
--- | The field names of a struct type, or Nothing for any other type.
-storageStructFields :: CC.Contract -> CC.CodeCollection -> SVMType.Type -> Maybe [SolidString]
-storageStructFields contract cc t = case t of
+-- | The name and field names of a struct type, or Nothing for any other type.
+storageStruct :: CC.Contract -> CC.CodeCollection -> SVMType.Type -> Maybe (SolidString, [SolidString])
+storageStruct contract cc t = case t of
   SVMType.Struct _ name -> fields name
   SVMType.UnknownLabel name -> fields name
   _ -> Nothing
   where
     fields name =
       let (owner, inner) = labelOwner contract cc name
-       in map (\(f, _, _) -> f) <$> (M.lookup inner (owner ^. CC.structs) <|> M.lookup inner (cc ^. CC.flStructs))
+       in (name,) . map (\(f, _, _) -> f) <$> (M.lookup inner (owner ^. CC.structs) <|> M.lookup inner (cc ^. CC.flStructs))
+
+-- | A storage array or struct read into a new memory value, element by element
+-- and field by field, as Solidity copies storage to memory; any other slot as
+-- 'getVar' reads it. A fixed-size array copies its declared size.
+memoryCopy :: MonadSM m => MS.StoragePath -> m Value
+memoryCopy path = do
+  contract <- getCurrentContract
+  (_, cc) <- getCurrentCodeCollection
+  let member piece = createVar =<< memoryCopy (path `MS.snoc` piece)
+  storageValueType path >>= \case
+    Just (SVMType.Array element size) -> do
+      len <- maybe (getInt (Constant $ SReference $ path `MS.snoc` MS.Field "length")) (pure . toInteger) size
+      SArray element . V.fromList <$> forM [0 .. len - 1] (member . MS.Index . BC.pack . show)
+    Just t | Just (name, fields) <- storageStruct contract cc t ->
+      SStruct name . M.fromList <$> forM fields (\f -> (f,) <$> member (MS.Field . BC.pack $ labelToString f))
+    _ -> getVar (Constant $ SReference path)
 
 -- | The contract that declares a label written Owner.Name, and the name within
 -- it. Any other label belongs to the current contract.
@@ -270,7 +288,7 @@ setVal (SReference dst) (SReference src) = storageCopyForkActive >>= \case
     storageValueType src >>= \case
       Just t
         | Just _ <- storageZero contract cc t -> setVal (SReference dst) =<< getVar (Constant $ SReference src)
-        | Just fields <- storageStructFields contract cc t -> forM_ fields $ \f -> do
+        | Just (_, fields) <- storageStruct contract cc t -> forM_ fields $ \f -> do
             let field path = path `MS.snoc` MS.Field (BC.pack $ labelToString f)
             setVal (SReference $ field dst) =<< getVar (Constant $ SReference $ field src)
       _ -> copyArray

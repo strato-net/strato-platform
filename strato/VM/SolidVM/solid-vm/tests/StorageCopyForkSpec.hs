@@ -23,8 +23,8 @@ runContext = fmap fst . runEff . runLogging . runMemContextM (const $ pure Nothi
 atHeight :: Integer -> SolidVMTxArgs -> SolidVMTxArgs
 atHeight height = argsBlockData %~ (\header -> header {Header.number = height})
 
--- Every probe returns a uint; nothing writes the slots named zero, off, none,
--- empty, first, h or q.b.
+-- Every probe returns a uint and runs on a fresh deployment; nothing writes the
+-- slots named zero, off, none, empty, first or h.
 probe :: T.Text
 probe = T.unlines
   [ "contract Probe {"
@@ -34,7 +34,8 @@ probe = T.unlines
   , "  uint a; uint zero; uint four;"
   , "  bool on; bool off; address who; address none; string word; string empty;"
   , "  E e; E first; bytes32 h;"
-  , "  S p; S q; L l; L k;"
+  , "  S p; S q; S r; L l; L k; uint[3] fixedArr;"
+  , "  mapping(uint => S) ms;"
   , "  mapping(uint => uint) m;"
   , "  uint[] arr; uint[] arr2;"
   , "  function scalar() returns (uint) { a = 5; a = zero; return a; }"
@@ -49,6 +50,24 @@ probe = T.unlines
   , "  function structNested() returns (uint) { l.a = 1; l.xs.push(8); k.a = 2; k.xs.push(3); k.xs.push(4); l = k; return l.a * 100 + l.xs.length * 10 + l.xs[0]; }"
   , "  function written() returns (uint) { four = 4; a = four; return a; }"
   , "  function arrayCopy() returns (uint) { arr.push(1); arr.push(2); arr2 = arr; return arr2.length * 10 + arr2[1]; }"
+  , "  function _param(S memory s) internal returns (uint) { q.a = 5; return s.a; }"
+  , "  function _write(S memory s) internal { s.a = 9; }"
+  , "  function _one() internal returns (S memory) { return q; }"
+  , "  function _two() internal returns (S memory, S memory) { return (q, r); }"
+  , "  function memoryStruct() returns (uint) { q.a = 1; S memory c = q; q.a = 5; return c.a; }"
+  , "  function memoryZeroStruct() returns (uint) { S memory c = q; q.a = 5; return c.a; }"
+  , "  function memoryArray() returns (uint) { arr.push(1); uint[] memory c = arr; arr[0] = 5; return c[0]; }"
+  , "  function memoryFixedArray() returns (uint) { fixedArr[1] = 7; uint[3] memory c = fixedArr; fixedArr[1] = 9; return c[1]; }"
+  , "  function memoryNested() returns (uint) { k.xs.push(1); L memory c = k; k.xs[0] = 5; return c.xs[0]; }"
+  , "  function memoryFromMapping() returns (uint) { ms[1].a = 1; S memory c = ms[1]; ms[1].a = 5; return c.a; }"
+  , "  function memoryWrite() returns (uint) { q.a = 1; S memory c = q; c.a = 9; return q.a; }"
+  , "  function memoryArrayWrite() returns (uint) { arr.push(1); uint[] memory c = arr; c[0] = 9; return arr[0]; }"
+  , "  function memoryParam() returns (uint) { q.a = 1; return _param(q); }"
+  , "  function memoryParamWrite() returns (uint) { q.a = 1; _write(q); return q.a; }"
+  , "  function memoryReturn() returns (uint) { q.a = 1; S memory c = _one(); q.a = 5; return c.a; }"
+  , "  function memoryReturns() returns (uint) { q.a = 1; r.a = 2; (S memory x, S memory y) = _two(); q.a = 5; r.a = 6; return x.a * 10 + y.a; }"
+  , "  function storagePointer() returns (uint) { q.a = 1; S storage s = q; q.a = 5; s.b = 3; return s.a * 10 + q.b; }"
+  , "  function lateStoragePointer() returns (uint) { S storage s; s = q; s.a = 5; return q.a; }"
   , "}"
   ]
 
@@ -72,6 +91,20 @@ cases =
   , ("a storage struct copied with an array field", "structNested", 223, 118)
   , ("a written scalar copied", "written", 4, 4)
   , ("a storage array copied", "arrayCopy", 22, 22)
+  , ("a memory struct initialized from storage", "memoryStruct", 1, 5)
+  , ("a memory struct initialized from a zero storage struct", "memoryZeroStruct", 0, 5)
+  , ("a memory array initialized from storage", "memoryArray", 1, 5)
+  , ("a fixed-size memory array initialized from storage", "memoryFixedArray", 7, 9)
+  , ("a memory struct's array field initialized from storage", "memoryNested", 1, 5)
+  , ("a memory struct initialized from a mapping value", "memoryFromMapping", 1, 5)
+  , ("a write to a memory struct copy leaves storage", "memoryWrite", 1, 9)
+  , ("a write to a memory array copy leaves storage", "memoryArrayWrite", 1, 9)
+  , ("a storage struct passed for a memory parameter", "memoryParam", 1, 5)
+  , ("a write to a memory parameter leaves storage", "memoryParamWrite", 1, 9)
+  , ("a storage struct returned as memory", "memoryReturn", 1, 5)
+  , ("storage structs returned as memory in a tuple", "memoryReturns", 12, 56)
+  , ("a storage pointer refers to storage", "storagePointer", 53, 53)
+  , ("a storage pointer bound after its declaration refers to storage", "lateStoragePointer", 5, 5)
   ]
 
 spec :: Spec

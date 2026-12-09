@@ -861,7 +861,7 @@ runStatement s@(CC.SimpleStatement (CC.VariableDefinition entries maybeExpressio
         rhs <- weakGetVar =<< expToVar e
         case (maybeLoc, rhs) of
           (Just CC.Storage, SReference {}) -> return rhs
-          (_, SReference {}) -> do
+          (_, SReference path) -> do
             contract <- getCurrentContract
             let aggregate = case singleType of
                   SVMType.Array{} -> True
@@ -869,7 +869,8 @@ runStatement s@(CC.SimpleStatement (CC.VariableDefinition entries maybeExpressio
                   SVMType.Struct{} -> True
                   SVMType.UnknownLabel name -> M.member name (contract ^. CC.structs) || M.member name (cc ^. CC.flStructs)
                   _ -> False
-            if aggregate then getMemberBase (Constant rhs) else getVar (Constant rhs)
+            copies <- if aggregate && maybeLoc == Just CC.Memory then storageCopyForkActive else pure False
+            if copies then memoryCopy path else if aggregate then getMemberBase (Constant rhs) else getVar (Constant rhs)
           (_, c) -> return c
 
   cntrct <- getCurrentContract
@@ -3004,7 +3005,8 @@ runTheCallWithVars address' codeAddr contract' funcName hsh cc theFunction argVa
         let heliumPassByRefForkBlock = 33918 :: Integer
         pure $ not (Conf.networkID (networkConfig ethConf) == 114784819836269 && currentBlockNum < heliumPassByRefForkBlock)
   localVars1 <-
-    forM (zip3 locals argVarsPadded (map snd argLocations ++ repeat Nothing)) $ \((n, typ, v), mVar, mLoc) -> do
+    forM (zip3 locals argVarsPadded (map snd argLocations ++ repeat Nothing)) $ \((n, typ, given), offered, mLoc) -> do
+      (v, mVar) <- memoryArgument mLoc given offered
       newVar <- case mVar of
         -- For memory arrays/structs, use provided Variable (pass by reference)
         -- Only if: 1) fork is enabled, AND 2) location is Memory (or no location for backward compat)
@@ -3086,13 +3088,38 @@ runTheCallWithVars address' codeAddr contract' funcName hsh cc theFunction argVa
       Nothing -> findNamedReturns >>= checkMissingReturn
       Just SNULL -> findNamedReturns >>= checkMissingReturn
       Just {} -> pure val
-    pure val'
+    memoryReturns (map (CC.indexedTypeLocation . snd) $ CC._funcVals theFunction) val'
 
   for_ val' $ \v -> do
     mTracer <- Mod.get (Mod.Proxy @(Maybe VmTracer))
     traceSetLastOutput mTracer (renderValueShallow v)
 
   return val'
+
+-- | From the storage-copy fork, a storage array or struct passed for a memory
+-- parameter is copied into memory, as Solidity does. Before it the parameter
+-- named the caller's storage, and writes to it went there.
+memoryArgument :: MonadSM m => Maybe CC.Location -> Value -> Maybe Variable -> m (Value, Maybe Variable)
+memoryArgument (Just CC.Memory) (SReference path) offered = storageCopyForkActive >>= \case
+  True -> (\copied -> (copied, Nothing)) <$> memoryCopy path
+  False -> pure (SReference path, offered)
+memoryArgument _ value offered = pure (value, offered)
+
+-- | From the storage-copy fork, a storage array or struct returned where the
+-- function declares a memory return is copied into memory.
+memoryReturns :: MonadSM m => [Maybe CC.Location] -> Maybe Value -> m (Maybe Value)
+memoryReturns locations returned = storageCopyForkActive >>= \case
+  False -> pure returned
+  True -> case (locations, returned) of
+    ([Just CC.Memory], Just (SReference path)) -> Just <$> memoryCopy path
+    (_ : _ : _, Just (STuple vs)) | length locations == V.length vs ->
+      Just . STuple <$> V.zipWithM copyElement (V.fromList locations) vs
+    _ -> pure returned
+  where
+    copyElement (Just CC.Memory) var = weakGetVar var >>= \case
+      SReference path -> Constant <$> memoryCopy path
+      _ -> pure var
+    copyElement _ var = pure var
 
 logAssigningVariable :: MonadSM m => Value -> m ()
 logAssigningVariable v = do

@@ -343,14 +343,18 @@ isCodelessImportForkActive blockNum =
   blockNum >= codelessImportForkBlock (Conf.networkID $ networkConfig ethConf)
 
 -- | Block from which an unwritten storage slot of a value type reads as its
--- type's zero, and assigning one storage struct to another copies its fields.
+-- type's zero, assigning one storage struct to another copies its fields, and
+-- a storage array or struct is copied where a memory variable, parameter or
+-- return is declared.
 --
 -- Before it, reading a value-typed slot that holds zero gave a reference to the
 -- slot. Assigning that to another slot took the array copy, which wrote a zero
 -- length and left the destination's value in place, so @a = b@ with @b == 0@
 -- changed nothing, and a local initialized from @b@ went on reading the slot.
 -- Assigning a storage struct took the same array copy and copied no field.
--- Contracts work around it with @a = b + 0@.
+-- Contracts work around it with @a = b + 0@. A memory variable, parameter or
+-- return given a storage array or struct named the storage itself, so it saw
+-- later writes to storage and its own writes went to storage.
 storageCopyForkBlock :: Integer -> Integer
 storageCopyForkBlock net
   | net == heliumNetworkID = 1300000
