@@ -85,7 +85,7 @@ Afterwards your vault has less debt and less collateral. The penalty is your los
 
 ### Bad Debt
 
-If a liquidation takes all of a vault's collateral and debt still remains, that remainder is recorded as **bad debt** for the asset. **Advanced > Bad Debt** shows the total across all collateral assets. Bad debt is paid down by burning USDST against it with `coverBadDebt` on the CDP engine. The burned USDST is not paid back.
+If a liquidation takes all of a vault's collateral and debt still remains, that remainder is recorded as **bad debt** for the asset. Bad debt is paid down by burning USDST against it with `coverBadDebt` on the CDP engine. The burned USDST is not paid back.
 
 ---
 
