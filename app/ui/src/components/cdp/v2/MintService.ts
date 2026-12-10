@@ -130,8 +130,10 @@ export function getAbsoluteMaxAllocations(candidates: VaultCandidate[]): Allocat
     }
     
     // Check debt ceiling
-    if (candidate.vaultConfig.debtCeiling > 0n && candidate.globalDebt < candidate.vaultConfig.debtCeiling) {
-      const ceilingHeadroom = candidate.vaultConfig.debtCeiling - candidate.globalDebt;
+    if (candidate.vaultConfig.debtCeiling > 0n) {
+      const ceilingHeadroom = candidate.vaultConfig.debtCeiling > candidate.globalDebt
+        ? candidate.vaultConfig.debtCeiling - candidate.globalDebt
+        : 0n;
       if (maxMintAmount > ceilingHeadroom) {
         maxMintAmount = ceilingHeadroom;
         debtCeilingHit = true;

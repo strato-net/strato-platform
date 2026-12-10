@@ -321,10 +321,10 @@ contract record CDPEngine is Ownable {
         uint collateralValueUSD_calc = (userVault.collateral * price) / assetConfig.unitScale;
         uint maxBorrowableUSD = (collateralValueUSD_calc * WAD) / assetConfig.minCR;
         require(currentDebt + amountUSD < maxBorrowableUSD, "CDPEngine: insufficient collateral");
-        // Enforce per-asset debt ceiling vs current outstanding debt (Maker-style)
+        // Enforce per-asset debt ceiling vs current outstanding debt plus unbacked bad debt
         if (assetConfig.debtCeiling > 0) {
             uint assetDebtUSD = (assetState.totalScaledDebt * assetState.rateAccumulator) / RAY;
-            require(assetDebtUSD + amountUSD <= assetConfig.debtCeiling, "CDPEngine: debt ceiling exceeded");
+            require(assetDebtUSD + badDebtUSDST[asset] + amountUSD <= assetConfig.debtCeiling, "CDPEngine: debt ceiling exceeded");
         }
         // Increase scaled debt (principal) using current index
         uint scaledAdd = (amountUSD * RAY + assetState.rateAccumulator - 1) / assetState.rateAccumulator;
@@ -365,10 +365,10 @@ contract record CDPEngine is Ownable {
         // Apply 1 wei buffer to avoid rounding into liquidation edge
         amountMinted = available > 1 ? (available - 1) : 0; // 1-wei safety buffer
         require(amountMinted > 0, "No borrowing power");
-        // Enforce per-asset ceiling vs current outstanding debt
+        // Enforce per-asset ceiling vs current outstanding debt plus unbacked bad debt
         if (config.debtCeiling > 0) {
             uint assetDebtUSD = (assetState.totalScaledDebt * assetState.rateAccumulator) / RAY;
-            require(assetDebtUSD + amountMinted <= config.debtCeiling, "CDPEngine: debt ceiling exceeded");
+            require(assetDebtUSD + badDebtUSDST[asset] + amountMinted <= config.debtCeiling, "CDPEngine: debt ceiling exceeded");
         }
         // Increase scaled principal at current index
         uint scaledAdd = (amountMinted * RAY + assetState.rateAccumulator - 1) / assetState.rateAccumulator;
