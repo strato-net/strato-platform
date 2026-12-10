@@ -145,6 +145,11 @@ contract record CDPEngine is Ownable {
         Token usdst = _usdst();
         AdminRegistry(usdst.owner()).castVoteOnIssue(address(usdst), "burn", from, amount);
     }
+    function _requireUsdstOperational() internal view {
+        Token usdst = _usdst();
+        require(!usdst.paused(), "CDPEngine: USDST paused");
+        require(_tokenFactory().isTokenActive(address(usdst)), "CDPEngine: USDST inactive");
+    }
 
     // ─────────────────────────── Access Modifiers ───────────────────────────
     modifier whenNotPaused(address asset) {
@@ -298,6 +303,7 @@ contract record CDPEngine is Ownable {
      *      Enforces CR ≥ minCR after mint
      */
     function mint(address asset, uint amountUSD) external whenNotPaused(asset) onlyActiveAsset(asset) {
+        _requireUsdstOperational();
         // Accrue fees so debt math uses the latest rateAccumulator
         _accrue(asset);
         require(amountUSD > 0, "CDPEngine: zero amount");
@@ -339,6 +345,7 @@ contract record CDPEngine is Ownable {
      * @dev Computes headroom from CR and minCR, enforces ceiling/floor, and mints to user
      */
     function mintMax(address asset) external whenNotPaused(asset) onlyActiveAsset(asset) returns (uint amountMinted) {
+        _requireUsdstOperational();
         // Accrue to make the index current
         _accrue(asset);
         CollateralConfig memory config = collateralConfigs[asset];
@@ -460,6 +467,7 @@ contract record CDPEngine is Ownable {
         address borrower,
         uint debtToCover
     ) external onlyKnownAsset(collateralAsset) whenNotPaused(collateralAsset) {
+        _requireUsdstOperational();
         require(borrower != address(0) && borrower != msg.sender, "CDPEngine: invalid borrower");
         require(debtToCover > 0, "CDPEngine: zero debt amount");
 

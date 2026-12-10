@@ -717,6 +717,37 @@ contract Describe_CDPEngine {
         cdpEngine.deposit(collateralTokenAddress, 100e18); // Should work again
     }
 
+    function it_cdp_engine_blocks_mint_and_liquidate_while_usdst_not_operational() {
+        userB.do(collateralTokenAddress, "approve", address(cdpVault), 2000e18);
+        userB.do(address(cdpEngine), "deposit", collateralTokenAddress, 2000e18);
+        userB.do(address(cdpEngine), "mint", collateralTokenAddress, 6000e18);
+        uint256 price = priceOracle.getAssetPrice(collateralTokenAddress);
+        m.adminRegistry().castVoteOnIssue(address(priceOracle), "setAssetPrice", collateralTokenAddress, (price * 3) / 10);
+
+        m.adminRegistry().castVoteOnIssue(usdstAddress, "pause");
+        bool mintReverted = false;
+        try { userB.do(address(cdpEngine), "mint", collateralTokenAddress, 1e18); } catch { mintReverted = true; }
+        require(mintReverted, "Mint should be blocked while USDST is paused");
+        bool mintMaxReverted = false;
+        try { userB.do(address(cdpEngine), "mintMax", collateralTokenAddress); } catch { mintMaxReverted = true; }
+        require(mintMaxReverted, "MintMax should be blocked while USDST is paused");
+        bool liquidateReverted = false;
+        try { userA.do(address(cdpEngine), "liquidate", collateralTokenAddress, address(userB), 1000e18); } catch { liquidateReverted = true; }
+        require(liquidateReverted, "Liquidate should be blocked while USDST is paused");
+        m.adminRegistry().castVoteOnIssue(usdstAddress, "unpause");
+
+        m.adminRegistry().castVoteOnIssue(usdstAddress, "setStatus", 3); // LEGACY
+        bool inactiveLiquidateReverted = false;
+        try { userA.do(address(cdpEngine), "liquidate", collateralTokenAddress, address(userB), 1000e18); } catch { inactiveLiquidateReverted = true; }
+        require(inactiveLiquidateReverted, "Liquidate should be blocked while USDST is inactive");
+        m.adminRegistry().castVoteOnIssue(usdstAddress, "setStatus", 2); // ACTIVE
+
+        ( , uint256 debtBefore) = cdpEngine.vaults(address(userB), collateralTokenAddress);
+        userA.do(address(cdpEngine), "liquidate", collateralTokenAddress, address(userB), 1000e18);
+        ( , uint256 debtAfter) = cdpEngine.vaults(address(userB), collateralTokenAddress);
+        require(debtAfter < debtBefore, "Liquidation should proceed once USDST is operational");
+    }
+
     function it_cdp_engine_can_pause_globally() {
         // Pause globally
         m.adminRegistry().castVoteOnIssue(address(cdpEngine), "setPausedGlobal", true);
