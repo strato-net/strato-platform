@@ -1476,9 +1476,14 @@ export const getMaxLiquidatable = async (
   const collateralUSD = (collateralAmount * price) / unitScale;
   const coverageCap = (collateralUSD * 10000n) / (10000n + liquidationPenaltyBps);
   
+  // Same rule as CDPEngine.liquidate: underwater vaults, and vaults the close factor would leave below the floor, liquidate in full
+  const debtFloor = BigInt(config.debtFloor || "0");
+  const liftCloseFactor = coverageCap < totalDebtUSD || totalDebtUSD <= debtFloor || totalDebtUSD - closeFactorCap < debtFloor;
+  const closeFactorLimit = liftCloseFactor ? totalDebtUSD : closeFactorCap;
+
   // Apply close factor and coverage caps
   const actualMaxLiquidatable = BigInt(Math.min(
-    Number(closeFactorCap), 
+    Number(closeFactorLimit),
     Number(coverageCap)
   ));
   
