@@ -53,9 +53,3 @@ export interface TransactionResponse {
   status: string;                         // Transaction status (e.g., "success")
   hash: string;                           // Transaction hash
 }
-
-export interface BadDebt {
-  asset: string;                          // Asset address
-  badDebt: string;                        // Raw integer string (wei format, 18 decimals)
-  symbol?: string;                        // Token symbol (e.g., "WBTC", "ETH")
-}

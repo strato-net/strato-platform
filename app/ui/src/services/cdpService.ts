@@ -5,7 +5,6 @@ import type {
   Vault,
   AssetConfig,
   TransactionResponse,
-  BadDebt,
 } from "./cdpTypes";
 import type { VaultCandidateAPI } from "../components/cdp/v2/MintService";
 import { apiToVaultCandidate } from "../components/cdp/v2/MintService";
@@ -15,7 +14,6 @@ export type {
   Vault,
   AssetConfig,
   TransactionResponse,
-  BadDebt,
   VaultCandidate,
 };
 
@@ -262,12 +260,6 @@ export const cdpService = {
   // Get all collateral configurations (admin view)
   async getAllCollateralConfigs(): Promise<AssetConfig[]> {
     const response = await api.get("/cdp/admin/all-configs");
-    return response.data;
-  },
-
-  // Get bad debt for all assets
-  async getBadDebt(): Promise<BadDebt[]> {
-    const response = await api.get("/cdp/bad-debt");
     return response.data;
   },
 
