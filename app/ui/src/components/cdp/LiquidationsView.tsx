@@ -32,6 +32,7 @@ const LiquidationsView: React.FC<LiquidationsViewProps> = ({ guestMode = false }
   const [maxStates, setMaxStates] = useState<Record<string, boolean>>({});
   const [maxValues, setMaxValues] = useState<Record<string, number>>({});
   const [positionMaxValues, setPositionMaxValues] = useState<Record<string, number>>({}); // Backend max (not balance-limited)
+  const [maxDebtToCoverWei, setMaxDebtToCoverWei] = useState<Record<string, string>>({}); // Sent when liquidating the position max
   const [availableUsdstBalance, setAvailableUsdstBalance] = useState<number>(0);
   const [isGlobalPaused, setIsGlobalPaused] = useState<boolean>(false);
   const { toast } = useToast();
@@ -122,7 +123,7 @@ const LiquidationsView: React.FC<LiquidationsViewProps> = ({ guestMode = false }
                 const backendMaxWei = result.maxAmount;
                 const backendMaxDecimal = parseFloat(formatWeiToDecimalHP(backendMaxWei, 18));
                 const actualMaxDecimal = Math.min(backendMaxDecimal, Math.max(0, availableUsdstDecimal - 0.02));
-                return { vaultKey, positionMax: backendMaxDecimal, actualMax: actualMaxDecimal };
+                return { vaultKey, positionMax: backendMaxDecimal, actualMax: actualMaxDecimal, debtToCover: result.debtToCover };
               } catch (error) {
                 console.error(`Error fetching max for vault ${vaultKey}:`, error);
                 return null;
@@ -134,13 +135,16 @@ const LiquidationsView: React.FC<LiquidationsViewProps> = ({ guestMode = false }
           const maxResults = await Promise.all(maxPromises);
           const positionMaxMap: Record<string, number> = {};
           const maxMap: Record<string, number> = {};
+          const debtToCoverMap: Record<string, string> = {};
           maxResults.forEach((result) => {
             if (result) {
               positionMaxMap[result.vaultKey] = result.positionMax;
               maxMap[result.vaultKey] = result.actualMax;
+              debtToCoverMap[result.vaultKey] = result.debtToCover;
             }
           });
           setPositionMaxValues(positionMaxMap);
+          setMaxDebtToCoverWei(debtToCoverMap);
           setMaxValues(maxMap);
         }
       } catch (error) {
@@ -190,6 +194,7 @@ const LiquidationsView: React.FC<LiquidationsViewProps> = ({ guestMode = false }
           
           // Store position max (backend max - not balance limited)
           setPositionMaxValues(prev => ({ ...prev, [vaultKey]: backendMaxDecimal }));
+          setMaxDebtToCoverWei(prev => ({ ...prev, [vaultKey]: result.debtToCover }));
           
           // Calculate actual max as minimum of backend max and available USDST balance
           const actualMaxDecimal = Math.min(backendMaxDecimal, Math.max(0, availableUsdstBalance - 0.02));
@@ -265,6 +270,7 @@ const LiquidationsView: React.FC<LiquidationsViewProps> = ({ guestMode = false }
           
           // Store position max (backend max - not balance limited)
           setPositionMaxValues(prev => ({ ...prev, [vaultKey]: backendMaxDecimal }));
+          setMaxDebtToCoverWei(prev => ({ ...prev, [vaultKey]: result.debtToCover }));
           
           // Calculate actual max as minimum of backend max and available USDST balance
           actualMaxDecimal = Math.min(backendMaxDecimal, Math.max(0, availableUsdstBalance - 0.02));
@@ -292,6 +298,7 @@ const LiquidationsView: React.FC<LiquidationsViewProps> = ({ guestMode = false }
             const backendMaxDecimal = parseFloat(formatWeiToDecimalHP(backendMaxWei, 18));
             // Store position max (backend max - not balance limited)
             setPositionMaxValues(prev => ({ ...prev, [vaultKey]: backendMaxDecimal }));
+            setMaxDebtToCoverWei(prev => ({ ...prev, [vaultKey]: result.debtToCover }));
             actualMaxDecimal = Math.min(backendMaxDecimal, Math.max(0, availableUsdstBalance - 0.02));
             setMaxValues(prev => ({ ...prev, [vaultKey]: actualMaxDecimal }));
           } catch (error) {
@@ -398,7 +405,14 @@ const LiquidationsView: React.FC<LiquidationsViewProps> = ({ guestMode = false }
       }
       const borrowerAddress = vault.borrower;
       
-      const result = await cdpService.liquidate(vault.asset, borrowerAddress, liquidationAmount);
+      // At the position max the engine gets the backend's bound, which it clamps to its own cap
+      const atPositionMax = maxStates[vaultKey] && !isBalanceLimitingProfit(vaultKey);
+      const result = await cdpService.liquidate(
+        vault.asset,
+        borrowerAddress,
+        liquidationAmount,
+        atPositionMax ? maxDebtToCoverWei[vaultKey] : undefined
+      );
       
       if (isTxSubmitted(result.status)) {
         toast({

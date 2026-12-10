@@ -156,9 +156,9 @@ export const cdpService = {
   },
 
   // Execute liquidation
-  async liquidate(collateralAsset: string, borrower: string, debtToCover: string): Promise<TransactionResponse> {
+  async liquidate(collateralAsset: string, borrower: string, debtToCover: string, maxDebtToCoverWei?: string): Promise<TransactionResponse> {
     // Use parseUnitsWithTruncation to handle amounts with too many decimal places
-    const debtToCoverWei = parseUnitsWithTruncation(debtToCover, USDST_DECIMALS).toString();
+    const debtToCoverWei = maxDebtToCoverWei ?? parseUnitsWithTruncation(debtToCover, USDST_DECIMALS).toString();
     const response = await api.post("/cdp/liquidate", { collateralAsset, borrower, debtToCover: debtToCoverWei });
     return response.data;
   },
@@ -170,7 +170,7 @@ export const cdpService = {
   },
 
   // Get maximum liquidatable amount for a position
-  async getMaxLiquidatable(collateralAsset: string, borrower: string): Promise<{ maxAmount: string }> {
+  async getMaxLiquidatable(collateralAsset: string, borrower: string): Promise<{ maxAmount: string; debtToCover: string }> {
     const response = await api.post("/cdp/max-liquidatable", {
       collateralAsset,
       borrower

@@ -459,6 +459,8 @@ router.get("/liquidatable", authHandler.authorizeRequest(), CDPController.getLiq
  *               properties:
  *                 maxAmount:
  *                   type: string
+ *                 debtToCover:
+ *                   type: string
  */
 router.post("/max-liquidatable", walletAuth, CDPController.getMaxLiquidatable);
 
