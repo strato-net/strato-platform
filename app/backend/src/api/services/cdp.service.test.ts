@@ -58,13 +58,13 @@ test("getMaxLiquidatable quotes the engine's cap and, with the close factor lift
   const maxFor = async (next: Partial<typeof vault>) => {
     vault = { ...vault, ...next };
     const max = await getMaxLiquidatable("access-token", borrower, { collateralAsset: asset, borrower });
-    return { maxAmount: BigInt(max.maxAmount), debtToCover: BigInt(max.debtToCover) };
+    return { maxAmount: BigInt(max.maxAmount), debtToCover: BigInt(max.debtToCover), maxPartialAmount: BigInt(max.maxPartialAmount) };
   };
 
   // Underwater: collateral / 1.10 is below the debt, so the engine's cap is the coverage cap
   assert.deepEqual(
     await maxFor({ collateral: 8271442889426571923316n, scaledDebt: 12781877101919637972668n, price: 1498942923816957502n }),
-    { maxAmount: 11271291626238226212260n, debtToCover: 12781877101919637972668n + 100000n }
+    { maxAmount: 11271291626238226212260n, debtToCover: 12781877101919637972668n + 100000n, maxPartialAmount: 11270291626238226212260n }
   );
 
   // Solvent, but the close factor would leave less than the floor: the engine's cap is the debt with an hour of interest,
@@ -78,13 +78,13 @@ test("getMaxLiquidatable quotes the engine's cap and, with the close factor lift
       stabilityFeeRate: 1000000001090862085746321864n,
       lastAccrual: now - 3600,
     }),
-    { maxAmount: 6000023562667305755185n, debtToCover: 6000589094443444218686n + 100000n }
+    { maxAmount: 6000023562667305755185n, debtToCover: 6000589094443444218686n + 100000n, maxPartialAmount: 2000023562667305755185n }
   );
 
   // Solvent and above the floor: the 50% close factor applies, to the wei
   assert.deepEqual(
     await maxFor({ collateral: 17000n * wad, scaledDebt: 12781877101919637972668n, debtFloor: wad, stabilityFeeRate: ray, lastAccrual: now }),
-    { maxAmount: 6390938550959818986334n + 100000n, debtToCover: 6390938550959818986334n + 100000n }
+    { maxAmount: 6390938550959818986334n + 100000n, debtToCover: 6390938550959818986334n + 100000n, maxPartialAmount: 6390938550959818986334n + 100000n }
   );
 });
 

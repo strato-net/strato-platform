@@ -1417,7 +1417,7 @@ export const getMaxLiquidatable = async (
   accessToken: string,
   userAddress: string,
   body: { collateralAsset: string; borrower: string }
-): Promise<{ maxAmount: string; debtToCover: string }> => {
+): Promise<{ maxAmount: string; debtToCover: string; maxPartialAmount: string }> => {
   
   const registry = await getCDPRegistry(accessToken, userAddress);
   
@@ -1428,7 +1428,7 @@ export const getMaxLiquidatable = async (
   // Get vault data for the borrower
   const vaultData = await getVault(accessToken, body.borrower, body.collateralAsset);
   if (!vaultData || vaultData.healthFactor >= 1.0) {
-    return { maxAmount: "0", debtToCover: "0" };
+    return { maxAmount: "0", debtToCover: "0", maxPartialAmount: "0" };
   }
 
   // Get global state to calculate full debt amount
@@ -1498,7 +1498,8 @@ export const getMaxLiquidatable = async (
   // debtToCover is the whole debt: the engine clamps it to its cap and burns only what is owed
   if (liftCloseFactor) {
     const debtToCover = (totalDebtUSD * rpow(BigInt(config.stabilityFeeRate), LIQUIDATION_ACCRUAL_HORIZON, RAY)) / RAY + bufferWei;
-    return { maxAmount: actualMaxLiquidatable.toString(), debtToCover: debtToCover.toString() };
+    const maxPartialAmount = actualMaxLiquidatable > debtFloor ? actualMaxLiquidatable - debtFloor : 0n;
+    return { maxAmount: actualMaxLiquidatable.toString(), debtToCover: debtToCover.toString(), maxPartialAmount: maxPartialAmount.toString() };
   }
 
   // Final safety: ensure we never exceed the total debt amount
@@ -1506,7 +1507,7 @@ export const getMaxLiquidatable = async (
     ? totalDebtUSD 
     : maxLiquidatableWithBuffer;
   
-  return { maxAmount: finalMaxLiquidatable.toString(), debtToCover: finalMaxLiquidatable.toString() };
+  return { maxAmount: finalMaxLiquidatable.toString(), debtToCover: finalMaxLiquidatable.toString(), maxPartialAmount: finalMaxLiquidatable.toString() };
 };
 
 // ----- Admin Service Methods (Owner Only) -----

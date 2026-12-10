@@ -170,7 +170,7 @@ export const cdpService = {
   },
 
   // Get maximum liquidatable amount for a position
-  async getMaxLiquidatable(collateralAsset: string, borrower: string): Promise<{ maxAmount: string; debtToCover: string }> {
+  async getMaxLiquidatable(collateralAsset: string, borrower: string): Promise<{ maxAmount: string; debtToCover: string; maxPartialAmount: string }> {
     const response = await api.post("/cdp/max-liquidatable", {
       collateralAsset,
       borrower
