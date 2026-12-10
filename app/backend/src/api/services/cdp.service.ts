@@ -169,6 +169,12 @@ export const getCDPRegistry = async (
   }
 };
 
+// The engine counts an asset's bad debt against its debt ceiling, so each asset debt figure includes it.
+const getBadDebtUSD = (registry: Record<string, any>, asset: string): bigint =>
+  BigInt(registry?.cdpEngine?.badDebtUSDST?.find(
+    (b: any) => b.asset.toLowerCase() === asset.toLowerCase()
+  )?.value || "0");
+
 /**
  * Fetch user-specific vault data efficiently
  */
@@ -556,7 +562,7 @@ export const getVaultCandidates = async (
     const globalState = globalStateByAsset.get(assetLower);
     const rateAccumulatorRay = BigInt(globalState?.rateAccumulator || RAY);
     const totalScaledDebt = BigInt(globalState?.totalScaledDebt || "0");
-    const globalDebtUSD = (totalScaledDebt * rateAccumulatorRay) / RAY;
+    const globalDebtUSD = (totalScaledDebt * rateAccumulatorRay) / RAY + getBadDebtUSD(registry, assetLower);
 
     // Get user's current debt from existing vault
     const userScaledDebt = BigInt(existing?.scaledDebt || "0");
@@ -945,10 +951,7 @@ export const getMaxMint = async (
 
   // Check debt ceiling constraint
   if (maxAmount > 0n && config.debtCeiling && BigInt(config.debtCeiling) > 0n) {
-    const badDebtUSD = BigInt(registry.cdpEngine.badDebtUSDST?.find(
-      (b: any) => b.asset.toLowerCase() === body.asset.toLowerCase()
-    )?.value || "0");
-    const assetDebtUSD = (BigInt(globalState?.totalScaledDebt || "0") * currentRateAccumulator) / RAY + badDebtUSD;
+    const assetDebtUSD = (BigInt(globalState?.totalScaledDebt || "0") * currentRateAccumulator) / RAY + getBadDebtUSD(registry, body.asset);
     const debtCeiling = BigInt(config.debtCeiling);
     
     if (assetDebtUSD + maxAmount > debtCeiling) {
@@ -1005,7 +1008,7 @@ export const getAssetDebtInfo = async (
 
   // Calculate current total debt for this asset
   const currentRateAccumulator = BigInt(globalState?.rateAccumulator || RAY);
-  const currentTotalDebt = (BigInt(globalState?.totalScaledDebt || "0") * currentRateAccumulator) / RAY;
+  const currentTotalDebt = (BigInt(globalState?.totalScaledDebt || "0") * currentRateAccumulator) / RAY + getBadDebtUSD(registry, body.asset);
 
   return {
     currentTotalDebt: currentTotalDebt.toString(),
