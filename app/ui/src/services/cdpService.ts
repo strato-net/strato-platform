@@ -5,8 +5,6 @@ import type {
   Vault,
   AssetConfig,
   TransactionResponse,
-  BadDebt,
-  JuniorNote,
 } from "./cdpTypes";
 import type { VaultCandidateAPI } from "../components/cdp/v2/MintService";
 import { apiToVaultCandidate } from "../components/cdp/v2/MintService";
@@ -16,8 +14,6 @@ export type {
   Vault,
   AssetConfig,
   TransactionResponse,
-  BadDebt,
-  JuniorNote,
   VaultCandidate,
 };
 
@@ -264,54 +260,6 @@ export const cdpService = {
   // Get all collateral configurations (admin view)
   async getAllCollateralConfigs(): Promise<AssetConfig[]> {
     const response = await api.get("/cdp/admin/all-configs");
-    return response.data;
-  },
-
-  // Get bad debt for all assets
-  async getBadDebt(): Promise<BadDebt[]> {
-    const response = await api.get("/cdp/bad-debt");
-    return response.data;
-  },
-
-  // Get junior notes for a specific account
-  async getJuniorNotes(account: string): Promise<JuniorNote | null> {
-    const response = await api.get(`/cdp/bad-debt/juniors/${account}`);
-    return response.data;
-  },
-
-  // Open junior note
-  async openJuniorNote(asset: string, amountUSDST: string): Promise<{ 
-    status: string; 
-    hash: string; 
-    burnedUSDST?: string; 
-    capUSDST?: string;
-  }> {
-    const response = await api.post("/cdp/bad-debt/open-junior-note", { 
-      asset, 
-      amountUSDST 
-    });
-    return response.data;
-  },
-
-  // Top up junior note
-  async topUpJuniorNote(amountUSDST: string): Promise<{ 
-    status: string; 
-    hash: string; 
-    burnedUSDST?: string; 
-    capUSDST?: string;
-  }> {
-    const response = await api.post("/cdp/bad-debt/top-up-junior-note", { 
-      amountUSDST 
-    });
-    return response.data;
-  },
-
-  // Claim junior note rewards
-  async claimJuniorNote(): Promise<{ 
-    status: string; 
-    hash: string;
-  }> {
-    const response = await api.post("/cdp/bad-debt/claim-junior-note");
     return response.data;
   },
 
