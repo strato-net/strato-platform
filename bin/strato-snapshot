@@ -1722,7 +1722,8 @@ pg_temp_start() {
   [[ "$pg_image" != "$SNAPSHOT_POSTGRES_IMAGE" ]] && pg_args+=(-c hba_file=/etc/postgresql/pg_hba.conf)
   if [[ "$mode" == "fast" ]]; then
     pg_args+=(-c fsync=off -c synchronous_commit=off -c full_page_writes=off \
-      -c max_wal_size=4GB -c checkpoint_timeout=30min -c maintenance_work_mem=1GB)
+      -c max_wal_size=4GB -c checkpoint_timeout=30min -c maintenance_work_mem=1GB \
+      -c wal_level=minimal -c max_wal_senders=0)
   fi
   # When running as a non-default uid, the official image needs a writable HOME
   # and PGDATA owned by that uid; the bind-mounted data dir is created by
@@ -1846,7 +1847,7 @@ load_databases() {
   else
     info "      Starting a temporary PostgreSQL container that initializes the node's postgres cluster in $data_dir with the node's own password"
   fi
-  info "      (runs as uid:gid $run_user like the node's postgres; durability relaxed for the bulk load: fsync=off, synchronous_commit=off, maintenance_work_mem=1GB)"
+  info "      (runs as uid:gid $run_user like the node's postgres; durability relaxed for the bulk load: fsync=off, synchronous_commit=off, wal_level=minimal, maintenance_work_mem=1GB)"
   # "fast" mode relaxes durability on the throwaway load container for a much
   # faster bulk restore; safe because the data is disposable until restore
   # completes (on failure we just retry the whole restore).
