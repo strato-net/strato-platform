@@ -3,7 +3,6 @@
 // - Accrues stability fee via rateAccumulator (RAY); all debt reads use scaledDebt * rate / RAY
 // - Liquidation with direct seize (no auctions)
 // - Fees: split between FeeCollector and CDPReserve (feeToReserveBps)
-// - Pro-rata juniors: splits USDST from reserve across all active notes proportionally to their remaining caps
 // - UPDATED: Per-asset minCR (minCR). User actions (borrow/withdraw) must keep CR ≥ minCR.
 //            minCR is stored per asset in CollateralConfig and must be ≥ liquidationRatio.
 
@@ -119,7 +118,6 @@ contract record CDPEngine is Ownable {
     );
     event Paused(address indexed asset, bool isPaused);
     event PausedGlobal(bool isPaused);
-    event JuniorParamsSet(uint premiumBps, uint sliceBps);
 
     event VaultUpdated(
         address indexed user,
@@ -795,7 +793,7 @@ contract record CDPEngine is Ownable {
 
 
     // ═══════════════════════════════════════════════════════════════════════════════════════════════════
-    // ═══════════════════════════════════ BAD DEBT & JUNIOR SYSTEM ═══════════════════════════════════════
+    // ════════════════════════════════════════════ BAD DEBT ═════════════════════════════════════════════
     // ═══════════════════════════════════════════════════════════════════════════════════════════════════
 
 
@@ -805,240 +803,24 @@ contract record CDPEngine is Ownable {
     // ─────────────── Bad Debt State ───────────────
 
     mapping(address => uint) public record badDebtUSDST; // 1e18, bad debt (per-asset), non-accruing
-    uint256 public juniorPremiumBps;   // e.g., 1000 = +10% payout premium over principal burned
-
-    // ─── Pro-rata juniors via global index fed by Reserve inflows ───
-    // juniorIndex is RAY (1e27) and means: cumulative USD distributed per 1 USD of outstanding cap.
-    uint256 public juniorIndex;                   // init lazily to 1e27
-    uint256 public totalJuniorOutstandingUSDST;   // sum of all capUSDST
-    uint256 private prevReserveBalance;          // last Reserve balance accounted into index
-
-    struct JuniorNote {
-        address owner;
-        uint256 capUSDST;     // remaining cap in wei (decreases on claims)
-        uint256 entryIndex;   // earning baseline (resets on claims)
-    }
-
-    mapping(address => JuniorNote) public record juniorNotes;
 
 
     // ─────────────── Bad Debt Events ───────────────
 
     event BadDebtRealized(address indexed asset, address indexed borrower, uint amountUSDST);
     event BadDebtRepaid(address indexed asset, uint amountUSDST, uint badDebtRemaining);
-    event JuniorNoteCreated(address indexed owner, uint256 capUSDST);
-    event JuniorNoteClosed(address indexed owner);
-    event JuniorNoteClaimed(address indexed owner, uint256 paidUSDST, uint256 remainingUSDST);
-    /// @notice Emitted whenever new Reserve inflows are indexed into juniorIndex.
-    /// @dev progressWad is the per-sync fraction toward cap (x) in 1e18 (WAD) units.
-    ///      Sum progressWad across a time window (and divide by 1e18) to get S for that window.
-    event JuniorIndexSynced(
-        uint256 deltaUSDST,         // USDST newly observed in Reserve for this sync
-        uint256 outstandingUSDST,   // totalJuniorOutstandingUSDST used for this sync
-        uint256 deltaIndexRay,      // index bump in RAY (1e27)
-        uint256 progressWad,        // x in WAD (1e18): deltaIndexRay / 1e9
-        uint256 newJuniorIndexRay,  // juniorIndex after the bump
-        uint256 timestamp           // block.timestamp at sync
-    );
 
 
-    // ─────────────── Admin Functions ───────────────
+    // ─────────────── Bad Debt Functions ───────────────
 
-    /// @notice Set the premium percentage for junior notes
-    function setJuniorPremium(uint256 newPremiumBps) external onlyOwner {
-        require(newPremiumBps <= 10000, "junior: premium > 100%");
-        juniorPremiumBps = newPremiumBps;
-        emit JuniorParamsSet(newPremiumBps, 0);
-    }
-
-
-    // ─────────────── Bad Debt & Junior Functions ───────────────
-
-    /// @notice Index sync from Reserve inflows (O(1), no loops)
-    /// @dev Emits per-sync progress so off-chain can sum to S over a window.
-    function _syncReserveToIndex() internal {
-        if (juniorIndex == 0) juniorIndex = 1e27;
-
-        address reserveAddr = address(registry.cdpReserve());
-        uint256 reserveBal = _usdst().balanceOf(reserveAddr);
-
-        // Nothing new to index
-        if (reserveBal <= prevReserveBalance) return;
-
-        uint256 deltaUSDST = reserveBal - prevReserveBalance;
-        if (deltaUSDST == 0) {
-            prevReserveBalance = reserveBal; // keep accounting consistent
-            return;
-        }
-
-        uint256 outstanding = totalJuniorOutstandingUSDST;
-
-        // No juniors outstanding: just advance accounting baseline
-        if (outstanding == 0) {
-            prevReserveBalance = reserveBal;
-            return;
-        }
-
-        // Convert USDST inflow into an index bump (RAY scale)
-        uint256 deltaIndex = (deltaUSDST * RAY) / outstanding;  // RAY
-        uint256 newIndex = juniorIndex + deltaIndex;
-
-        // Per-$cap progress fraction x, in WAD (so you can sum to S easily)
-        // x = deltaIndex / RAY  => WAD = deltaIndex / (RAY/WAD)
-        uint256 progressWad = deltaIndex / (RAY / WAD); // == deltaIndex / 1e9
-
-        // State updates
-        juniorIndex = newIndex;
-        prevReserveBalance = reserveBal;
-
-        emit JuniorIndexSynced(
-            deltaUSDST,
-            outstanding,
-            deltaIndex,
-            progressWad,
-            newIndex,
-            block.timestamp
-        );
-    }
-
-    /**
-     * @notice Burns USDST to reduce bad debt for an asset, creating a junior note with premium
-     * @param asset The asset whose bad debt will be reduced.
-     * @param amountUSDST Desired USDST to burn in wei (will be clamped to remaining bad debt).
-     * @return burnedUSDST  The actual USDST burned in wei.
-     * @return capUSDST     The note's payout cap in wei (principal+premium).
-     */
-    function openJuniorNote(address asset, uint256 amountUSDST)
-        external
-        onlyKnownAsset(asset)
-        returns (uint256 burnedUSDST, uint256 capUSDST)
-    {
-        require(amountUSDST > 0, "junior: zero amount");
-
+    /// @notice Burns the caller's USDST against an asset's bad debt, clamped to what remains. Nothing is paid back.
+    function coverBadDebt(address asset, uint256 amountUSDST) external onlyKnownAsset(asset) {
         uint256 bad = badDebtUSDST[asset];
-        require(bad > 0, "junior: no bad debt for asset");
-
-        // Burn and reduce bad debt
-        burnedUSDST = amountUSDST > bad ? bad : amountUSDST;
-        _burnUSDST(msg.sender, burnedUSDST);
-        badDebtUSDST[asset] = bad - burnedUSDST;
-        emit BadDebtRepaid(asset, burnedUSDST, badDebtUSDST[asset]);
-
-        // Cap with premium
-        capUSDST = (burnedUSDST * (10000 + juniorPremiumBps)) / 10000;
-
-        // 1) Pull new Reserve inflows into the index first
-        _syncReserveToIndex();
-        if (juniorIndex == 0) juniorIndex = 1e27;
-
-        // 2) Handle existing note or create new one
-        JuniorNote storage note = juniorNotes[msg.sender];
-        if (note.owner == address(0)) {
-            // Create new note
-            juniorNotes[msg.sender] = JuniorNote(msg.sender, capUSDST, juniorIndex);
-            totalJuniorOutstandingUSDST += capUSDST;
-            emit JuniorNoteCreated(msg.sender, capUSDST);
-        } else {
-            // Merge new contribution with existing note using blended entry index
-            uint256 oldCap = note.capUSDST;
-            uint256 oldEntry = note.entryIndex;
-            uint256 newCap = oldCap + capUSDST;
-
-            // Blended entry = currentIndex - (oldCap/newCap) * (currentIndex - oldEntry)
-            uint256 blendedEntry = juniorIndex;
-            if (juniorIndex > oldEntry) {
-                uint256 indexGrowth = juniorIndex - oldEntry;
-                uint256 adjustment = (oldCap * indexGrowth) / newCap;
-                blendedEntry = juniorIndex - adjustment;
-            }
-
-            note.capUSDST = newCap;
-            note.entryIndex = blendedEntry;
-            totalJuniorOutstandingUSDST += capUSDST;
-
-            emit JuniorNoteCreated(msg.sender, newCap);
-        }
-    }
-
-    /// @notice Calculate entitlement for a note at given index
-    function _entitlement(JuniorNote storage note, uint256 idx) internal view returns (uint256) {
-        if (note.owner == address(0)) return 0;
-        if (note.capUSDST == 0) return 0;
-        if (idx == 0) idx = 1e27;
-
-        uint256 last = note.entryIndex;
-        if (idx <= last) return 0;
-
-        // Simple: remaining cap earns from its entry point
-        uint256 ent = (note.capUSDST * (idx - last)) / 1e27;  // RAY → USDST wei
-        if (ent > note.capUSDST) ent = note.capUSDST;  // Cap at remaining cap
-        return ent;
-    }
-
-
-    /// @notice View function to show what's claimable for an owner
-    function claimable(address owner) public view returns (uint256) {
-        JuniorNote storage note = juniorNotes[owner];
-
-        // Calculate effective index including unaccounted reserve inflows
-        uint256 effectiveIndex = juniorIndex == 0 ? 1e27 : juniorIndex;
-        address reserveAddr = address(registry.cdpReserve());
-        uint256 reserveBalance = _usdst().balanceOf(reserveAddr);
-
-        if (reserveBalance > prevReserveBalance && totalJuniorOutstandingUSDST > 0) {
-            uint256 newInflows = reserveBalance - prevReserveBalance;
-            uint256 indexBump = (newInflows * 1e27) / totalJuniorOutstandingUSDST;
-            effectiveIndex += indexBump;
-        }
-
-        return _entitlement(note, effectiveIndex);
-    }
-
-    function claimJunior() external {
-        require(!globalPaused, "CDPEngine: global pause");
-        _syncReserveToIndex();
-        JuniorNote storage note = juniorNotes[msg.sender];
-        require(note.owner != address(0), "junior: no note");
-
-        uint256 currentIndex = juniorIndex;
-        uint256 currentCap = note.capUSDST;
-
-        uint256 entitlement = _entitlement(note, currentIndex);
-        require(entitlement > 0, "junior: nothing to claim");
-
-        address reserveAddr = address(registry.cdpReserve());
-        uint256 reserveBalance = _usdst().balanceOf(reserveAddr);
-        require(reserveBalance > 0, "junior: reserve empty");
-
-        uint256 payAmount = entitlement <= reserveBalance ? entitlement : reserveBalance;
-        uint256 unpaidAmount = entitlement - payAmount;
-        uint256 newCap = currentCap - payAmount;
-
-        // --- Effects (before interaction) ---
-        if (newCap == 0) {
-            totalJuniorOutstandingUSDST -= payAmount;
-            prevReserveBalance -= payAmount;
-            delete juniorNotes[msg.sender].owner;
-            delete juniorNotes[msg.sender].capUSDST;
-            delete juniorNotes[msg.sender].entryIndex;
-            emit JuniorNoteClaimed(msg.sender, payAmount, 0);
-            emit JuniorNoteClosed(msg.sender);
-        } else {
-            // Adjust entry index to preserve unpaid entitlement
-            uint256 indexAdjustment = (unpaidAmount == 0) ? 0 : (unpaidAmount * 1e27) / newCap;
-            uint256 newEntryIndex = currentIndex - indexAdjustment;
-
-            note.capUSDST = newCap;
-            note.entryIndex = newEntryIndex;
-
-            totalJuniorOutstandingUSDST -= payAmount;
-            prevReserveBalance -= payAmount;
-
-            emit JuniorNoteClaimed(msg.sender, payAmount, newCap);
-        }
-
-        // --- Interaction (after state updates) ---
-        CDPReserve(address(registry.cdpReserve())).transferTo(msg.sender, payAmount);
+        uint256 burned = amountUSDST < bad ? amountUSDST : bad;
+        require(burned > 0, "CDPEngine: nothing to cover");
+        _burnUSDST(msg.sender, burned);
+        badDebtUSDST[asset] = bad - burned;
+        emit BadDebtRepaid(asset, burned, badDebtUSDST[asset]);
     }
 
 
