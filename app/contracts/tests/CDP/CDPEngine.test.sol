@@ -148,6 +148,22 @@ contract Describe_CDPEngine {
         // CRITICAL: Set price for collateral token in the price oracle
         // Without this, CDPEngine will fail with "Price not available"
         m.adminRegistry().castVoteOnIssue(address(priceOracle), "setAssetPrice", collateralTokenAddress, 5e18); // $5.00 per token (18 decimals)
+
+        _setPriceMaxAge(0);
+    }
+
+    function _setPriceMaxAge(uint maxAge) internal {
+        m.adminRegistry().castVoteOnIssue(address(cdpEngine), "setPriceMaxAge", maxAge);
+    }
+
+    function _setCollateralPrice(uint price) internal {
+        m.adminRegistry().castVoteOnIssue(address(priceOracle), "setAssetPrice", collateralTokenAddress, price);
+    }
+
+    function _errorOf(User u, string f, variadic args) internal returns (string) {
+        string err;
+        try u.do(address(cdpEngine), f, args) { } catch Error(string e) { err = e; }
+        return err;
     }
 
     // ============ BASIC SETUP TESTS ============
@@ -172,17 +188,11 @@ contract Describe_CDPEngine {
         require(cdpEngine.WAD() == WAD, "WAD should be 1e18");
         require(cdpEngine.RAY() == RAY, "RAY should be 1e27");
 
-        // Test price max age configuration
-        // uint initialPriceMaxAge = cdpEngine.priceMaxAge();
-        // uint newPriceMaxAge = 1800; // 30 minutes in seconds
-
-        // Test setter function
-        // cdpEngine.setPriceMaxAge(newPriceMaxAge);
-        // require(cdpEngine.priceMaxAge() == newPriceMaxAge, "Price max age not updated");
-
-        // Test that price max age is updated
-        // cdpEngine.setPriceMaxAge(1200);
-        // require(cdpEngine.priceMaxAge() == 1200, "Price max age not updated");
+        require(cdpEngine.priceMaxAge() == 0, "Price max age should start off");
+        _setPriceMaxAge(1800);
+        require(cdpEngine.priceMaxAge() == 1800, "Price max age not updated");
+        _setPriceMaxAge(1200);
+        require(cdpEngine.priceMaxAge() == 1200, "Price max age not updated");
     }
 
     function it_cdp_engine_can_configure_collateral_asset() {
@@ -2516,30 +2526,92 @@ contract Describe_CDPEngine {
         require(totalScaledBefore4 - totalScaledAfter4 == expectedScaledDelta4, "Multi ugly step4: total scaled delta mismatch");
     }
 
-    // function it_cdp_engine_reverts_mint_with_stale_prices() {
-    //     // Set up collateral
-    //     uint256 collateralAmount = 1000e18;
-    //     require(
-    //         ERC20(collateralTokenAddress).approve(address(cdpVault), collateralAmount),
-    //         "Collateral approval failed"
-    //     );
-    //     cdpEngine.deposit(collateralTokenAddress, collateralAmount);
+    // ============ STALE PRICE TESTS ============
 
-    //     // Set initial price
-    //     priceOracle.setAssetPrice(collateralTokenAddress, 5e18);
+    function it_cdp_engine_allows_old_prices_when_price_max_age_is_off() {
+        userB.do(collateralTokenAddress, "approve", address(cdpVault), 1000e18);
+        userB.do(address(cdpEngine), "deposit", collateralTokenAddress, 1000e18);
+        fastForward(1500);
 
-    //     // Advance time beyond the staleness threshold (25 minutes > 20 minutes)
-    //     fastForward(1500); // 25 minutes
+        userB.do(address(cdpEngine), "mint", collateralTokenAddress, 100e18);
+        (, uint scaledDebt) = cdpEngine.vaults(address(userB), collateralTokenAddress);
+        require(scaledDebt > 0, "Mint should succeed with the check off");
+    }
 
-    //     // Try to mint without updating prices - should fail due to stale price
-    //     bool reverted = false;
-    //     try cdpEngine.mint(collateralTokenAddress, 100e18) {
-    //         // Should not reach here
-    //     } catch {
-    //         reverted = true;
-    //     }
-    //     require(reverted, "Mint should revert with stale prices");
-    // }
+    function it_cdp_engine_accepts_a_price_exactly_price_max_age_old() {
+        userB.do(collateralTokenAddress, "approve", address(cdpVault), 1000e18);
+        userB.do(address(cdpEngine), "deposit", collateralTokenAddress, 1000e18);
+        _setPriceMaxAge(1200);
+        _setCollateralPrice(5e18);
+
+        fastForward(1200);
+        userB.do(address(cdpEngine), "mint", collateralTokenAddress, 100e18);
+
+        fastForward(1);
+        require(_errorOf(userB, "mint", collateralTokenAddress, 1e18) == "CDPEngine: stale price", "mint should reject a price one second past the limit");
+    }
+
+    function it_cdp_engine_blocks_borrowing_on_a_stale_price_until_a_fresh_one() {
+        userB.do(collateralTokenAddress, "approve", address(cdpVault), 1000e18);
+        userB.do(address(cdpEngine), "deposit", collateralTokenAddress, 1000e18);
+        _setPriceMaxAge(1200);
+        fastForward(1201);
+
+        require(_errorOf(userB, "mint", collateralTokenAddress, 100e18) == "CDPEngine: stale price", "mint should reject a stale price");
+        require(_errorOf(userB, "mintMax", collateralTokenAddress) == "CDPEngine: stale price", "mintMax should reject a stale price");
+
+        _setCollateralPrice(5e18);
+        userB.do(address(cdpEngine), "mint", collateralTokenAddress, 100e18);
+    }
+
+    function it_cdp_engine_blocks_withdrawing_from_a_vault_with_debt_on_a_stale_price() {
+        userB.do(collateralTokenAddress, "approve", address(cdpVault), 1000e18);
+        userB.do(address(cdpEngine), "deposit", collateralTokenAddress, 1000e18);
+        userB.do(address(cdpEngine), "mint", collateralTokenAddress, 100e18);
+        _setPriceMaxAge(1200);
+        fastForward(1201);
+
+        require(_errorOf(userB, "withdraw", collateralTokenAddress, 1e18) == "CDPEngine: stale price", "withdraw should reject a stale price");
+        require(_errorOf(userB, "withdrawMax", collateralTokenAddress) == "CDPEngine: stale price", "withdrawMax should reject a stale price");
+    }
+
+    function it_cdp_engine_allows_deposit_repay_and_debt_free_withdraw_on_a_stale_price() {
+        userB.do(collateralTokenAddress, "approve", address(cdpVault), 1500e18);
+        userB.do(address(cdpEngine), "deposit", collateralTokenAddress, 1000e18);
+        userB.do(address(cdpEngine), "mint", collateralTokenAddress, 100e18);
+        _setPriceMaxAge(1200);
+        fastForward(1201);
+
+        userB.do(address(cdpEngine), "deposit", collateralTokenAddress, 500e18);
+        userB.do(address(cdpEngine), "repay", collateralTokenAddress, 10e18);
+        userB.do(address(cdpEngine), "repayAll", collateralTokenAddress);
+        userB.do(address(cdpEngine), "withdraw", collateralTokenAddress, 1e18);
+        userB.do(address(cdpEngine), "withdrawMax", collateralTokenAddress);
+
+        (uint collateral, uint scaledDebt) = cdpEngine.vaults(address(userB), collateralTokenAddress);
+        require(collateral == 0 && scaledDebt == 0, "Vault should be repaid and emptied on a stale price");
+    }
+
+    function it_cdp_engine_blocks_liquidation_on_a_stale_price_until_a_fresh_one() {
+        userB.do(collateralTokenAddress, "approve", address(cdpVault), 2000e18);
+        userB.do(address(cdpEngine), "deposit", collateralTokenAddress, 2000e18);
+        userB.do(address(cdpEngine), "mint", collateralTokenAddress, 5000e18);
+        uint256 crashedPrice = 5e18 * 7 / 10;
+        _setCollateralPrice(crashedPrice);
+        _setPriceMaxAge(1200);
+        fastForward(1201);
+
+        require(
+            _errorOf(userA, "liquidate", collateralTokenAddress, address(userB), 1000e18) == "CDPEngine: stale price",
+            "liquidate should reject a stale price"
+        );
+
+        _setCollateralPrice(crashedPrice);
+        (, uint debtBefore) = cdpEngine.vaults(address(userB), collateralTokenAddress);
+        userA.do(address(cdpEngine), "liquidate", collateralTokenAddress, address(userB), 1000e18);
+        (, uint debtAfter) = cdpEngine.vaults(address(userB), collateralTokenAddress);
+        require(debtAfter < debtBefore, "Liquidation should go through on a fresh price");
+    }
 
     // ============ MIN COLLATERAL RATIO TESTS ============
 
