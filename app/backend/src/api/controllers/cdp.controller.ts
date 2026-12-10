@@ -25,7 +25,6 @@ import {
   setAssetSupported,
   getGlobalPaused,
   getAllCollateralConfigs,
-  getBadDebt,
   getCDPStats,
   getInterestAccrued,
   getVaultCandidates,
@@ -413,20 +412,6 @@ class CDPController {
     try {
       const { accessToken } = req;
       const result = await getAllCollateralAssets(accessToken);
-      res.status(RestStatus.OK).json(result);
-    } catch (error) {
-      next(error);
-    }
-  }
-
-  static async getBadDebt(
-    req: Request,
-    res: Response,
-    next: NextFunction
-  ): Promise<void> {
-    try {
-      const { accessToken, address: userAddress } = req;
-      const result = await getBadDebt(accessToken, userAddress as string);
       res.status(RestStatus.OK).json(result);
     } catch (error) {
       next(error);

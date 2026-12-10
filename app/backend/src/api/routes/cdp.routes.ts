@@ -727,25 +727,6 @@ router.get("/admin/all-configs", authHandler.authorizeRequest(), CDPController.g
 
 /**
  * @openapi
- * /cdp/bad-debt:
- *   get:
- *     summary: Retrieve bad-debt balances per asset
- *     tags: [CDP]
- *     responses:
- *       200:
- *         description: Bad-debt entries
- *         content:
- *           application/json:
- *             schema:
- *               type: array
- *               items:
- *                 type: object
- *                 additionalProperties: true
- */
-router.get("/bad-debt", authHandler.authorizeRequest(), CDPController.getBadDebt);
-
-/**
- * @openapi
  * /cdp/stats:
  *   get:
  *     summary: Get aggregated CDP statistics by asset

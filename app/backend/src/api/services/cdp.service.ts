@@ -345,11 +345,6 @@ export interface RefinedVaultCandidate {
   debtFloor: string;              // Minimum debt per vault as string (USDST, 18 decimals)
   debtCeiling: string;            // Maximum global debt as string (USDST, 18 decimals)
 }
-interface BadDebt {
-  asset: string;
-  badDebt: string;
-  symbol?: string; // Token symbol (e.g., "WBTC", "ETH")
-}
 
 export const getVaults = async (
   accessToken: string,
@@ -1642,100 +1637,6 @@ export const getAllCollateralConfigs = async (
 ): Promise<AssetConfig[]> => {
   // Return all collateral assets (regardless of support status) for admin view
   return getAllCollateralAssets(accessToken);
-};
-
-export const getBadDebt = async (
-  accessToken: string,
-  userAddress: string
-): Promise<BadDebt[]> => {
-  const registry = await getCDPRegistry(accessToken, userAddress);
-  
-  if (!registry?.cdpEngine) {
-    throw new Error("CDP Engine not found");
-  }
-
-  try {
-    // Get the specific CDPEngine address from registry
-    const cdpEngineAddress = registry.cdpEngine.address || registry.cdpEngine;
-    
-    // Query the badDebt mapping from the CDP Engine contract
-    // Use ::text to force Cirrus to return large numbers as strings instead of scientific notation
-    const { data } = await cirrus.get(
-      accessToken,
-      `/${CDPEngine}-badDebtUSDST`,
-      {
-        params: {
-          select: "key,value::text",
-          address: `eq.${cdpEngineAddress}`
-        }
-      }
-    );
-
-
-    if (!data || data.length === 0) {
-      return [];
-    }
-
-    // Filter out zero bad debt entries
-    const nonZeroBadDebtEntries = data.filter((entry: any) => entry.value && entry.value !== "0");
-    
-    if (nonZeroBadDebtEntries.length === 0) {
-      return [];
-    }
-
-
-    // Fetch token symbols for each asset with bad debt
-    const badDebtEntries: BadDebt[] = [];
-    
-    for (const entry of nonZeroBadDebtEntries) {
-      const assetAddress = entry.key;
-      const badDebtAmount = entry.value;
-      
-      try {
-        
-        // Query the token contract's symbol
-        const symbolResponse = await cirrus.get(
-          accessToken,
-          `/BlockApps-Token`,
-          {
-            params: {
-              select: "_symbol",
-              address: `eq.${assetAddress}`
-            }
-          }
-        );
-
-        let symbol = "UNKNOWN";
-        if (symbolResponse.data && symbolResponse.data.length > 0 && symbolResponse.data[0]._symbol) {
-          symbol = symbolResponse.data[0]._symbol;
-        }
-
-        badDebtEntries.push({
-          asset: assetAddress,
-          badDebt: badDebtAmount,
-          symbol: symbol
-        });
-
-      } catch (error: any) {
-        console.error(`Error fetching symbol for asset ${assetAddress}:`, error.message);
-        
-        // Still include the entry without symbol
-        badDebtEntries.push({
-          asset: assetAddress,
-          badDebt: badDebtAmount,
-          symbol: "UNKNOWN"
-        });
-      }
-    }
-
-    return badDebtEntries;
-  } catch (error: any) {
-    console.error("Error fetching bad debt from Cirrus:", {
-      error: error.response?.data || error.message,
-      cdpEngine: registry.cdpEngine?.address
-    });
-    throw new Error("Failed to fetch bad debt data from blockchain");
-  }
 };
 
 // CDP Stats interface for aggregated data
