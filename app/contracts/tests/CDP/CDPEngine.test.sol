@@ -1070,13 +1070,13 @@ contract Describe_CDPEngine {
             "UserB should have ZERO collateral remaining after severe liquidation"
         );
 
-        // Verify UserA received all the seized collateral
-        uint256 totalCollateralSeized = userBCollateralBefore; // All of it
+        // UserA receives collateral for the debt burned; leftover dust goes to the fee collector
         uint256 userACollateralReceived = userACollateralAfter - userACollateralBefore;
+        uint256 collectorCollateral = ERC20(collateralTokenAddress).balanceOf(address(cdpRegistry.feeCollector()));
 
         require(
-            userACollateralReceived == totalCollateralSeized,
-            "UserA should receive all seized collateral"
+            userACollateralReceived + collectorCollateral == userBCollateralBefore,
+            "Seized collateral should go to UserA and the fee collector"
         );
 
 
