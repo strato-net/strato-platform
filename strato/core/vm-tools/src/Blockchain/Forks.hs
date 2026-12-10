@@ -34,6 +34,7 @@ module Blockchain.Forks
     isCaughtFailureForkActive,
     isMemoryReferenceForkActive,
     isCopyRulesForkActive,
+    isArgumentTypeForkActive,
     argReferenceForkBlock,
     isArgReferenceForkActive,
     codelessImportForkBlock,
@@ -331,6 +332,24 @@ copyRulesForkBlock net
 isCopyRulesForkActive :: Integer -> Bool
 isCopyRulesForkActive blockNum =
   blockNum >= copyRulesForkBlock (Conf.networkID $ networkConfig ethConf)
+
+-- | An argument keeps its type. An address given for a number used to be read
+-- as the number its bytes spell, and the fields of a struct were taken as
+-- given. Upquark holds calls that rely on this: up to block 192442 from a
+-- client that quoted its numbers, which the argument parser then read as
+-- addresses, and up to block 830005 from Rewards admin calls that gave an enum
+-- inside a struct as a number. Helium holds the same two kinds, the last at
+-- block 855957.
+argumentTypeForkBlock :: Integer -> Integer
+argumentTypeForkBlock net
+  | net == heliumNetworkID = 860000
+  | net == upquarkNetworkID = 850000
+  | net == forktestNetworkID = forktestForkBlock
+  | otherwise = 0
+
+isArgumentTypeForkActive :: Integer -> Bool
+isArgumentTypeForkActive blockNum =
+  blockNum >= argumentTypeForkBlock (Conf.networkID $ networkConfig ethConf)
 
 -- | A storage reference handed to another contract is read from the caller's
 -- storage at the call. References nested in a variadic argument, and

@@ -33,6 +33,9 @@ module Blockchain.SolidVM.SetGet
     getBytesVal,
     deleteVar,
     isReferenceType,
+    Layout (..),
+    layout,
+    enumMembers,
     declaredType,
     fromStorage,
     toMemory,
@@ -263,6 +266,15 @@ layout cc contract = \case
     | Just defs <- M.lookup name (contract ^. CC.structs) <|> M.lookup name (cc ^. CC.flStructs) ->
         Fields contract [(field, CC.fieldTypeType fieldType) | (field, fieldType, _) <- defs]
   _ -> Single
+
+-- | The members of an enum, when the type names one.
+enumMembers :: CC.CodeCollection -> CC.Contract -> SVMType.Type -> Maybe [SolidString]
+enumMembers cc contract = \case
+  SVMType.UnknownLabel name
+    | prefix : names <- T.splitOn "." name, not (null names), Just owner <- M.lookup prefix (cc ^. CC.contracts) ->
+        enumMembers cc owner (SVMType.UnknownLabel $ T.intercalate "." names)
+    | otherwise -> fst <$> (M.lookup name (contract ^. CC.enums) <|> M.lookup name (cc ^. CC.flEnums))
+  _ -> Nothing
 
 -- | Whether a value of the type lives in storage as a place holding its
 -- parts, and in memory as an object that names can share: an array, a struct

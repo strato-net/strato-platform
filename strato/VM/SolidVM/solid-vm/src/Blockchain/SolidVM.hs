@@ -37,7 +37,7 @@ import qualified Blockchain.Data.BlockHeader as BlockHeader
 import Blockchain.Data.VmTrace
 import Blockchain.Data.ExecResults
 import qualified Control.Monad.Composable.StateDB as MP
-import Blockchain.Forks (isEmitArgForkActive)
+import Blockchain.Forks (isArgumentTypeForkActive, isEmitArgForkActive)
 import Blockchain.SolidVM.Builtins.ABI.Values.Metered (abiDecode)
 import qualified Blockchain.SolidVM.Builtins as Builtins
 import qualified Blockchain.SolidVM.Builtins.Casts as Casts
@@ -3642,7 +3642,12 @@ validateFunctionArguments cc contract' func argVals = mapM_ chargeInnerAggregate
         Just (xs, (_, x)) | CC.indexedTypeType x == SVMType.Variadic -> argValsLength >= length xs
         _ -> False
     marshalValue :: MonadSM m => (SVMType.Type, Value) -> m (Maybe Value)
-    marshalValue (t, v) =
+    marshalValue pair = do
+      blockNumber <- BlockHeader.number . Env.blockHeader <$> getEnv
+      if isArgumentTypeForkActive blockNumber then marshalIn contract' pair else marshalBeforeArgumentTypes pair
+    -- The check as it stood before the argument type fork.
+    marshalBeforeArgumentTypes :: MonadSM m => (SVMType.Type, Value) -> m (Maybe Value)
+    marshalBeforeArgumentTypes (t, v) =
       -- These cases might not be all inclusive of all valid combinations.
       case (v, t) of
         (SIntegral i, SVMType.Int _ _) -> pure . Just $ SInteger i
@@ -3668,17 +3673,68 @@ validateFunctionArguments cc contract' func argVals = mapM_ chargeInnerAggregate
         (SContract r x, SVMType.UnknownLabel u) -> pure . bool Nothing (Just $ SContract r x) $ r == u
         (SArray _ vs, SVMType.Array y ml) ->
           if (Just $ V.length vs) `SVMType.maybeEq` (fromIntegral <$> ml)
-            then fmap (SArray y) . sequence <$> traverse (fmap (fmap Constant) . marshalValue . (y,) <=< getVar) vs
+            then fmap (SArray y) . sequence <$> traverse (fmap (fmap Constant) . marshalBeforeArgumentTypes . (y,) <=< getVar) vs
             else pure Nothing
         (SArray _ vs, SVMType.Variadic) -> Just . SVariadic . V.toList <$> traverse getVar vs
         (SVariadic x, SVMType.Variadic) -> pure . Just $ SVariadic x
         (SVariadic vs, SVMType.Array y ml) ->
           if (Just $ length vs) `SVMType.maybeEq` (fromIntegral <$> ml)
-            then fmap (SArray y . V.fromList . map Constant) . sequence <$> traverse (marshalValue . (y,)) vs
+            then fmap (SArray y . V.fromList . map Constant) . sequence <$> traverse (marshalBeforeArgumentTypes . (y,)) vs
             else pure Nothing
         (r@(SReference _), _) -> pure $ Just r
         (SNULL, t') -> Just <$> createDefaultValueWith (decrementGas 1) cc contract' t'
         _ -> pure Nothing
+    -- The argument as a value of the declared type, or nothing when it cannot
+    -- be one. A value keeps its type. A number is all a caller has for an
+    -- address, an enum or a contract, so it is read as the one declared. The
+    -- names in the type are resolved in the given contract.
+    marshalIn :: MonadSM m => CC.Contract -> (SVMType.Type, Value) -> m (Maybe Value)
+    marshalIn owner (t, v) =
+      case (v, t) of
+        (SReference _, _) -> pure $ Just v
+        (SNULL, _) -> Just <$> createDefaultValueWith (decrementGas 1) cc owner t
+        (SIntegral i, SVMType.Int _ _) -> pure . Just $ SInteger i
+        (SIntegral i, SVMType.Address b) -> pure $ addressOf b i
+        (SIntegral i, SVMType.Decimal) -> pure . Just . SDecimal $ fromInteger i
+        (SDecimal d, SVMType.Decimal) -> pure . Just $ SDecimal d
+        (SString s, SVMType.String _) -> pure . Just $ SString s
+        (SString s, SVMType.Bytes _ _) -> pure . Just $ SBytes $ DT.encodeUtf8 $ T.pack s
+        (SBytes bs, SVMType.Bytes _ _) -> pure . Just $ SBytes bs
+        (SBool b, SVMType.Bool) -> pure . Just $ SBool b
+        (SAddress a _, SVMType.Address b) -> pure . Just $ SAddress a b
+        (SMap {}, SVMType.Mapping {}) -> pure $ Just v
+        (SArray _ vs, SVMType.Array y ml) ->
+          if (Just $ V.length vs) `SVMType.maybeEq` (fromIntegral <$> ml)
+            then fmap (SArray y) . sequence <$> traverse (fmap (fmap Constant) . marshalIn owner . (y,) <=< getVar) vs
+            else pure Nothing
+        (SArray _ vs, SVMType.Variadic) -> Just . SVariadic . V.toList <$> traverse getVar vs
+        (SVariadic x, SVMType.Variadic) -> pure . Just $ SVariadic x
+        (SVariadic vs, SVMType.Array y ml) ->
+          if (Just $ length vs) `SVMType.maybeEq` (fromIntegral <$> ml)
+            then fmap (SArray y . V.fromList . map Constant) . sequence <$> traverse (marshalIn owner . (y,)) vs
+            else pure Nothing
+        (_, SVMType.UnknownLabel u)
+          | Just members <- enumMembers cc owner t -> pure $ case v of
+              SEnumVal r _ _ | r == u -> Just v
+              SIntegral i | i >= 0, member : _ <- drop (fromInteger i) members -> Just $ SEnumVal u member (fromInteger i)
+              _ -> Nothing
+          | Fields fieldOwner fields <- layout cc owner t -> case v of
+              -- A struct written without a name is one of the declared type.
+              SStruct r held | r == stringToLabel "" || r == u, M.keys held == sort (map fst fields) ->
+                fmap (SStruct u . M.fromList) . sequence <$> for fields (\(field, fieldType) ->
+                  -- A variadic field holds any values, kept as the array given.
+                  if fieldType == SVMType.Variadic
+                    then pure $ Just (field, held M.! field)
+                    else fmap ((field,) . Constant) <$> (marshalIn fieldOwner . (fieldType,) =<< getVar (held M.! field)))
+              _ -> pure Nothing
+          | otherwise -> pure $ case v of
+              SContract r _ | r == u -> Just v
+              SIntegral i -> addressOf False i
+              _ -> Nothing
+        _ -> pure Nothing
+    addressOf payable i
+      | i >= 0 && i < 2 ^ (160 :: Int) = Just $ SAddress (fromInteger i) payable
+      | otherwise = Nothing
     mapArgValues :: MonadSM m => CC.FuncF a -> m (Maybe [(SVMType.Type, Value)])
     mapArgValues theFunc =
         let go [(_, CC.IndexedType _ SVMType.Variadic _)] [SVariadic args] = pure $ Just [(SVMType.Variadic, SVariadic args)]
