@@ -334,10 +334,10 @@ contract Describe_Adv_Credit_CDP {
 
     // ═════════════════════════════════════════════════════════════════════════
     // ITEM 1c — THE CLOSE FACTOR. Governance's dial says "at most 50% of a vault per
-    // liquidation". It is applied per CALL, and liquidate() is loopable. Below CR 1.1
-    // each liquidation makes the vault MORE unhealthy, so the loop never stops.
+    // liquidation". Below CR 1.1 the collateral no longer covers debt + penalty, so the
+    // engine lifts the cap: ONE call clears the vault and the loop has nothing left to do.
     // ═════════════════════════════════════════════════════════════════════════
-    function it_ba_close_factor_is_bypassed_by_looping_in_one_transaction() public {
+    function it_ba_underwater_vault_is_cleared_by_one_call_with_the_close_factor_lifted() public {
         Vault_ v = new Vault_();
         v.init(address(cdp));
         admin.castVoteOnIssue(COLL, "mint", address(v), 40000e18);
@@ -352,9 +352,11 @@ contract Describe_Adv_Credit_CDP {
         (uint col0, uint sd0) = cdp.vaults(address(v), COLL);
         uint debt0 = (sd0 * RAY) / RAY;
         uint closeFactorCap = (debt0 * CF) / 10000;
+        uint coverageCap = ((col0 * 39e18) / WAD * 10000) / (10000 + PEN);
         uint badBefore = cdp.badDebtUSDST(COLL);
         uint resBefore = usdstT.balanceOf(address(reserve));
         uint feeBefore = usdstT.balanceOf(address(m.feeCollector()));
+        uint feeCollBefore = collT.balanceOf(address(m.feeCollector()));
 
         admin.castVoteOnIssue(USDST, "mint", address(desk), 5000000e18);
 
@@ -366,8 +368,11 @@ contract Describe_Adv_Credit_CDP {
 
         (uint col1, uint sd1) = cdp.vaults(address(v), COLL);
         uint badAfter = cdp.badDebtUSDST(COLL);
+        uint feeCollGain = collT.balanceOf(address(m.feeCollector())) - feeCollBefore;
+        uint paidFor = ((ll.totalRepaid() + (ll.totalRepaid() * PEN) / 10000) * WAD) / 39e18;
 
         log("1c/2 closeFactor cap for ONE call   : " + string(closeFactorCap));
+        log("1c/2 coverage cap (collateral/1.10) : " + string(coverageCap));
         log("1c/2 liquidate() rounds in ONE tx   : " + string(ll.rounds()));
         log("1c/2 total debt repaid across loop  : " + string(ll.totalRepaid()));
         log("1c/2 total collateral seized (wei)  : " + string(ll.totalSeized()));
@@ -377,14 +382,16 @@ contract Describe_Adv_Credit_CDP {
         log("1c/2 badDebtUSDST created           : " + string(badAfter - badBefore));
         log("1c/2 CDPReserve delta               : " + string(usdstT.balanceOf(address(reserve)) - resBefore));
         log("1c/2 FeeCollector delta             : " + string(usdstT.balanceOf(address(m.feeCollector())) - feeBefore));
+        log("1c/2 FeeCollector COLL gain (wei)   : " + string(feeCollGain));
 
-        require(ll.rounds() > 1, "DEMONSTRATED: closeFactor is per-call, the loop ran more than once");
-        require(ll.totalRepaid() > closeFactorCap,
-            "DEMONSTRATED: one transaction extinguished MORE than the closeFactor cap");
-        require(ll.totalSeized() == col0, "DEMONSTRATED: 100% of the collateral taken despite a 50% close factor");
-        require(col1 == 0, "vault stripped");
+        require(ll.rounds() == 1, "DEMONSTRATED: one liquidate() call cleared the vault, the loop had no second round");
+        require(coverageCap > closeFactorCap && ll.totalRepaid() == coverageCap,
+            "DEMONSTRATED: close factor lifted - the call repaid all the collateral covers, MORE than the closeFactor cap");
+        require(col1 == 0 && sd1 == 0, "vault left with no collateral and no debt");
+        require(ll.totalSeized() == paidFor, "DEMONSTRATED: liquidator seized only what the burned debt + penalty buys");
+        require(ll.totalSeized() + feeCollGain == col0, "collateral conserved: the leftover dust went to the FeeCollector");
         require(ll.usdstProfit() > 0, "liquidator profited with zero starting capital");
-        require(badAfter > badBefore, "DEMONSTRATED: residual became protocol bad debt");
+        require(badAfter - badBefore == debt0 - ll.totalRepaid(), "DEMONSTRATED: residual became protocol bad debt");
 
         _price(100e18);
     }
