@@ -20,6 +20,8 @@ import "../Lending/PriceOracle.sol";
 /// - preserve NAV accounting while preventing donations from earning retroactive accrual
 contract record YieldVault is ERC4626, Ownable, Pausable {
     uint256 public constant MAX_PER_SECOND_SAVINGS_RATE = 1000000021979553151239153027;
+    uint256 public constant MINIMUM_LIQUIDITY = 1000;
+    address public constant DEAD_SHARES_ADDRESS = address(0x000000000000000000000000000000000000dEaD);
 
     struct WithdrawalRequest {
         uint256 shares;
@@ -174,6 +176,23 @@ contract record YieldVault is ERC4626, Ownable, Pausable {
         if (supply == 0) return shares;
         if (assetsBase == 0) return 0;
         return _mulDiv(shares, assetsBase, supply, roundUp);
+    }
+
+    /// @dev The first deposit locks MINIMUM_LIQUIDITY shares at DEAD_SHARES_ADDRESS, so supply is
+    ///      never small enough for a donated balance to round a later depositor's shares away.
+    function previewDeposit(uint256 assets) public view override returns (uint256) {
+        if (activeSupply() > 0) return _convertToShares(assets, false);
+        return assets > MINIMUM_LIQUIDITY ? assets - MINIMUM_LIQUIDITY : 0;
+    }
+
+    function previewMint(uint256 shares) public view override returns (uint256) {
+        if (activeSupply() > 0) return _convertToAssets(shares, true);
+        return shares == 0 ? 0 : shares + MINIMUM_LIQUIDITY;
+    }
+
+    function _deposit(address caller, address receiver, uint256 assets, uint256 shares) internal override {
+        if (activeSupply() == 0) _mint(DEAD_SHARES_ADDRESS, MINIMUM_LIQUIDITY);
+        super._deposit(caller, receiver, assets, shares);
     }
 
     function maxDeposit(address receiver) public view override returns (uint256) {
