@@ -1082,6 +1082,46 @@ contract Describe_CDPEngine {
 
     }
 
+    function it_cdp_engine_debt_ceiling_counts_bad_debt() {
+        m.adminRegistry().castVoteOnIssue(address(cdpEngine), "setCollateralAssetParams",
+            collateralTokenAddress,
+            LIQUIDATION_RATIO,
+            160e16,
+            LIQUIDATION_PENALTY_BPS,
+            CLOSE_FACTOR_BPS,
+            STABILITY_FEE_RATE,
+            DEBT_FLOOR,
+            10000e18,
+            false
+        );
+
+        userB.do(collateralTokenAddress, "approve", address(cdpVault), 2000e18);
+        userB.do(address(cdpEngine), "deposit", collateralTokenAddress, 2000e18);
+        userB.do(address(cdpEngine), "mint", collateralTokenAddress, 6000e18);
+        m.adminRegistry().castVoteOnIssue(address(priceOracle), "setAssetPrice", collateralTokenAddress, 1e18);
+        userA.do(address(cdpEngine), "liquidate", collateralTokenAddress, address(userB), 6000e18);
+
+        uint256 badDebt = cdpEngine.badDebtUSDST(collateralTokenAddress);
+        (, , uint256 totalScaledDebt) = cdpEngine.collateralGlobalStates(collateralTokenAddress);
+        require(badDebt > 4000e18 && totalScaledDebt == 0, "Liquidation should move all debt to bad debt");
+
+        m.adminRegistry().castVoteOnIssue(address(priceOracle), "setAssetPrice", collateralTokenAddress, 5e18);
+        userA.do(collateralTokenAddress, "approve", address(cdpVault), 4000e18);
+        userA.do(address(cdpEngine), "deposit", collateralTokenAddress, 2000e18);
+
+        string err;
+        try userA.do(address(cdpEngine), "mintMax", collateralTokenAddress) { } catch Error(string e) { err = e; }
+        require(err == "CDPEngine: debt ceiling exceeded", "mintMax should count bad debt against the ceiling");
+
+        userA.do(address(cdpEngine), "deposit", collateralTokenAddress, 2000e18);
+
+        err = "";
+        try userA.do(address(cdpEngine), "mint", collateralTokenAddress, 10000e18 - badDebt + 1) { } catch Error(string e) { err = e; }
+        require(err == "CDPEngine: debt ceiling exceeded", "mint should count bad debt against the ceiling");
+
+        userA.do(address(cdpEngine), "mint", collateralTokenAddress, 10000e18 - badDebt - 1e18);
+    }
+
     function it_cdp_engine_prevents_liquidation_of_healthy_position() {
         // Setup: UserB creates a safe position
         uint256 depositAmount = 3000e18;
