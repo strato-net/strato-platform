@@ -254,6 +254,17 @@ contract Describe_CopyStorageToMemory {
         require(keccak256(abi.encode(a1)) == keccak256(abi.encode(m)), "storage and its copy encode differently");
     }
 
+    modifier thenChange() { _; p1.amount = 9; }
+
+    function loadThenChange() internal thenChange returns (Pos memory) { return p1; }
+
+    function it_returns_what_storage_held_before_the_rest_of_a_modifier_ran() public {
+        p1 = Pos(5, address(0x5));
+        Pos memory m = loadThenChange();
+        require(m.amount == 5, "copy taken after the modifier");
+        require(p1.amount == 9, "modifier did not run");
+    }
+
     function it_hashes_a_struct_in_storage_by_its_contents() public {
         p1 = Pos(5, address(0x5));
         mp[61] = Pos(6, address(0x5));

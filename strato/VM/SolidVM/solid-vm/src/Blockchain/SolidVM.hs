@@ -503,7 +503,7 @@ call' from to' fnCalltype functionName valList = do
             SReference _ -> pure $ Just SNULL
             v' -> pure $ Just v'
         -- Each part of a returned tuple is copied from the contract that returned it.
-        Just (STuple returned) | isExternal -> copyRulesForkActive >>= \case
+        Just (STuple returned) | isExternal -> storageCopyForkActive >>= \case
           False -> pure v
           True -> do
             let types = [t | (_, CC.IndexedType _ t _) <- ts] ++ repeat (SVMType.UnknownLabel "")
@@ -711,10 +711,10 @@ zipStructFields _ [] = []
 -- | Run a function's modifiers around its body. Each modifier runs in a scope
 -- of its own that holds its parameters; the body and the later modifiers run
 -- in the function's scope and see none of them.
-runModifiersAndStatements :: MonadSM m => [([((SolidString, SVMType.Type), Value)], [CC.Statement])] -> [CC.Statement] -> m (Maybe Value)
-runModifiersAndStatements mods stmts = do
+runModifiersAndStatements :: MonadSM m => [([((SolidString, SVMType.Type), Value)], [CC.Statement])] -> m (Maybe Value) -> m (Maybe Value)
+runModifiersAndStatements mods body = do
   functionScope <- NE.head . localVariables <$> getCurrentCallInfo
-  let run [] = runStatementBlock stmts
+  let run [] = body
       run ((params, ss) : rest) = withLocalVars $ do
         for_ params $ \((n, typ), v) -> addTypedLocalVariable typ n v
         let go statements = do
@@ -882,12 +882,16 @@ runStatement s@(CC.SimpleStatement (CC.VariableDefinition entries maybeExpressio
     case maybeExpression of
       Nothing -> do
         ctract <- getCurrentContract
-        createDefaultValueWith (decrementGas 1) cc ctract singleType
+        forked <- storageCopyForkActive
+        -- A storage variable declared without a value names no place yet.
+        if forked && maybeLoc == Just CC.Storage
+          then pure SNULL
+          else createDefaultValueWith (decrementGas 1) cc ctract singleType
       Just e -> do
         source <- expToVar e
         rhs <- weakGetVar source
         contract <- getCurrentContract
-        forked <- copyRulesForkActive
+        forked <- storageCopyForkActive
         case (maybeLoc, rhs) of
           (Just CC.Storage, SReference {}) | not forked -> return rhs
           (_, SReference {}) | not forked ->
@@ -1420,10 +1424,11 @@ expToVar' x@(CC.MemberAccess _ expr name) = do
     (SBuiltinVariable "block", "prevProposer") -> Constant . flip SAddress False . pfProposer <$> getPrevBlockFacts
     (SBuiltinVariable "block", "prevIntendedProposer") -> Constant . flip SAddress False . pfIntendedProposer <$> getPrevBlockFacts
     (SBuiltinVariable "block", "prevRound") -> Constant . SInteger . pfRound <$> getPrevBlockFacts
+    -- Only V1 headers have these fields; the getters cover every header version.
     (SBuiltinVariable "block", "difficulty") ->
-      (Constant . SInteger . BlockHeader.difficulty . Env.blockHeader) <$> getEnv
+      (Constant . SInteger . BlockHeader.getBlockDifficulty . Env.blockHeader) <$> getEnv
     (SBuiltinVariable "block", "gaslimit") ->
-      (Constant . SInteger . BlockHeader.gasLimit . Env.blockHeader) <$> getEnv
+      (Constant . SInteger . BlockHeader.getBlockGasLimit . Env.blockHeader) <$> getEnv
     (SBuiltinVariable "block", "chainid") ->
       return $ Constant $ SInteger (Conf.networkID (networkConfig ethConf))
     (SBuiltinVariable "abi", "encode") -> return $ Constant $ SFunction "abiEncode" Nothing
@@ -2747,7 +2752,7 @@ runTheConstructors from to hsh cc contractName' argVals' = do
           Just cms -> pure cms
         -- let modifierArgs = map CC.modifierArgs theModifiers
         let !modContentsList = map (\m -> fromMaybe (throw (MissingField "Function call: Modifier has been declared but not defined" (show $ CC._modifierContext m))) (CC._modifierContents m)) theModifiers
-        _ <- runModifiersAndStatements (map ([],) modContentsList) commands
+        _ <- runModifiersAndStatements (map ([],) modContentsList) (runStatementBlock commands)
         pure ()
       Nothing -> return ()
     addDelegatecall to hsh $ labelToText contractName'
@@ -2755,7 +2760,7 @@ runTheConstructors from to hsh cc contractName' argVals' = do
   return ()
 
 -- | How a storage reference handed to another contract was read before
--- 'copyRulesForkActive'. Kept only so that blocks before the fork replay as
+-- 'storageCopyForkActive'. Kept only so that blocks before the fork replay as
 -- they ran.
 resolveArgRefBeforeCopyRules :: MonadSM m => Address -> CC.Contract -> CC.CodeCollection -> SVMType.Type -> Value -> m Value
 resolveArgRefBeforeCopyRules src contract cc argType arg = case arg of
@@ -2795,7 +2800,7 @@ resolveArgRefBeforeCopyRules src contract cc argType arg = case arg of
   _ -> pure arg
 
 -- | Which types were taken for arrays, structs and mappings before
--- 'copyRulesForkActive': a struct named with its contract was not.
+-- 'storageCopyForkActive': a struct named with its contract was not.
 referenceTypeBeforeCopyRules :: CC.CodeCollection -> CC.Contract -> SVMType.Type -> Bool
 referenceTypeBeforeCopyRules cc contract = \case
   SVMType.Array {} -> True
@@ -2818,7 +2823,7 @@ resolveArgRef ::
   Value ->
   m Value
 resolveArgRef src contract cc argType arg = case arg of
-  SReference r -> copyRulesForkActive >>= \case
+  SReference r -> storageCopyForkActive >>= \case
     False -> resolveArgRefBeforeCopyRules src contract cc argType arg
     True -> do
       -- The place is laid out as the contract it belongs to declares it: the
@@ -2997,7 +3002,7 @@ canonicalHostBuiltin contract' funcName theFunction
           ) -> match body
         _ -> Nothing
 
--- | The variable a parameter was bound to before 'copyRulesForkActive': the
+-- | The variable a parameter was bound to before 'storageCopyForkActive': the
 -- caller's own variable for an array or struct in memory, and otherwise a new
 -- one holding the argument as it came. Kept only so that blocks before the
 -- fork replay as they ran.
@@ -3082,7 +3087,7 @@ runTheCallWithVars address' codeAddr contract' funcName hsh cc theFunction argVa
             ++ zipWith (\(n,t) (_,v) -> (Just n,t,v)) returnNamesAndTypes returns
   -- Build location map for args
   let argLocations = [(n, CC.indexedTypeLocation it) | (n, it, _) <- argsWithLoc]
-  forked <- copyRulesForkActive
+  forked <- storageCopyForkActive
   localVars1 <-
     forM (zip3 locals (map Just argVars ++ repeat Nothing) (map snd argLocations ++ repeat Nothing)) $ \((n, typ, v), given, mLoc) -> do
       newVar <-
@@ -3124,7 +3129,17 @@ runTheCallWithVars address' codeAddr contract' funcName hsh cc theFunction argVa
     -- when (True || (not $ null matchedArgvals)) $ error (show theCallInfo)
     let !commands = fromMaybe (throw (MissingField "Function call: function has been declared but not defined" (labelToString funcName))) $ CC._funcContents theFunction
     let modContentsList = map (\(m, _) -> fromMaybe (throw (MissingField "Function call: Modifier has been declared but not defined" (show $ CC._modifierContext m))) (CC._modifierContents m)) theModifiers
-    val <- runModifiersAndStatements (zip matchedArgvals modContentsList) commands
+    -- What a function returns as memory is a copy of what is in storage, taken
+    -- when the body returns and before the rest of a modifier runs.
+    let asDeclared (CC.IndexedType _ t location) place@SReference {} | location == Just CC.Memory = toMemory t place
+        asDeclared _ other = pure other
+        asReturned returned = case (returned, map snd $ CC._funcVals theFunction) of
+          (STuple items, declared) | V.length items == length declared ->
+            STuple . V.fromList <$> for (zip declared $ V.toList items) (\(it, item) -> Constant <$> (asDeclared it =<< weakGetVar item))
+          (_, [it]) -> asDeclared it returned
+          _ -> pure returned
+    val <- runModifiersAndStatements (zip matchedArgvals modContentsList) $
+      (if forked then traverse asReturned else pure) =<< runStatementBlock commands
 
     let findNamedReturns = do
           case returns of
@@ -3160,14 +3175,7 @@ runTheCallWithVars address' codeAddr contract' funcName hsh cc theFunction argVa
       Nothing -> findNamedReturns >>= checkMissingReturn
       Just SNULL -> findNamedReturns >>= checkMissingReturn
       Just {} -> pure val
-    -- What a function returns as memory is a copy of what is in storage.
-    let asDeclared (CC.IndexedType _ t location) place@SReference {} | location == Just CC.Memory = toMemory t place
-        asDeclared _ other = pure other
-    for val' $ \returned -> case (returned, map snd $ CC._funcVals theFunction) of
-      (STuple items, declared) | V.length items == length declared ->
-        STuple . V.fromList <$> for (zip declared $ V.toList items) (\(it, item) -> Constant <$> (asDeclared it =<< weakGetVar item))
-      (_, [it]) -> asDeclared it returned
-      _ -> pure returned
+    for val' asReturned
 
   for_ val' $ \v -> do
     mTracer <- Mod.get (Mod.Proxy @(Maybe VmTracer))

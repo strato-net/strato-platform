@@ -54,6 +54,7 @@ cp .env.example .env
 #### Blockchain
 - `ALCHEMY_API_KEY` - Alchemy API key (used for all chains)
 - `BRIDGE_ADDRESS` - MercataBridge contract address
+- `PRICE_ORACLE_ADDRESS` - PriceOracle proxy contract address
 
 #### Chain RPC URLs (Dynamically Validated)
 The service automatically validates that RPC URLs are configured for all enabled chains from the bridge contract:
@@ -77,6 +78,9 @@ Native withdrawal review delay and attestation validity are enforced by the nati
 
 #### Optional
 - `VOUCHER_CONTRACT_ADDRESS` - Voucher contract address (defaults to `0x000000000000000000000000000000000000100e`)
+- `VOUCHER_MINT_COUNT` - Target voucher balance cap for qualifying bridge-in top-ups (defaults to `10`; set `0` to disable)
+- `VOUCHER_MIN_DEPOSIT_USD` - Minimum USD value of a bridge-in deposit to qualify for voucher top-up (defaults to `4`)
+- `USDST_ADDRESS` - STRATO USDST token address (defaults to mainnet `937efa7e3a77e20bbdbd7c0d32b6514f368c1010`)
 - `TRANSACTION_APPROVER_EMAILS` - Comma-separated list of emails for transaction alerts
 - `SENDGRID_API_KEY` - SendGrid API key for sending emails
 

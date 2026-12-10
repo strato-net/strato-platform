@@ -124,7 +124,7 @@ setVar :: MonadSM m => Variable -> Value -> m ()
 setVar (Constant dst) src = setVal dst src
 setVar (Variable t var) val = setMemory t var val
 setVar (TypedVariable t (Variable _ var)) val = enforceUnsignedType t val >>= setMemory t var
-setVar typed@(TypedVariable t (Constant (SReference path))) val = copyRulesForkActive >>= \case
+setVar typed@(TypedVariable t (Constant (SReference path))) val = storageCopyForkActive >>= \case
   True -> writePlace (Just t) path val
   False -> enforceUnsignedType t val >>= setVar (untyped typed)
   where
@@ -139,12 +139,14 @@ setMemory :: MonadSM m => SVMType.Type -> IORef Value -> Value -> m ()
 setMemory t var val = do
   Metered.localWrite
   held <- liftIO $ readIORef var
-  forked <- copyRulesForkActive
+  forked <- storageCopyForkActive
   names <- if forked && t /= undeterminedType
     then (\contract (_, cc) -> isReferenceType cc contract t) <$> getCurrentContract <*> getCurrentCodeCollection
     else pure False
   liftIO . writeIORef var =<< case (held, val) of
     (SReference _, SReference _) -> pure val
+    -- A storage variable declared without a value is given its place.
+    (SNULL, SReference _) | names -> pure val
     (SReference _, _) | names -> throw (TypeError "a storage reference can only be given another place in storage" $ T.unpack (renderValueShallow val))
     (_, SReference _) | forked, t /= undeterminedType -> toMemory t val
     _ -> memoryValue val
@@ -156,7 +158,7 @@ setMemory t var val = do
 memoryValue :: MonadSM m => Value -> m Value
 memoryValue value = case value of
   SArray t cells | Just first <- cells V.!? 0, plain first -> shared $ SArray t <$> traverse cell cells
-  SStruct name fields | any plain fields -> copyRulesForkActive >>= bool (pure value) (SStruct name <$> traverse cell fields)
+  SStruct name fields | any plain fields -> storageCopyForkActive >>= bool (pure value) (SStruct name <$> traverse cell fields)
   _ -> pure value
   where
     shared build = memoryReferenceForkActive >>= bool (pure value) build
@@ -412,7 +414,7 @@ toMemory t = \case
 -- is being put into, when that is known.
 inMemory :: MonadSM m => Maybe SVMType.Type -> Value -> m Value
 inMemory into value = case value of
-  SReference path -> copyRulesForkActive >>= \case
+  SReference path -> storageCopyForkActive >>= \case
     False -> pure value
     True -> (<|> mfilter (/= undeterminedType) into) <$> storageValueType path >>= maybe (pure value) (`toMemory` value)
   _ -> pure value
@@ -423,7 +425,7 @@ inMemory into value = case value of
 placeIn :: MonadSM m => Variable -> MS.StoragePath -> Maybe SolidString -> m Variable
 placeIn parent path member = do
   let place = Constant (SReference path)
-  forked <- copyRulesForkActive
+  forked <- storageCopyForkActive
   declared <- storageValueType path
   if not forked || isJust declared
     then pure place
@@ -453,7 +455,7 @@ setVal (STuple dstVector) (STuple srcVector) =
         return (dstItem, srcItemVal)
       forM_ zipped' $ \(dstItem, srcItemVal) -> do
         setVar dstItem srcItemVal
-setVal (SReference path) src = copyRulesForkActive >>= \case
+setVal (SReference path) src = storageCopyForkActive >>= \case
   False -> writeBeforeCopyRules path src
   True -> writePlace Nothing path src
 setVal (SIntegral dst) (SIntegral _) = throw (ImmutableError "Cannot assign immutable or constants after assigned ->" (show dst)) -- typeError "Cannot assign immutables after assigned" ("src = " ++ show src ++ ", dst = " ++ show dst)
@@ -476,7 +478,7 @@ writePlace reached path@(MS.StoragePath pieces) src = do
     _ -> pure ()
   toStorage cc contract (fromMaybe (typeOfValue src) declared) path src
 
--- | How a place in storage was written before 'copyRulesForkActive': by the
+-- | How a place in storage was written before 'storageCopyForkActive': by the
 -- shape of the value it was handed, whatever the declared type. Kept only so
 -- that blocks before the fork replay as they ran.
 writeBeforeCopyRules :: MonadSM m => MS.StoragePath -> Value -> m ()
@@ -543,7 +545,7 @@ getIntForBoundsCheck variable = getInt variable
 
 --fromm variable to value
 getVar :: MonadSM m => Variable -> m Value
-getVar (TypedVariable t (Constant (SReference key))) = copyRulesForkActive >>= \case
+getVar (TypedVariable t (Constant (SReference key))) = storageCopyForkActive >>= \case
   True -> readPlace (Just t) key
   False -> do
     value <- getVar (Constant (SReference key))
@@ -554,7 +556,7 @@ getVar (TypedVariable t (Constant (SReference key))) = copyRulesForkActive >>= \
       _ -> enforceUnsignedType t value
 getVar (Constant (SReference key)) = do
   address <- currentAddress <$> getCurrentCallInfo
-  copyRulesForkActive >>= \case
+  storageCopyForkActive >>= \case
     True -> readPlace Nothing key
     -- Before the fork a slot holding nothing read as a reference to itself, whatever its type.
     False -> do
@@ -695,7 +697,10 @@ getAddressVal v' = case toNull v' of
   SString s -> case readMaybe s of
     Nothing -> throw (TypeError "getAddress" s)
     Just a -> pure a
-  SBytes b -> pure $ addressFromByteString b
+  -- An address takes 20 bytes; decoding fewer is a Haskell error, not a revert.
+  SBytes b
+    | BC.length b < 20 -> throw (TypeError "getAddress" "fewer than 20 bytes")
+    | otherwise -> pure $ addressFromByteString b
   SNULL -> pure 0
   v -> throw (TypeError "getAddress" $ T.unpack (renderValueShallow v))
 
@@ -729,11 +734,11 @@ getBytesVal v' = case toNull v' of
 -- | delete: a place in storage is cleared; a memory variable is given the
 -- initial value of its type.
 deleteVar :: MonadSM m => Variable -> m ()
-deleteVar variable = copyRulesForkActive >>= \case
+deleteVar variable = storageCopyForkActive >>= \case
   False -> deleteBeforeCopyRules variable
   True -> deleteByType variable
 
--- | How delete worked before 'copyRulesForkActive': one slot of storage was
+-- | How delete worked before 'storageCopyForkActive': one slot of storage was
 -- cleared, and nothing else could be deleted. Kept only so that blocks before
 -- the fork replay as they ran.
 deleteBeforeCopyRules :: MonadSM m => Variable -> m ()

@@ -181,6 +181,14 @@ contract Describe_CopyStorageReferences {
         require(mp[9].owner == address(0x5), "owner");
     }
 
+    function it_binds_a_reference_declared_without_a_value() public {
+        p1 = Pos(1, address(0x1));
+        Pos storage s;
+        s = p1;
+        s.amount = 5;
+        require(p1.amount == 5, "write went to a copy");
+    }
+
     // What a storage reference cannot do.
 
     function it_refuses_a_memory_struct_assigned_to_a_reference() public {

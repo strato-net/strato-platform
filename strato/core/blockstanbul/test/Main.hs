@@ -4,6 +4,7 @@
 module Main where
 
 import BlockApps.Logging ()
+import Blockchain.Blockstanbul.Options ()
 import Control.Monad
 import HFlags
 import qualified Spec

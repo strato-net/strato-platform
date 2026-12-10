@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { AxiosError, InternalAxiosRequestConfig } from "axios";
-import { cirrus } from "./appApiHelper";
+import { cirrus, cirrusGetAll } from "./appApiHelper";
+import { cirrusPageRows } from "../config/config";
 import { nodeCallWatch } from "./sharedPromise";
 
 // A per-request adapter that fails the call as the node's answer with `status` (and error
@@ -40,4 +41,18 @@ test("a failed node call outside any watch rejects with its own error", async ()
   await assert.rejects(cirrus.get("token", "/BlockApps-Pool", { adapter: failing(503) }), {
     message: "Request failed with status code 503",
   });
+});
+
+test("cirrusGetAll reads a page at a time, in the given order, until a short page", async (t) => {
+  const rows = Array.from({ length: 2 * cirrusPageRows + 3 }, (_, id) => ({ id }));
+  const asked: Record<string, any>[] = [];
+  t.mock.method(cirrus, "get", (async (_token: string, _url: string, config: { params: Record<string, any> }) => {
+    asked.push(config.params);
+    return { data: rows.slice(config.params.offset, config.params.offset + config.params.limit) };
+  }) as any);
+  assert.deepEqual(await cirrusGetAll("token", "/event", { address: "eq.1", order: "id.asc" }), rows);
+  assert.deepEqual(
+    asked.map(({ offset, limit, order }) => [offset, limit, order]),
+    [0, 1, 2].map((page) => [page * cirrusPageRows, cirrusPageRows, "id.asc"])
+  );
 });

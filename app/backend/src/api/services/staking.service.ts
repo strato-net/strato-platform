@@ -1,4 +1,4 @@
-import { bloc, cirrus, strato } from "../../utils/appApiHelper";
+import { bloc, cirrus, cirrusGetAll, strato } from "../../utils/appApiHelper";
 import { markFailedNodeCall, nodeCallWatch } from "../../utils/sharedPromise";
 import { buildFunctionTx } from "../../utils/txBuilder";
 import { postAndWaitForTx } from "../../utils/txHelper";
@@ -1039,16 +1039,14 @@ const getLifetimeClaimedRewards = async (
   if (!address || !user) return 0n;
 
   try {
-    const { data } = await cirrus.get(accessToken, `/${constants.Event}`, {
-      params: {
-        address: `eq.${address}`,
-        or: `(and(event_name.eq.DelegatorRewardsClaimed,attributes->>user.eq.${user}),and(event_name.eq.OperatorRewardsClaimed,attributes->>operator.eq.${user}))`,
-        select: "amount:attributes->>amount",
-        limit: "1000",
-      },
+    const data = await cirrusGetAll(accessToken, `/${constants.Event}`, {
+      address: `eq.${address}`,
+      or: `(and(event_name.eq.DelegatorRewardsClaimed,attributes->>user.eq.${user}),and(event_name.eq.OperatorRewardsClaimed,attributes->>operator.eq.${user}))`,
+      select: "amount:attributes->>amount",
+      order: "id.asc",
     });
 
-    return (data || []).reduce(
+    return data.reduce(
       (sum: bigint, row: any) => sum + parseBigIntLike(row.amount),
       0n
     );

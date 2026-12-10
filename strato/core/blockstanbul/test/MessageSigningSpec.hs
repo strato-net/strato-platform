@@ -1,6 +1,7 @@
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE ScopedTypeVariables #-}
 {-# OPTIONS_GHC -fno-warn-orphans #-}
 
 -- | What a consensus message signature covers. Every test here runs with real
@@ -15,17 +16,23 @@ import Blockchain.Blockstanbul.Model.Authentication (commitmentMessage, proposal
 import Blockchain.Blockstanbul.StateMachine
 import Blockchain.Data.Block
 import Blockchain.Data.BlockHeader
+import Blockchain.Data.RLP (RLPObject (..), rlpDecode)
 import qualified Blockchain.Data.TransactionDef as TD
 import Blockchain.Strato.Model.Address
 import Blockchain.Strato.Model.Class (blockHash)
+import Blockchain.Strato.Model.ExtendedWord (bytesToWord256, word256ToBytes)
 import Blockchain.Strato.Model.Keccak256
 import Blockchain.Strato.Model.Secp256k1
 import Blockchain.Strato.Model.Validator
 import Blockchain.Verification (transactionsVerificationValue)
 import Control.Monad.Composable.Vault
+import Control.Exception (ErrorCall, evaluate, try)
 import Control.Monad.State.Strict
+import Data.Bits (xor)
+import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as C8
 import Data.List (nub)
+import qualified Data.Map.Strict as M
 import Data.Maybe
 import Data.Time.Clock.POSIX (posixSecondsToUTCTime)
 import qualified LabeledError
@@ -80,6 +87,22 @@ reuse ev _ = ev
 
 accepted :: BlockstanbulContext -> InEvent -> IO Bool
 accepted c ev = (== AuthSuccess) <$> run c (isAuthorized ev)
+
+-- | (r, n - s) with the recovery bit flipped: the other valid signature on the
+-- same digest by the same key.
+twin :: Signature -> Signature
+twin sig = either error id . importSignature $ B.take 32 bs <> word256ToBytes (n - bytesToWord256 (B.take 32 (B.drop 32 bs))) <> B.singleton (B.index bs 64 `xor` 1)
+  where
+    bs = exportSignature sig
+    n = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+
+twinAuth :: InEvent -> InEvent
+twinAuth (IMsg (MsgAuth a s) tm) = IMsg (MsgAuth a (twin s)) tm
+twinAuth ev = ev
+
+wireId :: InEvent -> Keccak256
+wireId (IMsg a tm) = wireMessageId (WireMessage a tm)
+wireId ev = error $ "not a message: " ++ show ev
 
 -- | Proposed and sealed by the second validator.
 block :: Block
@@ -206,3 +229,34 @@ spec = describe "consensus message signatures" $ do
   it "signs its own messages with the digest it checks" $ do
     OMsg auth tm <- run ctx $ signMessage (RoundChange (View 21 18) 7)
     accepted ctx (IMsg auth tm) `shouldReturn` True
+
+  it "decodes only signatures whose r and s are 32 bytes" $ do
+    let bs = exportSignature (seal k2)
+        fields r s = RLPArray [RLPString r, RLPString s, RLPScalar (B.index bs 64)]
+        decodes o = either (\(_ :: ErrorCall) -> False) (const True) <$> try (evaluate (rlpDecode o :: Signature))
+        (r0, s0) = (B.take 32 bs, B.take 32 (B.drop 32 bs))
+    rlpDecode (fields r0 s0) `shouldBe` seal k2
+    mapM decodes [fields r0 (s0 <> "x"), fields (r0 <> "x") s0, fields (B.drop 1 r0) s0] `shouldReturn` [False, False, False]
+
+  it "names a message the same whatever its signature leaves out, and apart from every other message" $ do
+    let commit = signed testChain k2 (Commit here di (seal k2))
+        proposed = signed testChain k2 (Preprepare here block)
+        others =
+          [ signed testChain k3 (Commit here di (seal k3)),
+            signed testChain k2 (Prepare here di),
+            signed testChain k2 (Commit (View 21 18) di (seal k2)),
+            signed testChain k2 (Commit here zeroHash (seal k2))
+          ]
+    -- every copy below authenticates as k2's
+    mapM (accepted ctx) [twinAuth commit, reuse commit (Commit here di (twin (seal k2)))] `shouldReturn` [True, True]
+    map wireId [twinAuth commit, reuse commit (Commit here di (twin (seal k2)))] `shouldBe` [wireId commit, wireId commit]
+    wireId (reuse proposed (Preprepare here (addCommitmentSeals [seal k3] block))) `shouldBe` wireId proposed
+    length (nub (map wireId (commit : proposed : others))) `shouldBe` 6
+
+  it "keeps the first COMMIT seal a validator sent for a digest in a view" $ do
+    let commit = signed testChain k2 (Commit here di (seal k2))
+        reSealed = reuse commit (Commit here di (twin (seal k2)))
+        other = signed testChain k2 (Commit here zeroHash (signMsg k2 (commitmentMessage zeroHash)))
+        held evs = run ctx $ sendMessages evs >> gets (M.lookup (Validator (fromPrivateKey k2)) . _committed)
+    held [commit, reSealed] `shouldReturn` Just (di, seal k2)
+    fmap fst <$> held [commit, other] `shouldReturn` Just zeroHash

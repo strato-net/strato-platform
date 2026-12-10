@@ -93,6 +93,12 @@ spec = describe "VM failure classification" $ do
       & callArgs . argsArgs .~ ["\"this-is-not-a-valid-address-and-must-not-be-truncated\""]
     liftIO $ erException failed `shouldBe` Just (Left (TypeError "address cast" "\"this-is-not-a-valid-address-and-must-not-be-truncated\""))
 
+  it "rejects an address made from fewer than 20 bytes as a contract error" $ runContext $ do
+    created <- deploy "contract Probe { function probe() returns (address) { variadic v = bytes(\"ab\"); return payable(v); } }"
+    liftIO $ erException created `shouldBe` Nothing
+    failed <- invoke "probe"
+    liftIO $ erException failed `shouldBe` Just (Left (TypeError "getAddress" "fewer than 20 bytes"))
+
   it "throws internal errors beyond the transaction runner" $
     runContext (runAction (E.throwIO (InternalError "broken invariant") :: SM ()))
       `shouldThrow` (== InternalError "broken invariant")

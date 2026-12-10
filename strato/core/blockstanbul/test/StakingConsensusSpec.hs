@@ -387,7 +387,7 @@ spec = describe "stake-weighted consensus" $ do
           commits out = [d | OMsg _ (Commit _ d _) <- out]
       out <- runWith activeCtx {_stakes = M.fromList [(Validator me, 1000)]} $ do
         proposal .= Just blk
-        prepared <- sendMessages [IMsg (MsgAuth me dummySig) (Prepare (View 0 10) di)]
+        prepares <- sendMessages [IMsg (MsgAuth me dummySig) (Prepare (View 0 10) di)]
         accepted <- sendMessages [PreprepareResponse $ AcceptPreprepare di]
-        pure (commits prepared, commits accepted)
+        pure (commits prepares, commits accepted)
       out `shouldBe` ([], [di])

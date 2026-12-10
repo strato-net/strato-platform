@@ -256,12 +256,22 @@ getHash :: Integer -> TrustedMessage -> B.ByteString
 getHash chainId tm
   | toInteger (_sequence $ messageView tm) + 1 >= wholeMessageSigningBlock chainId =
       keccak256ToByteString . hash . rlpSerialize . RLPArray $
-        RLPString "blockstanbul" : rlpEncode chainId : case tm of
-          Preprepare v blk -> [rlpEncode preprepareCode, rlpEncode v, rlpEncode (blockHash blk)]
-          Prepare v di -> [rlpEncode prepareCode, rlpEncode v, rlpEncode di]
-          Commit v di _ -> [rlpEncode commitCode, rlpEncode v, rlpEncode di]
-          RoundChange v n -> [rlpEncode roundchangeCode, rlpEncode v, rlpEncode n]
+        RLPString "blockstanbul" : rlpEncode chainId : messageFields tm
   | otherwise = legacyHash tm
+
+-- | A message's type, view and payload: what 'getHash' signs besides the network.
+messageFields :: TrustedMessage -> [RLPObject]
+messageFields = \case
+  Preprepare v blk -> [rlpEncode preprepareCode, rlpEncode v, rlpEncode (blockHash blk)]
+  Prepare v di -> [rlpEncode prepareCode, rlpEncode v, rlpEncode di]
+  Commit v di _ -> [rlpEncode commitCode, rlpEncode v, rlpEncode di]
+  RoundChange v n -> [rlpEncode roundchangeCode, rlpEncode v, rlpEncode n]
+
+-- | Names a validator's message by what it says (sender, type, view and
+-- payload), not by how it is encoded: copies that differ only in what the
+-- signature leaves out are the same message.
+wireMessageId :: WireMessage -> Keccak256
+wireMessageId (WireMessage (MsgAuth s _) tm) = hash . rlpSerialize . RLPArray $ rlpEncode s : messageFields tm
 
 -- | What was signed before 'wholeMessageSigningBlock': the block hash alone for
 -- PREPREPARE, PREPARE and COMMIT, and one constant for every ROUNDCHANGE. Neither

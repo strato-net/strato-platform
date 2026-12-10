@@ -46,6 +46,10 @@ export const partnerReferralsKey = process.env.PARTNER_INTERNAL_KEY;
 // Direct Postgres access to cirrus DB (used instead of Cirrus/PostgREST for heavy queries)
 export const cirrusDbName = "cirrus";
 
+// Rows per page when a Cirrus read pages through every match (cirrusGetAll).
+// Below the 10,000-row PostgREST cap, so a short page is the last one.
+export const cirrusPageRows = 5000;
+
 // Smart contract addresses
 export const burnAddress = process.env.BURN_ADDRESS || "0000000000000000000000000000000000000000";
 export const priceOracle = process.env.PRICE_ORACLE || "0000000000000000000000000000000000001002";
@@ -230,6 +234,8 @@ export const defaultVestingPoolFor: Record<string, string> = {
   "114784819836269": "f412ebeba45bdd7426d2f417a9a97c3e92f4c444", // Helium testnet
 };
 
+export const defaultAirdropClaimFor: Record<string, string> = {};
+
 /*
    How far back the admin "Executed Issues" list looks. IssueExecuted grows with every
    whitelisted call, not just governance votes, so an unbounded sort/count is proportional
@@ -273,6 +279,7 @@ export let usdcYieldVault: string = '';
 export let goldstYieldVault: string = '';
 export let silvstYieldVault: string = '';
 export let vestingPoolAddress: string = '';
+export let airdropClaimAddress: string = '';
 export let executedIssuesLookbackDays: number = UNKNOWN_NETWORK_EXECUTED_ISSUES_LOOKBACK_DAYS;
 export let multisigFactory: string = '';
 
@@ -423,6 +430,10 @@ export function setVestingPoolConfig(networkId: string) {
   vestingPoolAddress = (process.env.VESTING_POOL_ADDRESS || defaultVestingPoolFor[networkId] || "").replace(/^0x/i, "").toLowerCase();
 }
 
+export function setAirdropClaimConfig(networkId: string) {
+  airdropClaimAddress = (process.env.AIRDROP_CLAIM_ADDRESS || defaultAirdropClaimFor[networkId] || "").replace(/^0x/i, "").toLowerCase();
+}
+
 export function setExecutedIssuesLookbackConfig(networkId: string) {
   executedIssuesLookbackDays =
     defaultExecutedIssuesLookbackDaysFor[networkId] || UNKNOWN_NETWORK_EXECUTED_ISSUES_LOOKBACK_DAYS;
@@ -461,6 +472,7 @@ export async function initNetworkConfig() {
   setUsdcYieldVaultConfig(networkId);
   setMetalYieldVaultConfig(networkId);
   setVestingPoolConfig(networkId);
+  setAirdropClaimConfig(networkId);
   setExecutedIssuesLookbackConfig(networkId);
   setMultisigConfig(networkId);
 }
