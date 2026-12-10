@@ -230,6 +230,13 @@ spec = do
         `shouldBe` ABI.encodeUint256 7 <> ABI.encodeUint256 64 <> ABI.encodeUint256 3 <> "abc" <> BS.replicate 29 0
     it "preserves signed decoding" $
       ABI.decodeInt 256 (ABI.encodeInt256 (-2)) 0 `shouldBe` (-2)
+    it "decodes widths wider than a word without computing their bound" $ do
+      ABI.decodeInt 8 (ABI.encodeUint256 255) 0 `shouldBe` (-1)
+      ABI.decodeInt 2147483647 (ABI.encodeUint256 7) 0 `shouldBe` 7
+    it "treats zero and wrapped-around integer widths as unknown types" $ do
+      show (ABI.parseTypeDescriptor "int0") `shouldBe` "Nothing"
+      show (ABI.parseTypeDescriptor "int18446744073709551616") `shouldBe` "Nothing"
+      show (ABI.parseTypeDescriptor "int8") `shouldBe` "Just (TInt 8)"
     it "clamps malformed array lengths to available element slots" $ do
       let bs = ABI.encodeUint256 32 <> ABI.encodeUint256 (2 ^ (255 :: Integer)) <> ABI.encodeUint256 7
       ABI.decodeArray ABI.decodeUint bs 0 `shouldBe` [7]

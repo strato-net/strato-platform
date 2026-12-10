@@ -3,12 +3,16 @@
 
 module Blockchain.Slipstream.QueryFormatHelper where
 
+import Blockchain.Strato.Model.Keccak256 (hash, keccak256ToHex)
 import Data.Char (isAlphaNum, isAscii)
 import qualified Data.Aeson as Aeson
 import qualified Data.Aeson.Key as AesonKey
+import qualified Data.ByteString as B
 import qualified Data.Map as Map
 import Data.Text (Text)
 import qualified Data.Text as T
+import qualified Data.Text.Encoding as TE
+import Text.Printf (printf)
 
 data SqlType = SqlBool | SqlDecimal | SqlText | SqlBytesKey | SqlJsonb | SqlJsonbArray | SqlTimestamp | SqlSerial deriving (Eq, Ord, Show)
 
@@ -120,10 +124,20 @@ escapeQuestionMarks :: T.Text -> T.Text
 escapeQuestionMarks = T.replace "?" "??"
 
 -- | A code collection's creator is chosen by whoever deploys it and ends up in
--- table names, view definitions and SQL literals. Keep it to the characters
--- legitimate creators use, so it can never break out of the quoting around it.
-sanitizeCreator :: T.Text -> T.Text
-sanitizeCreator = T.map (\c -> if isAscii c && (isAlphaNum c || c `elem` ("._@-" :: String)) then c else '_')
+-- table names, view definitions and SQL literals. Every character outside
+-- [A-Za-z0-9_.] becomes ~XX, the hex of each of its UTF-8 bytes, and the empty
+-- creator becomes "~". The result cannot break out of the quoting around it,
+-- no two creators share it, and as "-" (which separates the parts of a table
+-- name) and "@" (which starts history@ and indexed@ names) are escaped, no
+-- creator can produce another creator's table names.
+encodeCreator :: T.Text -> T.Text
+encodeCreator creator
+  | T.null creator = "~"
+  | otherwise = T.concatMap escape creator
+  where
+    escape c
+      | isAscii c && (isAlphaNum c || c == '_' || c == '.') = T.singleton c
+      | otherwise = T.concat ["~" <> T.pack (printf "%02X" b) | b <- B.unpack (TE.encodeUtf8 (T.singleton c))]
 
 escapeUnderscores :: T.Text -> T.Text
 escapeUnderscores = T.replace "_" "\\_"
@@ -234,14 +248,27 @@ tableNameEventName (EventTableName _ _ e) = e
 tableNameEventName (EventCollectionTableName _ _ e _) = e
 tableNameEventName _ = ""
 
+-- | The relation's name. Postgres cuts identifiers at 63 bytes, so two long
+-- names could share one relation: a longer name keeps a prefix of at most 45
+-- bytes and gets "~~" and 16 hex digits of the hash of the whole name. No
+-- other name contains "~~".
 tableNameToTextPostgres :: TableName -> T.Text
-tableNameToTextPostgres = T.take 63 . tableNameToText -- max table name len in psql is 63 char
+tableNameToTextPostgres tn
+  | B.length (TE.encodeUtf8 name) <= 63 = name
+  | otherwise = prefixWithin 45 (T.unpack name) <> "~~" <> T.pack (take 16 . keccak256ToHex . hash $ TE.encodeUtf8 name)
+  where
+    name = tableNameToText tn
+    prefixWithin n (c : cs)
+      | w <= n = T.cons c (prefixWithin (n - w) cs)
+      where
+        w = B.length (TE.encodeUtf8 (T.singleton c))
+    prefixWithin _ _ = ""
 
 tableNameToSingleQuoteText :: TableName -> T.Text
 tableNameToSingleQuoteText = wrapEscapeSingleQ . tableNameToTextPostgres
 
 tableNameToDoubleQuoteText :: TableName -> T.Text
-tableNameToDoubleQuoteText = wrapEscapeDouble . tableNameToText
+tableNameToDoubleQuoteText = wrapEscapeDouble . tableNameToTextPostgres
 
 textToDoubleQuoteText :: T.Text -> T.Text
 textToDoubleQuoteText = wrapEscapeDouble

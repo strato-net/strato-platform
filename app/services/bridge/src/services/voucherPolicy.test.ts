@@ -18,13 +18,13 @@ const SAVE_USDST = "22550671fcad04a213697ac7ae4f4366e96446ed";
 
 const wad = (whole: bigint): string => (whole * VOUCHER_WAD).toString();
 
-test("uses safe defaults of 10 vouchers and $5 minimum", () => {
+test("uses safe defaults of 10 vouchers and $4 minimum", () => {
   assert.equal(DEFAULT_VOUCHER_MINT_COUNT, 10);
-  assert.equal(DEFAULT_VOUCHER_MIN_DEPOSIT_USD, "5");
+  assert.equal(DEFAULT_VOUCHER_MIN_DEPOSIT_USD, "4");
   assert.equal(parseVoucherMintCount(undefined), 10);
   assert.equal(parseVoucherMintCount(""), 10);
-  assert.equal(parseUsdToWad(undefined), 5n * VOUCHER_WAD);
-  assert.equal(parseUsdToWad(""), 5n * VOUCHER_WAD);
+  assert.equal(parseUsdToWad(undefined), 4n * VOUCHER_WAD);
+  assert.equal(parseUsdToWad(""), 4n * VOUCHER_WAD);
 });
 
 test("parses valid voucher config overrides and rejects invalid values", () => {
@@ -51,8 +51,8 @@ test("resolveVoucherConfig falls back to defaults on invalid env values and warn
 
   const invalid = resolveVoucherConfig("ten", "$25", log);
   assert.equal(invalid.mintCount, 10);
-  assert.equal(invalid.minDepositUsd, "5");
-  assert.equal(invalid.minDepositUsdWad, 5n * VOUCHER_WAD);
+  assert.equal(invalid.minDepositUsd, "4");
+  assert.equal(invalid.minDepositUsdWad, 4n * VOUCHER_WAD);
   assert.equal(errors.length, 2);
   assert.equal(warnings.length, 0);
 
@@ -62,12 +62,12 @@ test("resolveVoucherConfig falls back to defaults on invalid env values and warn
   assert.equal(warnings.length, 1);
 });
 
-test("filters out sub-minimum deposits and admits deposits at or above $5", () => {
+test("filters out sub-minimum deposits and admits deposits at or above $4", () => {
   const prices = new Map<string, bigint>([
     [USDC, 999861000000000000n], // $0.999861
     [ETH, 2000_000000000000000000n], // $2000.00
   ]);
-  const minUsdWad = parseUsdToWad("5");
+  const minUsdWad = parseUsdToWad("4");
 
   const result = filterVoucherEligibleDeposits(
     [
@@ -83,19 +83,19 @@ test("filters out sub-minimum deposits and admits deposits at or above $5", () =
         stratoToken: ETH,
         stratoTokenAmount: "1000000000000000",
       },
-      // $5.00 USDC at $0.999861 = $4.9993 < $5
+      // $4.00 USDC at $0.999861 = $3.9994 < $4
       {
         stratoRecipient: "0x3333",
         stratoToken: USDC,
-        stratoTokenAmount: wad(5n),
+        stratoTokenAmount: wad(4n),
       },
-      // $6.00 USDC = ~$5.999 >= $5
+      // $5.00 USDC = ~$4.999 >= $4
       {
         stratoRecipient: "0x4444",
         stratoToken: `0x${USDC.toUpperCase()}`,
-        stratoTokenAmount: wad(6n),
+        stratoTokenAmount: wad(5n),
       },
-      // 0.004 ETH ($8.00) >= $5
+      // 0.004 ETH ($8.00) >= $4
       {
         stratoRecipient: "0x5555",
         stratoToken: ETH,
@@ -116,7 +116,7 @@ test("filters out sub-minimum deposits and admits deposits at or above $5", () =
 });
 
 test("prefers PriceOracle for USDST, falls back to $1 when absent, and fails closed on unpriced tokens", () => {
-  const minUsdWad = parseUsdToWad("5");
+  const minUsdWad = parseUsdToWad("4");
 
   // Absent from oracle -> $1.00 fallback
   const fallbackRes = filterVoucherEligibleDeposits(
@@ -124,12 +124,12 @@ test("prefers PriceOracle for USDST, falls back to $1 when absent, and fails clo
       {
         stratoRecipient: "0xaaaa",
         stratoToken: `0x${USDST}`,
-        stratoTokenAmount: wad(5n),
+        stratoTokenAmount: wad(4n),
       },
       {
         stratoRecipient: "0xbbbb",
         stratoToken: USDST,
-        stratoTokenAmount: "4999999999999999999",
+        stratoTokenAmount: "3999999999999999999",
       },
       {
         stratoRecipient: "0xcccc",
@@ -148,7 +148,7 @@ test("prefers PriceOracle for USDST, falls back to $1 when absent, and fails clo
   assert.equal(fallbackRes.skippedBelowMinimum, 1);
   assert.equal(fallbackRes.skippedUnpriced, 1);
 
-  // Oracle reports USDST depeg ($0.50) -> 5 USDST = $2.50 < $5
+  // Oracle reports USDST depeg ($0.50) -> 5 USDST = $2.50 < $4
   const depegRes = filterVoucherEligibleDeposits(
     [
       {
@@ -189,7 +189,7 @@ test("handles numeric runtime stratoTokenAmount safely and rejects hex strings",
       },
     ],
     prices,
-    parseUsdToWad("5"),
+    parseUsdToWad("4"),
     USDST,
   );
 

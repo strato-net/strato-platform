@@ -285,7 +285,10 @@ getAddressVal v' = case toNull v' of
   SString s -> case readMaybe s of
     Nothing -> throw (TypeError "getAddress" s)
     Just a -> pure a
-  SBytes b -> pure $ addressFromByteString b
+  -- An address takes 20 bytes; decoding fewer is a Haskell error, not a revert.
+  SBytes b
+    | BC.length b < 20 -> throw (TypeError "getAddress" "fewer than 20 bytes")
+    | otherwise -> pure $ addressFromByteString b
   SNULL -> pure 0
   v -> throw (TypeError "getAddress" $ T.unpack (renderValueShallow v))
 
