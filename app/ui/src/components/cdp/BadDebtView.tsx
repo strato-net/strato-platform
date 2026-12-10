@@ -2,11 +2,10 @@ import React, { useState, useEffect, useCallback } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { cdpService, BadDebt } from "@/services/cdpService";
+import { cdpService } from "@/services/cdpService";
 import { useToast } from "@/hooks/use-toast";
 import { RefreshCw, AlertTriangle } from "lucide-react";
 import { formatWeiToDecimalHP, formatNumber } from "@/utils/numberUtils";
-import JuniorNoteView from "./JuniorNoteView";
 import GuestSignInBanner from "@/components/ui/GuestSignInBanner";
 
 interface BadDebtViewProps {
@@ -14,7 +13,6 @@ interface BadDebtViewProps {
 }
 
 const BadDebtView: React.FC<BadDebtViewProps> = ({ guestMode = false }) => {
-  const [badDebtData, setBadDebtData] = useState<BadDebt[]>([]);
   const [loading, setLoading] = useState(!guestMode);
   const [refreshing, setRefreshing] = useState(false);
   const [totalBadDebt, setTotalBadDebt] = useState<number>(0);
@@ -33,8 +31,6 @@ const BadDebtView: React.FC<BadDebtViewProps> = ({ guestMode = false }) => {
     
     try {
       const data = await cdpService.getBadDebt();
-      
-      setBadDebtData(data);
       
       // Calculate total bad debt
       const total = data.reduce((sum, item) => {
@@ -138,13 +134,6 @@ const BadDebtView: React.FC<BadDebtViewProps> = ({ guestMode = false }) => {
           </CardContent>
         </Card>
       )}
-
-      {/* Junior Note Section - shown for both guest and logged-in users */}
-      <JuniorNoteView 
-        badDebtData={badDebtData} 
-        onBadDebtUpdate={() => fetchBadDebtData(true)}
-        guestMode={guestMode}
-      />
     </div>
   );
 };
