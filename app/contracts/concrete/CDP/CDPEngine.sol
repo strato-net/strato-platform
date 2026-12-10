@@ -494,23 +494,26 @@ contract record CDPEngine is Ownable {
         // repay <= collateralWei * 10000 / (10000 + penaltyBps)
         uint coverageCap = (collateralWei * 10000) / (10000 + config.liquidationPenaltyBps);
 
-        // Repay amount capped by all constraints
-        bool capBinds = false;
-        uint repay = debtToCover;
-        if (repay > totalDebtWei)   repay = totalDebtWei;
-        if (repay > closeFactorCap) repay = closeFactorCap;
-        if (repay >= coverageCap) { repay = coverageCap; capBinds = true; }
-        require(repay > 0, "CDPEngine: nothing to liquidate");
-
-        uint collateralToSeize = 0;
-        uint penaltyWei = 0;
-
-        // Convert to scaled and clamp to vault's scaledDebt
-        uint scaledDebtToLiquidate = (repay * RAY) / assetState.rateAccumulator;
-        if (scaledDebtToLiquidate > borrowerVault.scaledDebt) {
-            scaledDebtToLiquidate = borrowerVault.scaledDebt;
+        // Underwater vaults, and vaults the close factor would leave below the floor, liquidate in full
+        bool underwater = coverageCap < totalDebtWei;
+        if (underwater || totalDebtWei <= config.debtFloor || totalDebtWei - closeFactorCap < config.debtFloor) {
+            closeFactorCap = totalDebtWei;
         }
+
+        // Repay amount capped by all constraints
+        uint repay = debtToCover;
+        if (repay > closeFactorCap) repay = closeFactorCap;
+        if (repay > coverageCap)    repay = coverageCap;
+
+        uint scaledDebtToLiquidate = repay == totalDebtWei
+            ? borrowerVault.scaledDebt
+            : (repay * RAY) / assetState.rateAccumulator;
         uint owedForDelta = (scaledDebtToLiquidate * assetState.rateAccumulator) / RAY;
+
+        uint penaltyWei = (owedForDelta * config.liquidationPenaltyBps) / 10000;
+        uint collateralToSeize = ((owedForDelta + penaltyWei) * config.unitScale) / priceCollWei;
+        if (collateralToSeize > borrowerVault.collateral) collateralToSeize = borrowerVault.collateral;
+        require(scaledDebtToLiquidate > 0 && owedForDelta > 0 && collateralToSeize > 0, "CDPEngine: liquidation too small");
 
         // Burn exact extinguished debt
         _burnUSDST(msg.sender, owedForDelta);
@@ -518,31 +521,31 @@ contract record CDPEngine is Ownable {
         borrowerVault.scaledDebt   -= scaledDebtToLiquidate;
         assetState.totalScaledDebt -= scaledDebtToLiquidate;
 
-        if (capBinds) {
-            collateralToSeize = borrowerVault.collateral;
-            uint collateralUSD = (collateralToSeize * priceCollWei) / config.unitScale;
-            penaltyWei = collateralUSD > owedForDelta ? (collateralUSD - owedForDelta) : 0;
-        } else {
-            penaltyWei = (owedForDelta * config.liquidationPenaltyBps) / 10000;
-            uint debtWithPenaltyWei = owedForDelta + penaltyWei;
-            collateralToSeize = (debtWithPenaltyWei * config.unitScale) / priceCollWei;
-            if (collateralToSeize > borrowerVault.collateral) {
-                collateralToSeize = borrowerVault.collateral;
-            }
-        }
-
         borrowerVault.collateral -= collateralToSeize;
         _cdpVault().seize(borrower, collateralAsset, msg.sender, collateralToSeize);
 
         uint finalDebtWei = (borrowerVault.scaledDebt * assetState.rateAccumulator) / RAY;
 
-        if (borrowerVault.collateral == 0) {
-            uint rem = (borrowerVault.scaledDebt * assetState.rateAccumulator) / RAY;
-            if (rem > 1) {
+        if (borrowerVault.scaledDebt > 0) {
+            if (repay == coverageCap) {
+                // Collateral exhausted: write the rest off, leftover dust collateral goes to the protocol
                 assetState.totalScaledDebt -= borrowerVault.scaledDebt;
                 borrowerVault.scaledDebt = 0;
-                badDebtUSDST[collateralAsset] += rem;
-                emit BadDebtRealized(collateralAsset, borrower, rem);
+                badDebtUSDST[collateralAsset] += finalDebtWei;
+                emit BadDebtRealized(collateralAsset, borrower, finalDebtWei);
+
+                uint dustCollateral = borrowerVault.collateral;
+                if (dustCollateral > 0) {
+                    borrowerVault.collateral = 0;
+                    _cdpVault().seize(borrower, collateralAsset, address(_feeCollector()), dustCollateral);
+                }
+            } else {
+                uint remainingCoverage = ((borrowerVault.collateral * priceCollWei) / config.unitScale * 10000)
+                    / (10000 + config.liquidationPenaltyBps);
+                require(
+                    finalDebtWei >= config.debtFloor && (!underwater || remainingCoverage >= config.debtFloor),
+                    "CDPEngine: liquidation leaves dust"
+                );
             }
         }
 

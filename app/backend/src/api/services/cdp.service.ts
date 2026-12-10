@@ -67,6 +67,9 @@ const {
 const RAY = BigInt(10) ** BigInt(27);
 const WAD = BigInt(10) ** BigInt(18);
 
+// Interest allowed for between quoting a full liquidation and the transaction landing, in seconds
+const LIQUIDATION_ACCRUAL_HORIZON = 86400n;
+
 
 /**
  * Generic Cirrus fetch for the CDPRegistry row.
@@ -1416,7 +1419,7 @@ export const getMaxLiquidatable = async (
   accessToken: string,
   userAddress: string,
   body: { collateralAsset: string; borrower: string }
-): Promise<{ maxAmount: string }> => {
+): Promise<{ maxAmount: string; debtToCover: string; maxPartialAmount: string }> => {
   
   const registry = await getCDPRegistry(accessToken, userAddress);
   
@@ -1427,7 +1430,7 @@ export const getMaxLiquidatable = async (
   // Get vault data for the borrower
   const vaultData = await getVault(accessToken, body.borrower, body.collateralAsset);
   if (!vaultData || vaultData.healthFactor >= 1.0) {
-    return { maxAmount: "0" };
+    return { maxAmount: "0", debtToCover: "0", maxPartialAmount: "0" };
   }
 
   // Get global state to calculate full debt amount
@@ -1449,7 +1452,9 @@ export const getMaxLiquidatable = async (
   }
 
   // Calculate total debt amount (Cap 1)
-  const rateAccumulator = BigInt(globalState.rateAccumulator);
+  // The accumulator is advanced to now, as CDPEngine._accrue does before it liquidates
+  const elapsed = BigInt(Math.floor(Date.now() / 1000)) - BigInt(globalState.lastAccrual);
+  const rateAccumulator = (BigInt(globalState.rateAccumulator) * rpow(BigInt(config.stabilityFeeRate), elapsed, RAY)) / RAY;
   const scaledDebt = BigInt(vaultData.scaledDebt);
   const totalDebtUSD = (scaledDebt * rateAccumulator) / RAY;
   
@@ -1478,23 +1483,33 @@ export const getMaxLiquidatable = async (
   const collateralUSD = (collateralAmount * price) / unitScale;
   const coverageCap = (collateralUSD * 10000n) / (10000n + liquidationPenaltyBps);
   
+  // Same rule as CDPEngine.liquidate: underwater vaults, and vaults the close factor would leave below the floor, liquidate in full
+  const debtFloor = BigInt(config.debtFloor || "0");
+  const liftCloseFactor = coverageCap < totalDebtUSD || totalDebtUSD <= debtFloor || totalDebtUSD - closeFactorCap < debtFloor;
+  const closeFactorLimit = liftCloseFactor ? totalDebtUSD : closeFactorCap;
+
   // Apply close factor and coverage caps
-  const actualMaxLiquidatable = BigInt(Math.min(
-    Number(closeFactorCap), 
-    Number(coverageCap)
-  ));
+  const actualMaxLiquidatable = closeFactorLimit < coverageCap ? closeFactorLimit : coverageCap;
   
   // Add a small buffer to prevent dust issues when liquidating the maximum amount
   // This ensures we can liquidate slightly more than the pure mathematical result
   const bufferWei = 100000n; // 100k wei buffer
   const maxLiquidatableWithBuffer = actualMaxLiquidatable + bufferWei;
   
+  // With the close factor lifted, an amount short of the engine's own cap leaves a remainder it rejects as dust.
+  // debtToCover is the whole debt: the engine clamps it to its cap and burns only what is owed
+  if (liftCloseFactor) {
+    const debtToCover = (totalDebtUSD * rpow(BigInt(config.stabilityFeeRate), LIQUIDATION_ACCRUAL_HORIZON, RAY)) / RAY + bufferWei;
+    const maxPartialAmount = actualMaxLiquidatable > debtFloor ? actualMaxLiquidatable - debtFloor : 0n;
+    return { maxAmount: actualMaxLiquidatable.toString(), debtToCover: debtToCover.toString(), maxPartialAmount: maxPartialAmount.toString() };
+  }
+
   // Final safety: ensure we never exceed the total debt amount
   const finalMaxLiquidatable = maxLiquidatableWithBuffer > totalDebtUSD 
     ? totalDebtUSD 
     : maxLiquidatableWithBuffer;
   
-  return { maxAmount: finalMaxLiquidatable.toString() };
+  return { maxAmount: finalMaxLiquidatable.toString(), debtToCover: finalMaxLiquidatable.toString(), maxPartialAmount: finalMaxLiquidatable.toString() };
 };
 
 // ----- Admin Service Methods (Owner Only) -----
