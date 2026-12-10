@@ -227,7 +227,7 @@ heliumOperatorPrecedenceForkBlock :: Integer
 heliumOperatorPrecedenceForkBlock = 1300000
 
 upquarkOperatorPrecedenceForkBlock :: Integer
-upquarkOperatorPrecedenceForkBlock = 1200000
+upquarkOperatorPrecedenceForkBlock = 1100000
 
 forktestOperatorPrecedenceForkBlock :: Integer
 forktestOperatorPrecedenceForkBlock = forktestForkBlock
@@ -358,7 +358,7 @@ isCodelessImportForkActive blockNum =
 storageCopyForkBlock :: Integer -> Integer
 storageCopyForkBlock net
   | net == heliumNetworkID = 1300000
-  | net == upquarkNetworkID = 1200000
+  | net == upquarkNetworkID = 1100000
   | net == forktestNetworkID = forktestForkBlock
   | otherwise = 0
 
