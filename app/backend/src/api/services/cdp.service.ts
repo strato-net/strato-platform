@@ -103,7 +103,8 @@ export const getCDPRegistry = async (
         "WAD::text," +
         `collateralConfigs:${CDPEngine}-collateralConfigs(asset:key,CollateralConfig:value),` +
         `collateralGlobalStates:${CDPEngine}-collateralGlobalStates(asset:key,CollateralGlobalState:value),` +
-        `isSupportedAsset:${CDPEngine}-isSupportedAsset(asset:key,value)` +
+        `isSupportedAsset:${CDPEngine}-isSupportedAsset(asset:key,value),` +
+        `badDebtUSDST:${CDPEngine}-badDebtUSDST(asset:key,value::text)` +
       ")",
       "cdpVault:cdpVault_fkey(address,registry)",
       "priceOracle:priceOracle_fkey(address," +
@@ -944,7 +945,10 @@ export const getMaxMint = async (
 
   // Check debt ceiling constraint
   if (maxAmount > 0n && config.debtCeiling && BigInt(config.debtCeiling) > 0n) {
-    const assetDebtUSD = (BigInt(globalState?.totalScaledDebt || "0") * currentRateAccumulator) / RAY;
+    const badDebtUSD = BigInt(registry.cdpEngine.badDebtUSDST?.find(
+      (b: any) => b.asset.toLowerCase() === body.asset.toLowerCase()
+    )?.value || "0");
+    const assetDebtUSD = (BigInt(globalState?.totalScaledDebt || "0") * currentRateAccumulator) / RAY + badDebtUSD;
     const debtCeiling = BigInt(config.debtCeiling);
     
     if (assetDebtUSD + maxAmount > debtCeiling) {
