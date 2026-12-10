@@ -612,6 +612,9 @@ contract record CDPEngine is Ownable {
         require(stabilityFeeRate >= RAY, "CDPEngine: stability fee too low");
         if (debtCeiling > 0) { require(debtFloor <= debtCeiling, "CDPEngine: debt floor above ceiling"); }
 
+        // Must run before the rate is overwritten, so elapsed time accrues at the old rate.
+        if (collateralGlobalStates[asset].lastAccrual != 0) { _accrue(asset); }
+
         CollateralConfig storage config = collateralConfigs[asset];
         if (config.unitScale == 0) {
             // First listing: membership and scale come from the token itself, not from calldata.
