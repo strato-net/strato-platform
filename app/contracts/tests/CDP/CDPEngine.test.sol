@@ -2053,6 +2053,30 @@ contract Describe_CDPEngine {
         require(debtFinal == 800e18, "Final debt should be exactly 800");
     }
 
+    function it_stability_fee_rate_change_is_not_retroactive() {
+        fastForward(1);
+        m.adminRegistry().castVoteOnIssue(address(cdpEngine), "setCollateralAssetParams",
+            collateralTokenAddress, LIQUIDATION_RATIO, 160e16, LIQUIDATION_PENALTY_BPS, CLOSE_FACTOR_BPS,
+            2e27, DEBT_FLOOR, DEBT_CEILING, false
+        );
+        _openPositionForStabilityFeeMath(2000e18, 100e18);
+
+        // 1s at 2x, then raise to 4x: the elapsed second must settle at 2x
+        fastForward(1);
+        m.adminRegistry().castVoteOnIssue(address(cdpEngine), "setCollateralAssetParams",
+            collateralTokenAddress, LIQUIDATION_RATIO, 160e16, LIQUIDATION_PENALTY_BPS, CLOSE_FACTOR_BPS,
+            4e27, DEBT_FLOOR, DEBT_CEILING, false
+        );
+        (uint256 rateAtChange, , ) = cdpEngine.collateralGlobalStates(collateralTokenAddress);
+        require(rateAtChange == 2e27, "rate change should accrue at the old rate first");
+
+        // 1s at 4x: 2 * 4 = 8 (retroactive would be 1 * 4^2 = 16)
+        fastForward(1);
+        cdpEngine.repay(collateralTokenAddress, 1);
+        (uint256 rateAfter, , ) = cdpEngine.collateralGlobalStates(collateralTokenAddress);
+        require(rateAfter == 8e27, "new rate should apply only from the change onward");
+    }
+
     function it_stability_fee_manual_example_repay_rounding_after_accrual() {
         // Same simple factor for deterministic hand math.
         m.adminRegistry().castVoteOnIssue(address(cdpEngine), "setCollateralAssetParams",
