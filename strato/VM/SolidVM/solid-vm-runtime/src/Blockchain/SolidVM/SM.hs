@@ -99,7 +99,7 @@ import Blockchain.EthConf (ethConf)
 import qualified Blockchain.EthConf.Model as Conf
 import qualified Blockchain.SolidVM.Environment as Env
 import Blockchain.SolidVM.CodeCollectionDB
-import Blockchain.Forks (isOperatorPrecedenceForkActive, isConstructorPublicationForkActive, isRlpEncodeForkActive, isCaughtFailureForkActive, isArgReferenceForkActive, isCodelessImportForkActive, isMemoryReferenceForkActive, isStorageCopyForkActive)
+import Blockchain.Forks (isOperatorPrecedenceForkActive, isConstructorPublicationForkActive, isRlpEncodeForkActive, isCaughtFailureForkActive, isArgReferenceForkActive, isCodelessImportForkActive, isMemoryReferenceForkActive, isStorageCopyForkActive, isVariableTypeForkActive)
 import Blockchain.SolidVM.Exception
 import Blockchain.Data.VmTrace
 import Blockchain.SolidVM.GasInfo
@@ -1262,7 +1262,8 @@ parseOptionsForCurrentBlock = do
   blockNum <- blockHeaderBlockNumber . Env.blockHeader <$> getEnv
   pure defaultParseOptions
     { parseLegacyOperatorPrecedence = not (isOperatorPrecedenceForkActive blockNum),
-      parseCheckImportTargets = isCodelessImportForkActive blockNum
+      parseCheckImportTargets = isCodelessImportForkActive blockNum,
+      parseVariablesKeepTypes = isVariableTypeForkActive blockNum
     }
 
 -- | Values as 'rlpEncodeValue' should see them at the current block: before
