@@ -231,7 +231,7 @@ test("an unknown custody tx is left for manual resolution", async () => {
   });
 });
 
-test("the journal forgets finished withdrawals and stale unproposed payouts", async () => {
+test("the journal forgets finished withdrawals but retains active unproposed payouts", async () => {
   const finished = proposalFor(withdrawal("501", 1), 60);
   const stale = proposalFor(withdrawal("502", 1), 61);
   const live = proposalFor(withdrawal("503", 1), 62);
@@ -245,7 +245,7 @@ test("the journal forgets finished withdrawals and stale unproposed payouts", as
   await withdrawalProposalJournal.prune(["501"], Date.now() + 2 * 24 * 60 * 60 * 1000);
 
   assert.equal(await withdrawalProposalJournal.get(finished.safeTxHash), undefined);
-  assert.equal(await withdrawalProposalJournal.get(stale.safeTxHash), undefined);
+  assert.ok(await withdrawalProposalJournal.get(stale.safeTxHash));
   assert.ok(await withdrawalProposalJournal.get(live.safeTxHash));
 });
 

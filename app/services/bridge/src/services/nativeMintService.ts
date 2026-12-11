@@ -1,7 +1,9 @@
 import {
+  AbiCoder,
   Contract,
   Interface,
   JsonRpcProvider,
+  keccak256,
   Signature,
   Wallet,
 } from "ethers";
@@ -45,6 +47,8 @@ export interface NativeMintRequest extends NativeMintAttestation {
 const NATIVE_MINT_ABI = [
   "function mintRepresentationWithAttestation((uint256 sourceChainId,address sourceBridge,uint256 destinationChainId,address destinationBridge,uint256 sourceWithdrawalId,address stratoToken,address representationToken,address recipient,uint256 amount,uint256 notBefore,uint256 deadline) attestation, bytes[] signatures)",
   "function maxAttestationValiditySeconds() view returns (uint256)",
+  "function processedMints(bytes32 mintId) view returns (bool)",
+  "function cancelledMints(bytes32 mintId) view returns (bool)",
   "event RepresentationMinted(uint256 sourceChainId,address indexed sourceBridge,uint256 indexed sourceWithdrawalId,address indexed stratoToken,address representationToken,address recipient,uint256 amount,bytes32 mintId)",
 ];
 
@@ -239,6 +243,48 @@ export const executeNativeMint = async (
   return receipt.hash;
 };
 
+export const computeNativeMintId = (
+  sourceChainId: string | bigint,
+  sourceBridge: string,
+  sourceWithdrawalId: string | bigint,
+): string =>
+  keccak256(
+    AbiCoder.defaultAbiCoder().encode(
+      ["uint256", "address", "uint256"],
+      [BigInt(sourceChainId), safeChecksum(sourceBridge), BigInt(sourceWithdrawalId)],
+    ),
+  );
+
+export const getNativeMintOnChainState = async (
+  request: NativeMintRequest,
+): Promise<{ mintId: string; processed: boolean; cancelled: boolean; expired: boolean }> => {
+  const attestation = normalizeAttestation(request.attestation);
+  const mintId = computeNativeMintId(
+    attestation.sourceChainId,
+    attestation.sourceBridge,
+    attestation.sourceWithdrawalId,
+  );
+  const provider = new JsonRpcProvider(
+    getChainRpcUrl(BigInt(attestation.destinationChainId)),
+  );
+  const bridge = new Contract(
+    safeChecksum(attestation.destinationBridge),
+    NATIVE_MINT_ABI,
+    provider,
+  );
+  const processed = Boolean(await bridge.processedMints(mintId));
+  let cancelled = false;
+  try {
+    cancelled = Boolean(await bridge.cancelledMints(mintId));
+  } catch {
+    cancelled = false;
+  }
+  const latestBlock = await provider.getBlock("latest");
+  // Fail safe when RPC cannot supply chain timestamp: never declare a mint expired from local wall clock.
+  const expired = latestBlock ? BigInt(latestBlock.timestamp) > BigInt(attestation.deadline) : false;
+  return { mintId, processed, cancelled, expired };
+};
+
 export const getExistingNativeMintTxHash = async (
   request: NativeMintRequest,
 ): Promise<string | null> => {
@@ -246,6 +292,18 @@ export const getExistingNativeMintTxHash = async (
   const provider = new JsonRpcProvider(
     getChainRpcUrl(BigInt(attestation.destinationChainId)),
   );
+  const bridgeAddr = safeChecksum(attestation.destinationBridge);
+  const bridge = new Contract(bridgeAddr, NATIVE_MINT_ABI, provider);
+  const mintId = computeNativeMintId(
+    attestation.sourceChainId,
+    attestation.sourceBridge,
+    attestation.sourceWithdrawalId,
+  );
+  const isProcessed = Boolean(await bridge.processedMints(mintId));
+  if (!isProcessed) {
+    return null;
+  }
+
   const topics = nativeMintInterface.encodeFilterTopics(
     "RepresentationMinted",
     [
@@ -259,25 +317,34 @@ export const getExistingNativeMintTxHash = async (
       null,
     ],
   );
-  const logs = await provider.getLogs({
-    address: safeChecksum(attestation.destinationBridge),
-    topics,
-    fromBlock: 0,
-    toBlock: "latest",
-  });
+  const latest = await provider.getBlockNumber();
+  const WINDOW = 800;
+  const MAX_LOOKBACK = 80000;
+  const minBlock = Math.max(0, latest - MAX_LOOKBACK);
 
-  for (const log of logs.reverse()) {
-    const parsed = nativeMintInterface.parseLog(log);
-    if (!parsed) continue;
-    const args = parsed.args;
-    if (
-      BigInt(args.sourceChainId.toString()) === BigInt(attestation.sourceChainId) &&
-      safeChecksum(args.representationToken) === safeChecksum(attestation.representationToken) &&
-      safeChecksum(args.recipient) === safeChecksum(attestation.recipient) &&
-      BigInt(args.amount.toString()) === BigInt(attestation.amount)
-    ) {
-      return log.transactionHash;
+  for (let toBlock = latest; toBlock >= minBlock; toBlock -= WINDOW) {
+    const fromBlock = Math.max(minBlock, toBlock - WINDOW + 1);
+    const logs = await provider.getLogs({
+      address: bridgeAddr,
+      topics,
+      fromBlock,
+      toBlock,
+    });
+
+    for (const log of logs.reverse()) {
+      const parsed = nativeMintInterface.parseLog(log);
+      if (!parsed) continue;
+      const args = parsed.args;
+      if (
+        BigInt(args.sourceChainId.toString()) === BigInt(attestation.sourceChainId) &&
+        safeChecksum(args.representationToken) === safeChecksum(attestation.representationToken) &&
+        safeChecksum(args.recipient) === safeChecksum(attestation.recipient) &&
+        BigInt(args.amount.toString()) === BigInt(attestation.amount)
+      ) {
+        return log.transactionHash;
+      }
     }
+    if (fromBlock === minBlock) break;
   }
 
   return null;

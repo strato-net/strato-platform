@@ -206,12 +206,18 @@ export async function createWithdrawalProposals(
   if (stratoTokens.length > 0) {
     const factors = await getRebaseFactors(stratoTokens);
     for (const withdrawal of withdrawals) {
-      const factor = factors.get(withdrawal.stratoToken);
+      const normalizedToken = withdrawal.stratoToken.toLowerCase().replace(/^0x/, "");
+      const factor = factors.get(normalizedToken);
       if (factor) {
         const original = BigInt(withdrawal.externalTokenAmount);
         const adjusted = (original * factor) / WAD;
         logInfo("SafeHelper", `Rebasing withdrawal ${withdrawal.withdrawalId}: ${original} → ${adjusted} (factor=${factor})`);
         withdrawal.externalTokenAmount = adjusted.toString();
+        // Force Safe review whenever a rebase multiplier scales payout upward beyond the original pre-rebase amount
+        if (withdrawal.useHotWallet && adjusted > original) {
+          logInfo("SafeHelper", `Routing upward-rebased withdrawal ${withdrawal.withdrawalId} to main Safe instead of hot wallet`);
+          withdrawal.useHotWallet = false;
+        }
       }
     }
   }
