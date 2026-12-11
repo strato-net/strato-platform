@@ -377,6 +377,21 @@ const previewRedeemShares = (assets: bigint, totalAssets: bigint, totalShares: b
   return (assets * totalShares) / totalAssets;
 };
 
+// Mirrors YieldVault._freeIdleForInstantWithdrawals: the open queue reserves what it is owed
+// (queued shares at the current price, rounded up); only free idle beyond that is instant.
+const getInstantIdleAssets = (
+  freeIdleAssets: bigint,
+  queuedShares: bigint,
+  activeAssets: bigint,
+  totalShares: bigint
+): bigint => {
+  const queuedAssets =
+    queuedShares > 0n && activeAssets > 0n && totalShares > 0n
+      ? (queuedShares * activeAssets + totalShares - 1n) / totalShares
+      : previewRedeemAssets(queuedShares, activeAssets, totalShares);
+  return freeIdleAssets > queuedAssets ? freeIdleAssets - queuedAssets : 0n;
+};
+
 const tokenDecimalsUnit = (underlyingDecimals: number): bigint => {
   const d =
     Number.isFinite(underlyingDecimals) && underlyingDecimals >= 0 && underlyingDecimals <= 78
@@ -1576,16 +1591,15 @@ export const getYieldVaultInfo = async (
   const totalQueuedShares = parseBigIntLike(vaultState.totalQueuedShares);
   const minIdleRequirement =
     minIdleBps > 0n ? (activeAssets * minIdleBps + 9999n) / 10000n : 0n;
+  const instantIdleAssets = getInstantIdleAssets(freeIdleAssets, totalQueuedShares, activeAssets, totalShares);
   const maxDeploy =
-    totalQueuedShares > 0n || freeIdleAssets <= minIdleRequirement
-      ? 0n
-      : freeIdleAssets - minIdleRequirement;
+    instantIdleAssets <= minIdleRequirement ? 0n : instantIdleAssets - minIdleRequirement;
   const deployBlockedReason =
-    totalQueuedShares > 0n
-      ? "Withdrawal queue is open"
-      : freeIdleAssets <= minIdleRequirement
-        ? "Idle reserve requirement reached"
-        : null;
+    maxDeploy > 0n
+      ? null
+      : freeIdleAssets > minIdleRequirement
+        ? "Idle cash is reserved for the withdrawal queue"
+        : "Idle reserve requirement reached";
 
   let assetPrice = 0n;
   {
@@ -1821,11 +1835,10 @@ export const getYieldVaultUserInfo = async (
     projectedActiveAssets,
     totalShares
   );
-  const idleShares = totalQueuedShares > 0n ? 0n : previewRedeemShares(freeIdleAssets, activeAssets, totalShares);
+  const instantIdleAssets = getInstantIdleAssets(freeIdleAssets, totalQueuedShares, activeAssets, totalShares);
+  const idleShares = previewRedeemShares(instantIdleAssets, activeAssets, totalShares);
   const maxRedeem = userShares < idleShares ? userShares : idleShares;
-  const maxWithdraw = totalQueuedShares > 0n
-    ? 0n
-    : redeemableAssets < freeIdleAssets ? redeemableAssets : freeIdleAssets;
+  const maxWithdraw = redeemableAssets < instantIdleAssets ? redeemableAssets : instantIdleAssets;
   const claimableAssets = parseBigIntLike(claimableAssetsRaw);
   const activeRequestId = parseBigIntLike(activeRequestIdRaw);
 
