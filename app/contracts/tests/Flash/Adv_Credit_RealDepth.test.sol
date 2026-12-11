@@ -368,14 +368,17 @@ contract Describe_Adv_Credit_RealDepth {
 
     // ═════════════════════════════════════════════════════════════════════════
     // H-2 (b) — the same loop with the liquidator's OWN capital and NO sale.
-    //           This is the CDPEngine flaw in isolation, with FlashMint removed.
+    //           This is the CDPEngine in isolation, with FlashMint removed: the vault is
+    //           underwater, so the close factor is lifted and ONE call clears it.
     // ═════════════════════════════════════════════════════════════════════════
     function it_bb_h2_own_capital_loop_completes_at_full_size() public {
         _newColl();
         address v = _openThenGap(1500000e18, 39e18);
         (uint col0, uint sd0) = cdp.vaults(v, curColl);
         uint closeFactorCap = ((sd0 * RAY) / RAY * CF) / 10000;
+        uint coverageCap = ((col0 * curPrice) / WAD * 10000) / (10000 + PEN);
         uint bad0 = cdp.badDebtUSDST(curColl);
+        uint feeColl0 = IERC20(curColl).balanceOf(address(m.feeCollector()));
 
         LoopLiquidator ll = new LoopLiquidator();
         ll.init(address(fm), address(cdp), USDST);
@@ -384,8 +387,11 @@ contract Describe_Adv_Credit_RealDepth {
 
         (uint col1, uint sd1) = cdp.vaults(v, curColl);
         uint seizedUSD = (ll.totalSeized() * curPrice) / WAD;
+        uint feeCollGain = IERC20(curColl).balanceOf(address(m.feeCollector())) - feeColl0;
+        uint paidFor = ((ll.totalRepaid() + (ll.totalRepaid() * PEN) / 10000) * WAD) / curPrice;
 
         log("H2b closeFactor cap for ONE call : " + string(closeFactorCap));
+        log("H2b coverage cap (collateral/1.10): " + string(coverageCap));
         log("H2b rounds in ONE tx             : " + string(ll.rounds()));
         log("H2b debt repaid                  : " + string(ll.totalRepaid()));
         log("H2b collateral seized (wei)      : " + string(ll.totalSeized()));
@@ -397,12 +403,15 @@ contract Describe_Adv_Credit_RealDepth {
         log("H2b victim collateral before/after: " + string(col0) + " / " + string(col1));
         log("H2b badDebt created              : " + string(cdp.badDebtUSDST(curColl) - bad0));
         log("H2b CDPReserve delta             : " + string(usdstT.balanceOf(address(reserve))));
+        log("H2b FeeCollector COLL gain (wei) : " + string(feeCollGain));
 
-        require(ll.rounds() > 1, "DEMONSTRATED: the closeFactor loop works at FULL size with capital");
-        require(ll.totalRepaid() > closeFactorCap, "more than the close factor extinguished in one tx");
-        require(ll.totalSeized() == col0, "100% of collateral taken despite the 50% close factor");
-        require(col1 == 0, "vault stripped");
-        require(cdp.badDebtUSDST(curColl) > bad0, "bad debt realized at full size");
+        require(ll.rounds() == 1, "DEMONSTRATED: one liquidate() call cleared the vault at FULL size with capital");
+        require(coverageCap > closeFactorCap && ll.totalRepaid() == coverageCap,
+            "close factor lifted: the call repaid all the collateral covers, more than the close factor cap");
+        require(col1 == 0 && sd1 == 0, "vault left with no collateral and no debt");
+        require(ll.totalSeized() == paidFor, "liquidator seized only what the burned debt + penalty buys");
+        require(ll.totalSeized() + feeCollGain == col0, "collateral conserved: the leftover dust went to the FeeCollector");
+        require(cdp.badDebtUSDST(curColl) - bad0 == (sd0 * RAY) / RAY - ll.totalRepaid(), "residual realized as bad debt at full size");
         // FlashMint is not required for any of the above.
         require(_quote(ll.totalSeized()) < ll.totalRepaid(),
             "BOUND: the oracle-mark gain is not realizable through the only venue that exists");

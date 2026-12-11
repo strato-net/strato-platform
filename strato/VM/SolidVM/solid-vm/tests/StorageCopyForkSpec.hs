@@ -183,7 +183,7 @@ spec :: Spec
 spec = describe "storage-copy activation" $ do
   it "schedules the public networks and activates new networks at genesis" $ do
     storageCopyForkBlock heliumNetworkID `shouldBe` 1300000
-    storageCopyForkBlock upquarkNetworkID `shouldBe` 1200000
+    storageCopyForkBlock upquarkNetworkID `shouldBe` 1100000
     storageCopyForkBlock 7381244120123405172 `shouldBe` 10000
     storageCopyForkBlock 42 `shouldBe` 0
 

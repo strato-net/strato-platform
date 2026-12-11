@@ -56,6 +56,8 @@ contract FailingAccrualToken is ERC20 {
 contract Describe_YieldVault {
     uint public INFINITY = 2 ** 256 - 1;
     uint public WAD = 1e18;
+    uint public MIN_LIQ = 1000;
+    address public DEAD_SHARES = address(0x000000000000000000000000000000000000dEaD);
     uint public MAX_RATE = 1000000021979553151239153027;
     uint public MONTH = 2592000;
 
@@ -121,6 +123,65 @@ contract Describe_YieldVault {
             reverted = true;
         }
         require(reverted, "double init should revert");
+    }
+
+    function it_first_deposit_locks_minimum_liquidity() public {
+        User alice = new User();
+        User bob = new User();
+
+        require(vault.previewDeposit(MIN_LIQ) == 0, "dust first deposit should preview zero shares");
+        require(vault.previewDeposit(100e18) == 100e18 - MIN_LIQ, "first deposit preview should net the locked shares");
+
+        m.adminRegistry().castVoteOnIssue(asset, "mint", address(alice), MIN_LIQ);
+        alice.do(asset, "approve", address(vault), INFINITY);
+        bool reverted = false;
+        try alice.do(address(vault), "deposit(uint256,address)", MIN_LIQ, address(alice)) {
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "dust first deposit should revert");
+
+        _mintAndDeposit(alice, 100e18);
+        _mintAndDeposit(bob, 100e18);
+
+        require(IERC20(address(vault)).balanceOf(DEAD_SHARES) == MIN_LIQ, "minimum liquidity should be locked once");
+        require(IERC20(address(vault)).balanceOf(address(alice)) == 100e18 - MIN_LIQ, "first depositor should receive the remainder");
+        require(IERC20(address(vault)).balanceOf(address(bob)) == 100e18, "later deposits should mint at the vault rate");
+        require(vault.totalSupply() == 200e18, "supply should match deposited assets");
+    }
+
+    function it_first_mint_locks_minimum_liquidity() public {
+        User alice = new User();
+
+        require(vault.previewMint(100e18) == 100e18 + MIN_LIQ, "first mint preview should add the locked shares");
+
+        m.adminRegistry().castVoteOnIssue(asset, "mint", address(alice), 100e18 + MIN_LIQ);
+        alice.do(asset, "approve", address(vault), INFINITY);
+        alice.do(address(vault), "mint(uint256,address)", 100e18, address(alice));
+
+        require(IERC20(asset).balanceOf(address(alice)) == 0, "first mint should charge the locked shares on top");
+        require(IERC20(address(vault)).balanceOf(address(alice)) == 100e18, "minter should receive the requested shares");
+        require(IERC20(address(vault)).balanceOf(DEAD_SHARES) == MIN_LIQ, "minimum liquidity should be locked");
+    }
+
+    function it_donation_cannot_round_away_a_later_deposit() public {
+        User attacker = new User();
+        User victim = new User();
+
+        m.adminRegistry().castVoteOnIssue(asset, "mint", address(attacker), 100e18);
+        attacker.do(asset, "approve", address(vault), INFINITY);
+        attacker.do(address(vault), "deposit(uint256,address)", MIN_LIQ + 1, address(attacker));
+        attacker.do(asset, "transfer", address(vault), 50e18);
+
+        _mintAndDeposit(victim, 100e18);
+
+        uint victimShares = IERC20(address(vault)).balanceOf(address(victim));
+        uint attackerShares = IERC20(address(vault)).balanceOf(address(attacker));
+        victim.do(address(vault), "redeem(uint256,address,address)", victimShares, address(victim), address(victim));
+        attacker.do(address(vault), "redeem(uint256,address,address)", attackerShares, address(attacker), address(attacker));
+
+        require(IERC20(asset).balanceOf(address(victim)) > 99e18, "victim should keep the deposit");
+        require(IERC20(asset).balanceOf(address(attacker)) < 51e18, "attacker should forfeit the donation");
     }
 
     function it_initializes_accrual_as_an_opt_in_feature() public {
@@ -209,6 +270,48 @@ contract Describe_YieldVault {
         require(vault.totalAssets() == 170e18, "active assets reflect realized write-down");
     }
 
+    function it_reportStrategyLoss_while_paused_shares_the_loss_before_exits_reopen() public {
+        User alice = new User();
+        User bob = new User();
+        User strategy = new User();
+
+        _mintAndDeposit(alice, 500e18);
+        _mintAndDeposit(bob, 500e18);
+        _approveStrategy(address(strategy));
+        vault.deployCapital(address(strategy), 500e18);
+
+        vault.pause();
+        vault.reportStrategyLoss(address(strategy), 400e18);
+        require(vault.totalAssets() == 600e18, "loss should be written down while paused");
+        vault.unpause();
+
+        bob.do(address(vault), "redeem(uint256,address,address)", 500e18, address(bob), address(bob));
+        require(IERC20(asset).balanceOf(address(bob)) == 300e18, "an exit after unpause should carry its share of the loss");
+    }
+
+    function it_reportStrategyLoss_while_paused_lowers_the_accrual_base() public {
+        User alice = new User();
+        User distributor = new User();
+        User strategy = new User();
+
+        _mintAndDeposit(alice, 1000e18);
+        _approveStrategy(address(strategy));
+        vault.deployCapital(address(strategy), 900e18);
+
+        m.adminRegistry().castVoteOnIssue(asset, "mint", address(distributor), 100e18);
+        distributor.do(asset, "approve", address(vault), INFINITY);
+        _configureFundedAccrual(distributor, MAX_RATE);
+
+        vault.pause();
+        fastForward(MONTH);
+        vault.reportStrategyLoss(address(strategy), 900e18);
+        require(vault.accrualBaseAssets() == 100e18, "lost assets should leave the accrual base");
+
+        vault.unpause();
+        uint credited = vault.accrue();
+        require(credited > 5e18 && credited < 6e18, "elapsed reward should not be paid on lost assets");
+    }
+
     function it_pause_blocks_new_entry_and_admin_mutation_but_allows_unwind() public {
         User alice = new User();
         User strategy = new User();
@@ -246,12 +349,8 @@ contract Describe_YieldVault {
         }
         require(reverted, "queue processing should revert when paused");
 
-        reverted = false;
-        try vault.reportStrategyLoss(address(strategy), 1e18) {
-        } catch {
-            reverted = true;
-        }
-        require(reverted, "loss write-down should revert when paused");
+        vault.reportStrategyLoss(address(strategy), 1e18);
+        require(vault.deployedAssets() == 59e18, "loss write-down should still work while paused");
 
         m.adminRegistry().castVoteOnIssue(asset, "mint", address(strategy), 60e18);
         strategy.do(asset, "approve", address(vault), INFINITY);
@@ -266,15 +365,16 @@ contract Describe_YieldVault {
         _mintAndDeposit(alice, 100e18);
         _approveStrategy(address(strategy));
         vault.deployCapital(address(strategy), 80e18);
-        alice.do(address(vault), "redeemOrQueue(uint256,address,address)", 100e18, address(alice), address(alice));
+        uint256 aliceShares = 100e18 - MIN_LIQ;
+        alice.do(address(vault), "redeemOrQueue(uint256,address,address)", aliceShares, address(alice), address(alice));
 
         uint64 requestId = vault.activeRequestId(address(alice));
         require(requestId == 1, "alice should receive first queue id");
         require(vault.queueHead() == requestId, "head should point to alice");
         require(vault.queueTail() == requestId, "tail should point to alice");
         require(IERC20(address(vault)).balanceOf(address(alice)) == 0, "owner balance should move into escrow");
-        require(IERC20(address(vault)).balanceOf(address(vault)) == 100e18, "queued shares should sit in vault custody");
-        require(vault.totalQueuedShares() == 100e18, "queued shares should be tracked");
+        require(IERC20(address(vault)).balanceOf(address(vault)) == aliceShares, "queued shares should sit in vault custody");
+        require(vault.totalQueuedShares() == aliceShares, "queued shares should be tracked");
     }
 
     function it_redeemOrQueue_pays_immediately_when_fully_liquid() public {
@@ -287,7 +387,7 @@ contract Describe_YieldVault {
         uint assetsReceived = IERC20(asset).balanceOf(address(alice)) - aliceBefore;
 
         require(assetsReceived >= 40e18 - 1 && assetsReceived <= 40e18, "immediate path should pay preview assets");
-        require(IERC20(address(vault)).balanceOf(address(alice)) == 60e18, "shares should be burned immediately");
+        require(IERC20(address(vault)).balanceOf(address(alice)) == 60e18 - MIN_LIQ, "shares should be burned immediately");
         require(vault.totalQueuedShares() == 0, "nothing should be queued");
         require(vault.activeRequestId(address(alice)) == 0, "no queue request should exist");
     }
@@ -301,17 +401,18 @@ contract Describe_YieldVault {
         _approveStrategy(address(strategy));
         vault.deployCapital(address(strategy), 80e18);
 
-        alice.do(address(vault), "redeemOrQueue(uint256,address,address)", 100e18, receiver, address(alice));
+        uint256 aliceShares = 100e18 - MIN_LIQ;
+        alice.do(address(vault), "redeemOrQueue(uint256,address,address)", aliceShares, receiver, address(alice));
 
         require(IERC20(address(vault)).balanceOf(address(alice)) == 0, "owner should hold no active shares");
-        require(IERC20(address(vault)).balanceOf(address(vault)) == 100e18, "all queued shares should sit in escrow");
+        require(IERC20(address(vault)).balanceOf(address(vault)) == aliceShares, "all queued shares should sit in escrow");
         uint64 requestId = vault.activeRequestId(address(alice));
         require(requestId != 0, "request should exist");
         (uint256 shares, address reqReceiver,, bool exists) = vault.requests(requestId);
         require(exists, "request should be live");
-        require(shares == 100e18, "full request should queue");
+        require(shares == aliceShares, "full request should queue");
         require(reqReceiver == receiver, "receiver should be stored");
-        require(vault.totalQueuedShares() == 100e18, "queued share total should increase");
+        require(vault.totalQueuedShares() == aliceShares, "queued share total should increase");
     }
 
     function it_restricts_users_to_one_active_request() public {
@@ -336,14 +437,14 @@ contract Describe_YieldVault {
 
         m.adminRegistry().castVoteOnIssue(asset, "mint", address(this), 100e18);
         IERC20(asset).approve(address(vault), INFINITY);
-        vault.deposit(100e18, address(this));
+        uint256 myShares = vault.deposit(100e18, address(this));
         _approveStrategy(address(strategy));
         vault.deployCapital(address(strategy), 80e18);
-        vault.requestRedeem(100e18, address(this), address(this));
+        vault.requestRedeem(myShares, address(this), address(this));
 
         vault.cancelRequest();
 
-        require(IERC20(address(vault)).balanceOf(address(this)) == 100e18, "queued shares should return to user");
+        require(IERC20(address(vault)).balanceOf(address(this)) == myShares, "queued shares should return to user");
         require(vault.activeRequestId(address(this)) == 0, "request id should clear");
         require(vault.queueHead() == 0, "head should clear");
         require(vault.queueTail() == 0, "tail should clear");
@@ -362,7 +463,7 @@ contract Describe_YieldVault {
         _approveStrategy(address(strategy));
         vault.deployCapital(address(strategy), 250e18);
 
-        alice.do(address(vault), "requestRedeem(uint256,address,address)", 100e18, address(alice), address(alice));
+        alice.do(address(vault), "requestRedeem(uint256,address,address)", 100e18 - MIN_LIQ, address(alice), address(alice));
         bob.do(address(vault), "requestRedeem(uint256,address,address)", 100e18, address(bob), address(bob));
         charlie.do(address(vault), "requestRedeem(uint256,address,address)", 100e18, address(charlie), address(charlie));
 
@@ -386,7 +487,7 @@ contract Describe_YieldVault {
         _mintAndDeposit(alice, 100e18);
         _approveStrategy(address(strategy));
         vault.deployCapital(address(strategy), 80e18);
-        alice.do(address(vault), "requestRedeem(uint256,address,address)", 100e18, address(alice), address(alice));
+        alice.do(address(vault), "requestRedeem(uint256,address,address)", 100e18 - MIN_LIQ, address(alice), address(alice));
 
         (uint256 processed, uint256 burnedShares, uint256 reservedAssets) = vault.processQueue(1, INFINITY);
 
@@ -395,11 +496,11 @@ contract Describe_YieldVault {
         require(reservedAssets == 20e18, "only idle-sized assets should reserve");
         require(vault.claimableAssets(address(alice)) == 20e18, "claimable assets should increase");
         require(vault.totalClaimableAssets() == 20e18, "global claimables should increase");
-        require(vault.totalQueuedShares() == 80e18, "remaining queued shares should stay pending");
+        require(vault.totalQueuedShares() == 80e18 - MIN_LIQ, "remaining queued shares should stay pending");
         uint64 requestId = vault.activeRequestId(address(alice));
         (uint256 remainingShares,, , bool exists) = vault.requests(requestId);
         require(exists, "request should still exist");
-        require(remainingShares == 80e18, "request should keep remaining shares");
+        require(remainingShares == 80e18 - MIN_LIQ, "request should keep remaining shares");
     }
 
     function it_processQueue_partial_fill_respects_asset_budget_at_non_unit_rate() public {
@@ -416,12 +517,13 @@ contract Describe_YieldVault {
         strategy.do(asset, "approve", address(vault), INFINITY);
         vault.returnCapital(address(strategy), 6e18);
 
-        alice.do(address(vault), "requestRedeem(uint256,address,address)", 3e18, address(alice), address(alice));
+        uint256 aliceShares = 3e18 - MIN_LIQ;
+        alice.do(address(vault), "requestRedeem(uint256,address,address)", aliceShares, address(alice), address(alice));
 
         (uint256 processed, uint256 burnedShares, uint256 reservedAssets) = vault.processQueue(1, 1e18);
 
         require(processed == 1, "partial head processing should count as one processed request");
-        require(burnedShares > 0 && burnedShares < 3e18, "partial branch should burn some but not all shares");
+        require(burnedShares > 0 && burnedShares < aliceShares, "partial branch should burn some but not all shares");
         require(reservedAssets > 0, "partial branch should reserve assets");
         require(reservedAssets <= 1e18, "partial branch must respect the asset budget");
         require(vault.claimableAssets(address(alice)) == reservedAssets, "claimable assets should match reserved amount");
@@ -429,7 +531,7 @@ contract Describe_YieldVault {
         uint64 requestId = vault.activeRequestId(address(alice));
         (uint256 remainingShares,, , bool exists) = vault.requests(requestId);
         require(exists, "request should remain open after partial fill");
-        require(remainingShares + burnedShares == 3e18, "partial fill should conserve requested shares");
+        require(remainingShares + burnedShares == aliceShares, "partial fill should conserve requested shares");
     }
 
     function it_processQueue_fully_processes_fifo_before_next_request() public {
@@ -442,7 +544,8 @@ contract Describe_YieldVault {
         _approveStrategy(address(strategy));
         vault.deployCapital(address(strategy), 120e18);
 
-        alice.do(address(vault), "requestRedeem(uint256,address,address)", 100e18, address(alice), address(alice));
+        uint256 aliceShares = 100e18 - MIN_LIQ;
+        alice.do(address(vault), "requestRedeem(uint256,address,address)", aliceShares, address(alice), address(alice));
         bob.do(address(vault), "requestRedeem(uint256,address,address)", 100e18, address(bob), address(bob));
 
         m.adminRegistry().castVoteOnIssue(asset, "mint", address(strategy), 100e18);
@@ -454,8 +557,8 @@ contract Describe_YieldVault {
         require(processed == 2, "both queue nodes should be touched");
         require(burnedShares == 180e18, "alice should clear and bob should process partially");
         require(reservedAssets == 180e18, "available idle should reserve across fifo processing");
-        require(vault.claimableAssets(address(alice)) == 100e18, "alice should be fully claimable");
-        require(vault.claimableAssets(address(bob)) == 80e18, "bob should receive the remaining idle");
+        require(vault.claimableAssets(address(alice)) == aliceShares, "alice should be fully claimable");
+        require(vault.claimableAssets(address(bob)) == 80e18 + MIN_LIQ, "bob should receive the remaining idle");
         require(vault.activeRequestId(address(alice)) == 0, "alice request should clear");
         require(vault.activeRequestId(address(bob)) != 0, "bob request should remain");
         require(vault.queueHead() == vault.activeRequestId(address(bob)), "bob should now be queue head");
@@ -468,7 +571,7 @@ contract Describe_YieldVault {
         _mintAndDeposit(alice, 100e18);
         _approveStrategy(address(strategy));
         vault.deployCapital(address(strategy), 80e18);
-        alice.do(address(vault), "requestRedeem(uint256,address,address)", 100e18, address(alice), address(alice));
+        alice.do(address(vault), "requestRedeem(uint256,address,address)", 100e18 - MIN_LIQ, address(alice), address(alice));
         vault.processQueue(1, INFINITY);
 
         uint aliceBefore = IERC20(asset).balanceOf(address(alice));
@@ -488,14 +591,15 @@ contract Describe_YieldVault {
         _mintAndDeposit(incumbent, 100e18);
         _approveStrategy(address(strategy));
         vault.deployCapital(address(strategy), 80e18);
-        incumbent.do(address(vault), "redeemOrQueue(uint256,address,address)", 100e18, address(incumbent), address(incumbent));
+        uint256 incumbentShares = 100e18 - MIN_LIQ;
+        incumbent.do(address(vault), "redeemOrQueue(uint256,address,address)", incumbentShares, address(incumbent), address(incumbent));
 
         m.adminRegistry().castVoteOnIssue(asset, "mint", address(newcomer), 10e18);
         newcomer.do(asset, "approve", address(vault), INFINITY);
         newcomer.do(address(vault), "deposit(uint256,address)", 10e18, address(newcomer));
 
         require(IERC20(address(vault)).balanceOf(address(newcomer)) == 10e18, "new deposits should still mint active shares");
-        require(vault.totalQueuedShares() == 100e18, "queue should remain intact");
+        require(vault.totalQueuedShares() == incumbentShares, "queue should remain intact");
         require(vault.totalSupply() == 110e18, "queued and active shares should coexist");
     }
 
@@ -514,7 +618,7 @@ contract Describe_YieldVault {
         strategy.do(asset, "approve", address(vault), INFINITY);
         vault.returnCapital(address(strategy), 200e18);
 
-        alice.do(address(vault), "requestRedeem(uint256,address,address)", 100e18, address(alice), address(alice));
+        alice.do(address(vault), "requestRedeem(uint256,address,address)", 100e18 - MIN_LIQ, address(alice), address(alice));
 
         require(vault.totalAssets() == 250e18, "vault should include realized profit");
         require(vault.totalSupply() == 200e18, "queued shares should remain in total supply before processing");
@@ -537,14 +641,14 @@ contract Describe_YieldVault {
         _approveStrategy(address(strategy));
         vault.deployCapital(address(strategy), 150e18);
 
-        alice.do(address(vault), "requestRedeem(uint256,address,address)", 100e18, address(alice), address(alice));
+        alice.do(address(vault), "requestRedeem(uint256,address,address)", 100e18 - MIN_LIQ, address(alice), address(alice));
         vault.processQueue(1, INFINITY);
 
         require(vault.maxWithdraw(address(bob)) == 0, "reserved claimable assets should block instant withdrawals");
         require(vault.maxRedeem(address(bob)) == 0, "bob redeem should be fully blocked until more idle arrives");
     }
 
-    function it_open_queue_blocks_instant_exits_and_deployment_after_capital_returns() public {
+    function it_open_queue_reserves_only_what_it_is_owed_after_capital_returns() public {
         User alice = new User();
         User bob = new User();
         User strategy = new User();
@@ -554,24 +658,56 @@ contract Describe_YieldVault {
         _approveStrategy(address(strategy));
         vault.deployCapital(address(strategy), 150e18);
 
-        alice.do(address(vault), "requestRedeem(uint256,address,address)", 100e18, address(alice), address(alice));
+        alice.do(address(vault), "requestRedeem(uint256,address,address)", 100e18 - MIN_LIQ, address(alice), address(alice));
 
         m.adminRegistry().castVoteOnIssue(asset, "mint", address(strategy), 100e18);
         strategy.do(asset, "approve", address(vault), INFINITY);
         vault.returnCapital(address(strategy), 100e18);
 
-        require(vault.freeIdleForInstantWithdrawals() == 0, "open queue should zero instant idle");
-        require(vault.maxWithdraw(address(bob)) == 0, "returned idle should not be available to non-queued users");
-        require(vault.maxRedeem(address(bob)) == 0, "returned idle should not enable instant redeem");
-        require(vault.maxDeploy() == 0, "returned idle should not be redeployable while queue is open");
+        require(vault.freeIdleForInstantWithdrawals() == 50e18 + MIN_LIQ, "only idle beyond the queued 100 should be instant");
+        require(vault.maxWithdraw(address(bob)) == 50e18 + MIN_LIQ, "non-queued users should reach only the surplus");
+        require(vault.maxRedeem(address(bob)) == 50e18 + MIN_LIQ, "instant redeem should be capped at the surplus");
+        require(vault.maxDeploy() == 50e18 + MIN_LIQ, "only the surplus should be redeployable while queue is open");
         require(vault.freeIdleForQueueProcessing() == 150e18, "returned idle should remain available for queue processing");
 
         bool reverted = false;
-        try bob.do(address(vault), "redeem(uint256,address,address)", 10e18, address(bob), address(bob)) {
+        try bob.do(address(vault), "redeem(uint256,address,address)", 60e18, address(bob), address(bob)) {
         } catch {
             reverted = true;
         }
-        require(reverted, "instant redeem should revert while queue is open");
+        require(reverted, "instant redeem should not reach idle owed to the queue");
+
+        bob.do(address(vault), "redeem(uint256,address,address)", 50e18 + MIN_LIQ, address(bob), address(bob));
+        require(IERC20(asset).balanceOf(address(bob)) == 50e18 + MIN_LIQ, "bob should redeem the surplus instantly");
+        require(vault.freeIdleForInstantWithdrawals() == 0, "nothing should stay instant once the surplus is gone");
+
+        vault.processQueue(1, INFINITY);
+        require(vault.claimableAssets(address(alice)) == 100e18 - MIN_LIQ, "queued request should still be paid in full");
+        require(vault.queueHead() == 0, "queue should clear");
+    }
+
+    function it_dust_request_does_not_block_instant_exits_or_deployment() public {
+        User alice = new User();
+        User bob = new User();
+        User strategy = new User();
+
+        _mintAndDeposit(alice, 100e18);
+        _mintAndDeposit(bob, 100e18);
+        _approveStrategy(address(strategy));
+
+        alice.do(address(vault), "requestRedeem(uint256,address,address)", 1, address(alice), address(alice));
+        require(vault.queueHead() != 0, "dust request should open the queue");
+        require(vault.freeIdleForInstantWithdrawals() == 200e18 - 1, "dust request should reserve only itself");
+
+        bob.do(address(vault), "redeemOrQueue(uint256,address,address)", 10e18, address(bob), address(bob));
+        require(IERC20(asset).balanceOf(address(bob)) == 10e18, "bob should be paid instantly");
+        require(vault.activeRequestId(address(bob)) == 0, "bob should not be queued behind the dust request");
+
+        vault.deployCapital(address(strategy), 100e18);
+        require(vault.deployedAssets() == 100e18, "deployment should proceed while the dust request is open");
+
+        vault.processQueue(1, INFINITY);
+        require(vault.claimableAssets(address(alice)) == 1, "dust request should be paid");
     }
 
     function it_proxy_single_open_request_keeps_head_and_tail_aligned() public {
@@ -584,13 +720,14 @@ contract Describe_YieldVault {
         _mintAndDeposit(alice, 100e18);
         _approveStrategy(address(strategy));
         vault.deployCapital(address(strategy), 80e18);
-        alice.do(address(vault), "requestRedeem(uint256,address,address)", 100e18, address(alice), address(alice));
+        uint256 aliceShares = 100e18 - MIN_LIQ;
+        alice.do(address(vault), "requestRedeem(uint256,address,address)", aliceShares, address(alice), address(alice));
 
         uint64 requestId = vault.activeRequestId(address(alice));
         require(requestId != 0, "request should exist");
         require(vault.queueHead() == requestId, "proxy queue head should match request id");
         require(vault.queueTail() == requestId, "proxy queue tail should match request id");
-        require(vault.totalQueuedShares() == 100e18, "proxy queue should retain queued shares");
+        require(vault.totalQueuedShares() == aliceShares, "proxy queue should retain queued shares");
     }
 
     function it_proxy_full_process_of_last_request_clears_queue_pointers() public {
@@ -601,7 +738,8 @@ contract Describe_YieldVault {
         _mintAndDeposit(alice, 100e18);
         _approveStrategy(address(strategy));
         vault.deployCapital(address(strategy), 80e18);
-        alice.do(address(vault), "requestRedeem(uint256,address,address)", 100e18, address(alice), address(alice));
+        uint256 aliceShares = 100e18 - MIN_LIQ;
+        alice.do(address(vault), "requestRedeem(uint256,address,address)", aliceShares, address(alice), address(alice));
 
         m.adminRegistry().castVoteOnIssue(asset, "mint", address(strategy), 80e18);
         strategy.do(asset, "approve", address(vault), INFINITY);
@@ -610,7 +748,7 @@ contract Describe_YieldVault {
         vault.processQueue(1, INFINITY);
 
         require(vault.totalQueuedShares() == 0, "queued shares should clear after full processing");
-        require(vault.totalClaimableAssets() == 100e18, "processed assets should become claimable");
+        require(vault.totalClaimableAssets() == aliceShares, "processed assets should become claimable");
         require(vault.queueHead() == 0, "queue head should clear after final processed request");
         require(vault.queueTail() == 0, "queue tail should clear after final processed request");
 
@@ -850,11 +988,12 @@ contract Describe_YieldVault {
         _mintAndDeposit(alice, 100e18);
         _mintAndDeposit(bob, 100e18);
         vault.initializeAccrual();
-        alice.do(address(vault), "requestRedeem(uint256,address,address)", 100e18, address(alice), address(alice));
+        uint256 aliceShares = 100e18 - MIN_LIQ;
+        alice.do(address(vault), "requestRedeem(uint256,address,address)", aliceShares, address(alice), address(alice));
         vault.processQueue(1, INFINITY);
 
-        require(vault.totalClaimableAssets() == 100e18, "claim should be reserved");
-        require(vault.accrualBaseAssets() == 100e18, "claim should leave only active assets in base");
+        require(vault.totalClaimableAssets() == aliceShares, "claim should be reserved");
+        require(vault.accrualBaseAssets() == 100e18 + MIN_LIQ, "claim should leave only active assets in base");
 
         m.adminRegistry().castVoteOnIssue(asset, "mint", address(distributor), 20e18);
         distributor.do(asset, "approve", address(vault), INFINITY);

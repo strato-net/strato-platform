@@ -32,6 +32,8 @@ const LiquidationsView: React.FC<LiquidationsViewProps> = ({ guestMode = false }
   const [maxStates, setMaxStates] = useState<Record<string, boolean>>({});
   const [maxValues, setMaxValues] = useState<Record<string, number>>({});
   const [positionMaxValues, setPositionMaxValues] = useState<Record<string, number>>({}); // Backend max (not balance-limited)
+  const [maxDebtToCoverWei, setMaxDebtToCoverWei] = useState<Record<string, string>>({}); // Sent when liquidating the position max
+  const [maxPartialValues, setMaxPartialValues] = useState<Record<string, number>>({}); // Largest amount short of the position max the engine accepts
   const [availableUsdstBalance, setAvailableUsdstBalance] = useState<number>(0);
   const [isGlobalPaused, setIsGlobalPaused] = useState<boolean>(false);
   const { toast } = useToast();
@@ -122,7 +124,7 @@ const LiquidationsView: React.FC<LiquidationsViewProps> = ({ guestMode = false }
                 const backendMaxWei = result.maxAmount;
                 const backendMaxDecimal = parseFloat(formatWeiToDecimalHP(backendMaxWei, 18));
                 const actualMaxDecimal = Math.min(backendMaxDecimal, Math.max(0, availableUsdstDecimal - 0.02));
-                return { vaultKey, positionMax: backendMaxDecimal, actualMax: actualMaxDecimal };
+                return { vaultKey, positionMax: backendMaxDecimal, actualMax: actualMaxDecimal, debtToCover: result.debtToCover, maxPartial: parseFloat(formatWeiToDecimalHP(result.maxPartialAmount, 18)) };
               } catch (error) {
                 console.error(`Error fetching max for vault ${vaultKey}:`, error);
                 return null;
@@ -134,13 +136,19 @@ const LiquidationsView: React.FC<LiquidationsViewProps> = ({ guestMode = false }
           const maxResults = await Promise.all(maxPromises);
           const positionMaxMap: Record<string, number> = {};
           const maxMap: Record<string, number> = {};
+          const debtToCoverMap: Record<string, string> = {};
+          const maxPartialMap: Record<string, number> = {};
           maxResults.forEach((result) => {
             if (result) {
               positionMaxMap[result.vaultKey] = result.positionMax;
               maxMap[result.vaultKey] = result.actualMax;
+              debtToCoverMap[result.vaultKey] = result.debtToCover;
+              maxPartialMap[result.vaultKey] = result.maxPartial;
             }
           });
           setPositionMaxValues(positionMaxMap);
+          setMaxDebtToCoverWei(debtToCoverMap);
+          setMaxPartialValues(maxPartialMap);
           setMaxValues(maxMap);
         }
       } catch (error) {
@@ -190,6 +198,8 @@ const LiquidationsView: React.FC<LiquidationsViewProps> = ({ guestMode = false }
           
           // Store position max (backend max - not balance limited)
           setPositionMaxValues(prev => ({ ...prev, [vaultKey]: backendMaxDecimal }));
+          setMaxDebtToCoverWei(prev => ({ ...prev, [vaultKey]: result.debtToCover }));
+          setMaxPartialValues(prev => ({ ...prev, [vaultKey]: parseFloat(formatWeiToDecimalHP(result.maxPartialAmount, 18)) }));
           
           // Calculate actual max as minimum of backend max and available USDST balance
           const actualMaxDecimal = Math.min(backendMaxDecimal, Math.max(0, availableUsdstBalance - 0.02));
@@ -265,6 +275,8 @@ const LiquidationsView: React.FC<LiquidationsViewProps> = ({ guestMode = false }
           
           // Store position max (backend max - not balance limited)
           setPositionMaxValues(prev => ({ ...prev, [vaultKey]: backendMaxDecimal }));
+          setMaxDebtToCoverWei(prev => ({ ...prev, [vaultKey]: result.debtToCover }));
+          setMaxPartialValues(prev => ({ ...prev, [vaultKey]: parseFloat(formatWeiToDecimalHP(result.maxPartialAmount, 18)) }));
           
           // Calculate actual max as minimum of backend max and available USDST balance
           actualMaxDecimal = Math.min(backendMaxDecimal, Math.max(0, availableUsdstBalance - 0.02));
@@ -292,6 +304,8 @@ const LiquidationsView: React.FC<LiquidationsViewProps> = ({ guestMode = false }
             const backendMaxDecimal = parseFloat(formatWeiToDecimalHP(backendMaxWei, 18));
             // Store position max (backend max - not balance limited)
             setPositionMaxValues(prev => ({ ...prev, [vaultKey]: backendMaxDecimal }));
+            setMaxDebtToCoverWei(prev => ({ ...prev, [vaultKey]: result.debtToCover }));
+            setMaxPartialValues(prev => ({ ...prev, [vaultKey]: parseFloat(formatWeiToDecimalHP(result.maxPartialAmount, 18)) }));
             actualMaxDecimal = Math.min(backendMaxDecimal, Math.max(0, availableUsdstBalance - 0.02));
             setMaxValues(prev => ({ ...prev, [vaultKey]: actualMaxDecimal }));
           } catch (error) {
@@ -367,6 +381,16 @@ const LiquidationsView: React.FC<LiquidationsViewProps> = ({ guestMode = false }
     return positionMax !== undefined && actualMax !== undefined && actualMax < positionMax - 0.01;
   };
 
+  const isAtPositionMax = (vaultKey: string): boolean =>
+    !!maxStates[vaultKey] && !isBalanceLimitingProfit(vaultKey) &&
+    Math.abs(parseFloat(liquidationAmounts[vaultKey] || "0") - maxValues[vaultKey]) < 0.000001;
+
+  // Short of the position max, the engine rejects an amount that leaves less than the debt floor
+  const leavesDust = (vaultKey: string): boolean => {
+    const maxPartial = maxPartialValues[vaultKey];
+    return maxPartial !== undefined && !isAtPositionMax(vaultKey) && parseFloat(liquidationAmounts[vaultKey] || "0") > maxPartial;
+  };
+
   const handleLiquidate = async (vault: Vault, vaultKey: string) => {
     const liquidationAmount = liquidationAmounts[vaultKey];
     
@@ -398,7 +422,13 @@ const LiquidationsView: React.FC<LiquidationsViewProps> = ({ guestMode = false }
       }
       const borrowerAddress = vault.borrower;
       
-      const result = await cdpService.liquidate(vault.asset, borrowerAddress, liquidationAmount);
+      // At the position max the engine gets the backend's bound, which it clamps to its own cap
+      const result = await cdpService.liquidate(
+        vault.asset,
+        borrowerAddress,
+        liquidationAmount,
+        isAtPositionMax(vaultKey) ? maxDebtToCoverWei[vaultKey] : undefined
+      );
       
       if (isTxSubmitted(result.status)) {
         toast({
@@ -617,6 +647,13 @@ const LiquidationsView: React.FC<LiquidationsViewProps> = ({ guestMode = false }
                               {isUsdstBalanceInsufficient() ? "Insufficient USDST Balance" : "Max amount reached"}
                             </p>
                           )}
+                          {!isAmountExceedsMax(vaultKey) && !isUsdstBalanceInsufficient() && leavesDust(vaultKey) && (
+                            <p className="text-xs text-red-500">
+                              {maxPartialValues[vaultKey] > 0
+                                ? `This amount would leave too little debt behind. Liquidate the full ${formatNumber(positionMaxValues[vaultKey])} USDST, or at most ${formatNumber(maxPartialValues[vaultKey])} USDST.`
+                                : `This vault can only be liquidated in full: ${formatNumber(positionMaxValues[vaultKey])} USDST.`}
+                            </p>
+                          )}
                           
                           {/* Input and Buttons */}
                           <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
@@ -644,7 +681,7 @@ const LiquidationsView: React.FC<LiquidationsViewProps> = ({ guestMode = false }
                                 className="flex-1 sm:flex-initial bg-red-600 hover:bg-red-700 text-white text-sm"
                                 size="sm"
                                 onClick={() => handleLiquidate(vault, vaultKey)}
-                                disabled={guestMode || isLiquidating || !liquidationAmount || isAmountExceedsMax(vaultKey) || isUsdstBalanceInsufficient()}
+                                disabled={guestMode || isLiquidating || !liquidationAmount || isAmountExceedsMax(vaultKey) || leavesDust(vaultKey) || isUsdstBalanceInsufficient()}
                               >
                                 {isLiquidating ? "Liquidating..." : "Liquidate"}
                               </Button>

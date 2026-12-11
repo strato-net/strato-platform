@@ -422,7 +422,7 @@ function buildSetterConfigFromMappings(rows, selectedChains) {
       asset.stratoToken.toLowerCase() ===
         explicitRoute.targetStratoToken.toLowerCase();
 
-    const enabled = isDefaultRoute ? asset.enabled : explicitRoute.enabled;
+    const enabled = Boolean(asset.enabled) && (isDefaultRoute || Boolean(explicitRoute.enabled));
     const key = routeKey(
       explicitRoute.chainId,
       explicitRoute.externalToken,
@@ -445,12 +445,11 @@ function buildSetterConfigFromMappings(rows, selectedChains) {
   }
 
   for (const route of routes.values()) {
-    if (!route.enabled) continue;
     byChain[route.chainId].tokenUpdates.push({
       token: route.externalToken,
       target: route.targetStratoToken,
-      minAmount: 0,
-      isPermitted: true,
+      minAmount: route.minAmount || 0,
+      isPermitted: Boolean(route.enabled),
     });
   }
 
@@ -547,6 +546,23 @@ async function main() {
     const router = new ethers.Contract(proxyAddress, artifact.abi, provider);
     const owner = await router.owner();
     const ownerIsSafe = normalizeAddress(owner) === normalizeAddress(safeAddress);
+
+    const existingMinByToken = new Map();
+    const uniqueTokens = [
+      ...new Set(chainConfig.tokenUpdates.map((row) => ethers.getAddress(row.token))),
+    ];
+    for (const tokenAddr of uniqueTokens) {
+      const existingCfg = await router.tokenConfig(tokenAddr);
+      existingMinByToken.set(tokenAddr.toLowerCase(), existingCfg.min.toString());
+    }
+    for (const row of chainConfig.tokenUpdates) {
+      if (row.minAmount === undefined || row.minAmount === null || row.minAmount === 0) {
+        const preserved = existingMinByToken.get(ethers.getAddress(row.token).toLowerCase());
+        if (preserved !== undefined) {
+          row.minAmount = preserved;
+        }
+      }
+    }
 
     const txs = buildTransactions(proxyAddress, chainConfig, chunkSize);
 

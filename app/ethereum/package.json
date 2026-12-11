@@ -32,7 +32,7 @@
   },
   "overrides": {
     "@openzeppelin/upgrades-core": {
-      "minimatch": "11.0.9"
+      "minimatch": "11.0.10"
     },
     "hardhat": {
       "adm-zip": "^0.6.1"
