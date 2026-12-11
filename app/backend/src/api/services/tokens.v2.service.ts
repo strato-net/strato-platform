@@ -20,7 +20,7 @@ import { getPositions as getV3Positions, getPoolTokenPairs as getV3PoolTokenPair
 import * as v3Math from "../helpers/poolV3Math.helper";
 import { safeBigInt } from "../helpers/safeBigInt.helper";
 
-const { Token, CollateralVault, CDPEngine, MercataBridge, mercataBridge, DECIMALS, priceOracle, SHARED_STATE_TTL_MS, SHARED_STATE_MAX_LOAD_MS } = constants;
+const { Token, CollateralVault, CDPEngine, ExternalAssetBridge, DECIMALS, priceOracle, SHARED_STATE_TTL_MS, SHARED_STATE_MAX_LOAD_MS } = constants;
 
 // Chain state that is the same for every wallet (the price map, saveUSDST info, yield vault
 // info), shared between requests for a few seconds: every open page polls net-balance and
@@ -62,7 +62,7 @@ const sharedYieldVaultInfos = (valueOnly = false) =>
     );
   });
 
-// Queries MercataBridge config for the unanimous externalSymbol for each given strato token address.
+// Queries ExternalAssetBridge routes for the unanimous externalSymbol for each STRATO token.
 // Returns a map of stratoToken -> externalSymbol.
 // Used to display the equivalent quantity of an external rebasing token in the UI.
 // Omits tokens who map to multiple different externalSymbol values for different chains.
@@ -70,10 +70,10 @@ const getRebasingExternalSymbols = async (
   accessToken: string,
   stratoTokenAddresses: string[]
 ): Promise<Map<string, string>> => {
-  if (!stratoTokenAddresses.length || !mercataBridge) return new Map();
-  const { data } = await cirrus.get(accessToken, `/${MercataBridge}-assets`, {
+  if (!stratoTokenAddresses.length || !constants.externalAssetBridge) return new Map();
+  const { data } = await cirrus.get(accessToken, `/${ExternalAssetBridge}-routes`, {
     params: {
-      address: `eq.${mercataBridge}`,
+      address: `eq.${constants.externalAssetBridge}`,
       "value->>stratoToken": `in.(${stratoTokenAddresses.join(",")})`,
       select: "value->>stratoToken,value->>externalSymbol",
     },

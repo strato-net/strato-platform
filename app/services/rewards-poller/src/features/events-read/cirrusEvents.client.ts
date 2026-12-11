@@ -1,3 +1,4 @@
+import { normalizeAddressNoPrefix } from "../../shared/core/address";
 import { cirrus } from "../../infra/http/api";
 import {
   ProtocolEvent,
@@ -5,8 +6,9 @@ import {
   EventCursor,
   PositionActivityRoutes,
   PositionEventSource,
+  RoutedExecution,
 } from "../../shared/types";
-import { logInfo } from "../../infra/observability/logger";
+import { logDebug, logInfo } from "../../infra/observability/logger";
 import { config } from "../../infra/config/runtimeConfig";
 import { CIRRUS_PAGE_SIZE } from "../../infra/config/constants";
 import { blockTrackingService } from "../../infra/state/blockTracking.repo";
@@ -33,11 +35,14 @@ import {
   reassembleStructArrayRows,
   shouldTrackActivity,
 } from "./mappingRow.parser";
+import { indexRouteExecutions, getRoutedActivityExecution, resolveRoutedActivityUser } from "./routeAttribution";
 import {
   addPositionActivityRoute,
   mapPositionSourceEvent,
   mapShareTransferEvent,
 } from "./positionEvent.adapter";
+
+import { ROUTE_EVENT_PAGE_SIZE, ROUTE_EVENT_TRANSACTION_BATCH_SIZE } from "../../infra/config/constants";
 
 const STRATO_PREFIX = "BlockApps-";
 
@@ -71,6 +76,7 @@ const queryRegularEvents = async (
   cursor: EventCursor,
   mapping: AttributeMapping,
   validPairs: ValidEventPairs,
+  positionActivityRoutes: PositionActivityRoutes,
   lastEventId: number
 ): Promise<ProtocolEvent[]> => {
   if (eventAddresses.length === 0 || eventEventNames.length === 0) {
@@ -82,16 +88,52 @@ const queryRegularEvents = async (
     event_name: buildFilter(eventEventNames),
     block_timestamp: `gte.${cursor.block_timestamp}`,
     select:
-      "id,address,block_number,event_name,attributes,event_index,transaction_sender,block_timestamp",
+      "id,address,block_number,event_name,attributes,event_index,transaction_hash,transaction_sender,block_timestamp",
   };
 
   const data = await getAllRows<CirrusEvent>("/event", params, lastEventId);
   if (!data.length) {
     return [];
   }
+  const events = data as CirrusEvent[];
+  const tokenRouterAddress = normalizeAddressNoPrefix(config.tokenRouter.address || "");
+  const routedActivities = events.filter((item) => {
+    const attributes = parseJson(item.attributes);
+    const userAttr = mapping[item.address]?.[item.event_name]?.user;
+    const user = userAttr
+      ? attributes[userAttr] || item.transaction_sender
+      : item.transaction_sender;
+    return (
+      tokenRouterAddress &&
+      normalizeAddressNoPrefix(user || "") === tokenRouterAddress
+    );
+  });
+  let routedExecutions = new Map<string, RoutedExecution[]>();
+  if (tokenRouterAddress && routedActivities.length) {
+    const transactionHashes = [...new Set(routedActivities.map(item => item.transaction_hash))];
+    if (transactionHashes.some(hash => !/^(0x)?[a-f0-9]{64}$/i.test(hash || ""))) {
+      throw new Error("Invalid routed activity transaction hash");
+    }
+    const routeEvents: CirrusEvent[] = [];
+    for (let start = 0; start < transactionHashes.length; start += ROUTE_EVENT_TRANSACTION_BATCH_SIZE) {
+      for (let offset = 0; ;) {
+        const page = await cirrus.get("/event", { params: {
+          address: `eq.${tokenRouterAddress}`, event_name: "eq.RouteExecuted",
+          transaction_hash: buildFilter(transactionHashes.slice(start, start + ROUTE_EVENT_TRANSACTION_BATCH_SIZE)),
+          select: "transaction_hash,event_index,attributes", order: "id.asc",
+          limit: ROUTE_EVENT_PAGE_SIZE, offset,
+        } });
+        if (!Array.isArray(page)) throw new Error("Router events are unavailable; cannot attribute rewards safely");
+        if (!page.length) break;
+        routeEvents.push(...page);
+        offset += page.length;
+      }
+    }
+    routedExecutions = indexRouteExecutions(routeEvents);
+  }
 
   const results = await Promise.all(
-    data.map(async (item) => {
+    events.map(async (item) => {
       const blockNumber = Number(item.block_number);
       const eventIndex = Number(item.event_index);
 
@@ -119,7 +161,28 @@ const queryRegularEvents = async (
       if (amount === null) return null;
 
       const userAttr = mapping[item.address]?.[item.event_name]?.user;
-      const user = userAttr ? (attributes[userAttr] || item.transaction_sender) : item.transaction_sender;
+      const attributedUser = userAttr
+        ? attributes[userAttr] || item.transaction_sender
+        : item.transaction_sender;
+      const routedExecution = getRoutedActivityExecution(
+        routedExecutions,
+        item.transaction_hash,
+        eventIndex,
+      );
+      const positionRoutes = positionActivityRoutes.get(normalizeAddressNoPrefix(item.address));
+      const user = resolveRoutedActivityUser({
+        attributedUser,
+        routedCaller: routedExecution?.caller,
+        routedRecipient: routedExecution?.recipient,
+        isPositionDeposit: positionRoutes?.Deposit === item.event_name,
+        tokenRouter: tokenRouterAddress,
+        externalAssetBridge: config.externalAssetBridge.address,
+        nativeBridge: config.nativeBridge.address,
+      });
+      if (!user) {
+        logDebug("RouteAttribution", "Skipped bridge-originated routed activity to avoid duplicate rewards", { transactionHash: item.transaction_hash });
+        return null;
+      }
 
       return {
         address: item.address,
@@ -381,6 +444,7 @@ export const getEventsBatch = async (
       cursor,
       mapping,
       validPairs,
+      positionActivityRoutes,
       lastEventId
     ),
     getLPTokenTransferEvents(lpTokenAddresses, lpEventNames, cursor, lastEventId),

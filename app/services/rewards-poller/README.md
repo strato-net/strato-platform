@@ -50,6 +50,7 @@ cp .env.example .env
 - `NODE_URL` - STRATO node URL
 - `REWARDS_CONTRACT_ADDRESS` - Rewards contract address
 - `PRICE_ORACLE_ADDRESS` - Price Oracle contract address (required for Swap event USD conversion)
+- `TOKEN_ROUTER` - TokenRouter address used to correlate underlying swap, Forge, and vault events with the direct route caller; EAB-originated routes remain excluded
 
 ### Optional Environment Variables
 
@@ -57,6 +58,8 @@ cp .env.example .env
 - `PORT` - Service port (default: `3004`)
 
 #### Contract Addresses
+- `EXTERNAL_ASSET_BRIDGE_ADDRESS` - Valid, nonzero ExternalAssetBridge proxy address; required to distinguish EAB routes from directly submitted TokenRouter routes. Missing, zero, or malformed values stop routed activity attribution.
+- `STRATO_NATIVE_BRIDGE` - Valid, nonzero StratoNativeBridge proxy address; required to distinguish Native bridge routes from directly submitted TokenRouter routes. Missing, zero, or malformed values stop routed activity attribution.
 - `USDST_ADDRESS` - USDST token contract address (default: `937efa7e3a77e20bbdbd7c0d32b6514f368c1010`)
 - `VOUCHER_ADDRESS` - Voucher contract address (default: `000000000000000000000000000000000000100e`)
 
@@ -91,6 +94,9 @@ OPENID_DISCOVERY_URL=https://your-openid-provider/.well-known/openid-configurati
 
 # Contract Addresses
 REWARDS_CONTRACT_ADDRESS=0000000000000000000000000000000000000000
+EXTERNAL_ASSET_BRIDGE_ADDRESS=
+STRATO_NATIVE_BRIDGE=
+TOKEN_ROUTER=0000000000000000000000000000000000000000
 PRICE_ORACLE_ADDRESS=0000000000000000000000000000000000000000
 USDST_ADDRESS=937efa7e3a77e20bbdbd7c0d32b6514f368c1010
 VOUCHER_ADDRESS=000000000000000000000000000000000000100e
@@ -221,3 +227,7 @@ The service uses structured logging with:
 - `src/infra/auth` (OAuth bootstrap/token flow)
 - `src/infra/http` (API clients + retry + STRATO helper)
 - `src/infra/state/atomicJson.store.ts`
+
+### TokenRouter upgrade ordering
+
+Deploy and initialize TokenRouter and wire ExternalAssetBridge before upgrading the poller. Set `TOKEN_ROUTER` and the valid nonzero `EXTERNAL_ASSET_BRIDGE_ADDRESS` in the deployment environment before restarting: missing `TOKEN_ROUTER` exits with code 2. A missing or invalid `EXTERNAL_ASSET_BRIDGE_ADDRESS` or `STRATO_NATIVE_BRIDGE` stops the poller at the first router-attributed activity, before it submits rewards or advances its cursor. Configure both addresses before processing new blocks, since skipped events advance with the poller cursor.

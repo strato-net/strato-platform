@@ -19,10 +19,12 @@ import {
 } from "@/lib/bridge/types";
 import { NetworkConfig, BridgeToken, BridgeTransactionTab, WithdrawalRequestParams, TransactionResponse, WithdrawalSummaryResponse, DepositAction } from "@strato/shared-types";
 import { normBridgeAddr } from "@/lib/bridgeLinks";
+import { BRIDGE_SCOPES } from "@/lib/bridge/constants";
 
 const BridgeContext = createContext<BridgeContextType | undefined>(undefined);
 
-export const BridgeProvider = ({ children }: { children: ReactNode }) => {
+export const BridgeProvider = ({ children, scope = "fund" }: { children: ReactNode; scope?: keyof typeof BRIDGE_SCOPES }) => {
+  const { apiBase, pendingDepositsKey } = BRIDGE_SCOPES[scope];
   // ========== STATE ==========
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -66,7 +68,7 @@ export const BridgeProvider = ({ children }: { children: ReactNode }) => {
           return;
         }
         const { data } = await api.get<BridgeToken[]>(
-          `/bridge/bridgeableTokens/${chainId}`,
+          `${apiBase}/bridgeableTokens/${chainId}`,
         );
         const tokens = Array.isArray(data) ? data : [];
         tokenCacheRef.current.set(chainId, tokens);
@@ -84,7 +86,7 @@ export const BridgeProvider = ({ children }: { children: ReactNode }) => {
         if (requestedChainRef.current === chainId) setBridgeableTokens([]);
       }
     },
-    [selectedToken],
+    [selectedToken, apiBase],
   );
 
   const loadNetworksAndTokens = useCallback(async () => {
@@ -93,7 +95,7 @@ export const BridgeProvider = ({ children }: { children: ReactNode }) => {
 
     try {
       const { data } = await api.get<NetworkConfig[]>(
-        `/bridge/networkConfigs`,
+        `${apiBase}/networkConfigs`,
       );
 
       const networks: NetworkSummary[] = (data || [])
@@ -123,14 +125,14 @@ export const BridgeProvider = ({ children }: { children: ReactNode }) => {
     } finally {
       setLoading(false);
     }
-  }, [fetchTokensForChain, loading, networksLoaded, selectedNetwork]);
+  }, [fetchTokensForChain, loading, networksLoaded, selectedNetwork, apiBase]);
 
   // Needs a session: a guest's 401 would trip the "Session Expired" redirect
   const loadDepositActions = useCallback(() => {
-    api.get<DepositAction[]>("/bridge/depositActions")
+    api.get<DepositAction[]>(`${apiBase}/depositActions`)
       .then(({ data }) => setDepositActions(data || []))
       .catch(() => setDepositActions([]));
-  }, []);
+  }, [apiBase]);
 
   const handleSetSelectedNetwork = useCallback(
     async (networkName: string) => {
@@ -161,7 +163,7 @@ export const BridgeProvider = ({ children }: { children: ReactNode }) => {
       let networks = availableNetworks;
       if (!networksLoaded || networks.length === 0) {
         try {
-          const { data } = await api.get<NetworkConfig[]>(`/bridge/networkConfigs`);
+          const { data } = await api.get<NetworkConfig[]>(`${apiBase}/networkConfigs`);
           networks = (data || [])
             .filter((cfg) => cfg?.chainInfo?.enabled)
             .map((cfg) => ({
@@ -184,7 +186,7 @@ export const BridgeProvider = ({ children }: { children: ReactNode }) => {
         if (!tokens) {
           try {
             const { data } = await api.get<BridgeToken[]>(
-              `/bridge/bridgeableTokens/${network.chainId}`,
+              `${apiBase}/bridgeableTokens/${network.chainId}`,
             );
             tokens = Array.isArray(data) ? data : [];
             tokenCacheRef.current.set(network.chainId, tokens);
@@ -204,7 +206,7 @@ export const BridgeProvider = ({ children }: { children: ReactNode }) => {
 
       return false;
     },
-    [availableNetworks, bridgeableTokens, networksLoaded],
+    [availableNetworks, bridgeableTokens, networksLoaded, apiBase],
   );
 
   // ========== BALANCE FUNCTIONS ==========
@@ -313,7 +315,7 @@ export const BridgeProvider = ({ children }: { children: ReactNode }) => {
 
       try {
         const { data } = await api.get<WithdrawalSummaryResponse>(
-          '/bridge/withdrawalSummary',
+          `${apiBase}/withdrawalSummary`,
           { signal: withdrawalSummaryAbortControllerRef.current.signal }
         );
         
@@ -330,7 +332,7 @@ export const BridgeProvider = ({ children }: { children: ReactNode }) => {
         }
       }
     },
-    []
+    [apiBase]
   );
 
   const requestWithdrawal = useCallback(
@@ -341,8 +343,8 @@ export const BridgeProvider = ({ children }: { children: ReactNode }) => {
       setLoading(true);
       try {
         const endpoint = params.routeType === "native"
-          ? "/bridge/requestNativeWithdrawal"
-          : "/bridge/requestWithdrawal";
+          ? `${apiBase}/requestNativeWithdrawal`
+          : `${apiBase}/requestWithdrawal`;
         const { data } = await api.post<TransactionResponse>(
           endpoint,
           params,
@@ -356,7 +358,7 @@ export const BridgeProvider = ({ children }: { children: ReactNode }) => {
         setLoading(false);
       }
     },
-    [fetchTokensForChain],
+    [fetchTokensForChain, apiBase],
   );
 
   // ========== TRANSACTION FUNCTIONS ==========
@@ -375,24 +377,18 @@ export const BridgeProvider = ({ children }: { children: ReactNode }) => {
         }
 
         const params = new URLSearchParams(paramsObj);
-        const response = await api.get(`/bridge/transactions/deposit?${params}`);
+        const response = await api.get(`${apiBase}/transactions/deposit?${params}`);
         const responseData = response.data;
 
         return {
           data: responseData?.data || responseData || [],
           totalCount: responseData?.totalCount || responseData?.length || 0
         };
-      } catch (err) {
-        return {
-          data: [],
-          totalCount: 0,
-          failed: true
-        };
       } finally {
         setLoading(false);
       }
     },
-    []
+    [apiBase]
   );
 
   const fetchWithdrawTransactions = useCallback(
@@ -410,24 +406,18 @@ export const BridgeProvider = ({ children }: { children: ReactNode }) => {
         }
 
         const params = new URLSearchParams(paramsObj);
-        const response = await api.get(`/bridge/transactions/withdrawal?${params}`);
+        const response = await api.get(`${apiBase}/transactions/withdrawal?${params}`);
         const responseData = response.data;
 
         return {
           data: responseData?.data || responseData || [],
           totalCount: responseData?.totalCount || responseData?.length || 0
         };
-      } catch (err) {
-        return {
-          data: [],
-          totalCount: 0,
-          failed: true
-        };
       } finally {
         setLoading(false);
       }
     },
-    []
+    [apiBase]
   );
 
   // Note: Balance polling is handled inside the useBalance hook (15s interval per token)
@@ -436,6 +426,8 @@ export const BridgeProvider = ({ children }: { children: ReactNode }) => {
   return (
     <BridgeContext.Provider
       value={{
+        scope,
+        pendingDepositsKey,
         loading,
         error,
         availableNetworks,

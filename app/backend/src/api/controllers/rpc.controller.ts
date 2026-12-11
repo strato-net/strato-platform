@@ -6,6 +6,9 @@ import { StratoPaths } from "../../config/constants";
 class RpcController {
   private static readonly READ_ONLY_RPC_METHODS = new Set([
     "eth_call",
+    "eth_estimateGas",
+    "eth_gasPrice",
+    "eth_maxPriorityFeePerGas",
     "eth_getBalance",
     "eth_blockNumber",
     "eth_chainId",
@@ -18,6 +21,8 @@ class RpcController {
     "eth_getLogs",
     "net_version",
   ]);
+
+  private static readonly MAX_BATCH_SIZE = 10;
 
   private static isReadOnlyRpcPayload(payload: unknown): boolean {
     const requests = Array.isArray(payload) ? payload : [payload];
@@ -65,6 +70,11 @@ class RpcController {
     const chainId = req.params.chainId;
     const {upstream, fallback} = getRpcUpstream(chainId);
 
+    if (Array.isArray(req.body) && req.body.length > RpcController.MAX_BATCH_SIZE) {
+      res.status(400).json({ error: "RPC batch too large" });
+      return;
+    }
+
     if (!RpcController.isReadOnlyRpcPayload(req.body)) {
       res.status(403).json({ error: "RPC method not allowed" });
       return;
@@ -95,7 +105,7 @@ class RpcController {
       // If upstream RPC provider fails, use fallback RPC provider
       catch (error) {
         console.log("RPC error; using fallback.");
-        const fallbackRes = await fetch(fallback, requestPayload);
+        const fallbackRes = await fetch(fallback, {...requestPayload, signal: AbortSignal.timeout(10000)});
         const contentType = fallbackRes.headers.get("content-type") || "";
         if (!contentType.includes("application/json")) {
           const text = await fallbackRes.text();

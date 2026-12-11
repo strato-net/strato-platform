@@ -3,11 +3,13 @@ import { formatUnits, safeParseUnits } from "@/utils/numberUtils";
 import { BRIDGE_OUT_CALLS, DECIMAL, WAD } from "@/lib/constants";
 import NetworkFee from "@/components/NetworkFee";
 import { BridgeToken } from "@strato/shared-types";
+import type { WithdrawalPreview } from "@/lib/bridge/types";
 import { AlertTriangle } from "lucide-react";
 
 interface TransactionSummaryProps {
   selectedToken: BridgeToken | null;
   amount: string;
+  preview?: WithdrawalPreview | null;
   selectedNetwork: string | null;
   amountError: string;
   balanceImpact: { before: string; after: string };
@@ -27,13 +29,16 @@ function computeRebasedOutcome(amount: string, rebaseFactor: string): string {
 const TransactionSummary: React.FC<TransactionSummaryProps> = ({
   selectedToken,
   amount,
+  preview,
   selectedNetwork,
   amountError,
   balanceImpact,
   formatBalanceDisplay,
 }) => {
   const isRebasing = !!selectedToken?.rebaseFactor;
-  const outcomeAmount = isRebasing && amount
+  const outcomeAmount = preview !== undefined
+    ? preview && selectedToken ? formatUnits(preview.externalAmount, Number(selectedToken.externalDecimals)) : null
+    : isRebasing && amount
     ? computeRebasedOutcome(amount, selectedToken.rebaseFactor!)
     : (amount || "0.00");
 
@@ -46,7 +51,7 @@ const TransactionSummary: React.FC<TransactionSummaryProps> = ({
         </span>
       </div>
       <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-0.5 md:gap-2">
-        <span>Transaction Fee</span>
+        <span>Fee</span>
         <span className="font-medium text-foreground">
           <NetworkFee calls={BRIDGE_OUT_CALLS} />
         </span>
@@ -56,7 +61,9 @@ const TransactionSummary: React.FC<TransactionSummaryProps> = ({
           <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-0.5 md:gap-2">
             <span>Max Per Withdrawal</span>
             <span className="font-medium text-foreground">
-              {formatUnits(selectedToken.maxPerWithdrawal, DECIMAL).toString()}
+              {selectedToken.routeType === "native"
+                ? `${formatUnits(selectedToken.maxPerWithdrawal, selectedToken.stratoTokenDecimals ?? DECIMAL)} ${selectedToken.stratoTokenSymbol}`
+                : `${formatUnits(selectedToken.maxPerWithdrawal, Number(selectedToken.externalDecimals) || DECIMAL)} ${selectedToken.externalSymbol}`}
             </span>
           </div>
         )}
@@ -72,8 +79,9 @@ const TransactionSummary: React.FC<TransactionSummaryProps> = ({
       <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-0.5 md:gap-2">
         <span>Outcome</span>
         <span className="font-medium text-foreground">
-          {outcomeAmount} {selectedToken?.externalSymbol || ""} to{" "}
-          {selectedNetwork || "external network"}
+          {outcomeAmount === null
+            ? "Enter an amount to see what you’ll receive."
+            : `${outcomeAmount} ${selectedToken?.externalSymbol || ""} to ${selectedNetwork || "external network"}`}
         </span>
       </div>
       {isRebasing && (

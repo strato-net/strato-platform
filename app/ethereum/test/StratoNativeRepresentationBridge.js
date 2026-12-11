@@ -6,6 +6,7 @@ describe("StratoNativeRepresentationBridge", function () {
   let user;
   let stratoRecipient;
   let attestationSigner;
+  let quorumSigner;
   let otherSigner;
   let mintExecutor;
   let bridge;
@@ -17,7 +18,7 @@ describe("StratoNativeRepresentationBridge", function () {
   let sourceBridge;
 
   const attestationTypes = {
-    NativeMintAttestation: [
+    NativeMintAttestationV2: [
       { name: "sourceChainId", type: "uint256" },
       { name: "sourceBridge", type: "address" },
       { name: "destinationChainId", type: "uint256" },
@@ -29,6 +30,8 @@ describe("StratoNativeRepresentationBridge", function () {
       { name: "amount", type: "uint256" },
       { name: "notBefore", type: "uint256" },
       { name: "deadline", type: "uint256" },
+      { name: "useInstantPath", type: "bool" },
+      { name: "signerSetVersion", type: "uint256" },
     ],
   };
 
@@ -47,14 +50,18 @@ describe("StratoNativeRepresentationBridge", function () {
       recipient: user.address,
       amount: 250n,
       notBefore: BigInt(block.timestamp),
-      deadline: BigInt(block.timestamp + 3600),
+      deadline: BigInt(block.timestamp + 1800),
+      useInstantPath: false,
+      signerSetVersion: await bridge.signerSetVersion(),
       ...overrides,
     };
   }
 
   async function signAttestation(signer, attestation) {
     const network = await ethers.provider.getNetwork();
-    return signer.signTypedData(
+    const signatures = await Promise.all([signer, quorumSigner].map(async (currentSigner) => ({
+      signer: currentSigner.address.toLowerCase(),
+      signature: await currentSigner.signTypedData(
       {
         name: "StratoNativeRepresentationBridge",
         version: "1",
@@ -63,18 +70,47 @@ describe("StratoNativeRepresentationBridge", function () {
       },
       attestationTypes,
       attestation,
-    );
+      ),
+    })));
+    return signatures
+      .sort((a, b) => a.signer.localeCompare(b.signer))
+      .map(({ signature }) => signature);
   }
 
   async function mintWithAttestation(overrides = {}) {
     const attestation = await buildAttestation(overrides);
     const signature = await signAttestation(attestationSigner, attestation);
-    await bridge.connect(mintExecutor).mintRepresentationWithAttestation(attestation, [signature]);
+    await bridge.connect(admin).mintRepresentationWithAttestationV2(attestation, signature);
     return attestation;
   }
 
+  it("preserves the pre-solver proxy storage layout", async function () {
+    await upgrades.validateUpgrade(
+      await ethers.getContractFactory("StratoNativeRepresentationBridgeLegacy"),
+      await ethers.getContractFactory("StratoNativeRepresentationBridge"),
+      { kind: "uups" },
+    );
+  });
+
+  it("does not expose solver or fee-bearing redemption entry points", async function () {
+    for (const name of ["fillWithdrawal", "announceWithdrawal", "initializeFastPath",
+      "setFeeConfig", "setAnnouncementConfig", "requestRedemptionWithFee"]) {
+      expect(bridge.interface.getFunction(name), name).to.equal(null);
+    }
+    const solver = new ethers.Interface([
+      "function requestRedemptionWithFee(address,uint256,address,uint256)",
+    ]);
+    const balance = await token.balanceOf(user.address);
+    await expect(user.sendTransaction({
+      to: await bridge.getAddress(),
+      data: solver.encodeFunctionData("requestRedemptionWithFee",
+        [await token.getAddress(), 1n, user.address, 0n]),
+    })).to.be.reverted;
+    expect(await token.balanceOf(user.address)).to.equal(balance);
+  });
+
   beforeEach(async function () {
-    [admin, user, stratoRecipient, attestationSigner, otherSigner, mintExecutor] =
+    [admin, user, stratoRecipient, attestationSigner, otherSigner, mintExecutor, quorumSigner] =
       await ethers.getSigners();
 
     const Token = await ethers.getContractFactory("StratoNativeRepresentationToken");
@@ -99,11 +135,57 @@ describe("StratoNativeRepresentationBridge", function () {
     stratoToken = ethers.Wallet.createRandom().address;
     sourceBridge = ethers.Wallet.createRandom().address;
     await bridge.setTokenMapping(stratoToken, await token.getAddress());
+    await bridge.setSourceBridge(sourceChainId, sourceBridge, true);
     await bridge.setAttestationSigner(attestationSigner.address, true);
-    await bridge.setAttestationThreshold(1);
+    await bridge.setAttestationSigner(quorumSigner.address, true);
+    await bridge.setAttestationThreshold(2);
+    await bridge.setMintPolicy(await token.getAddress(), 10n ** 30n, 10n ** 24n);
+    expect(await bridge.hasRole(await bridge.MINT_CANCELLER_ROLE(), admin.address)).to.equal(true);
 
-    mintExecutorRole = await bridge.MINT_EXECUTOR_ROLE();
+    mintExecutorRole = ethers.id("MINT_EXECUTOR_ROLE");
     await bridge.grantRole(mintExecutorRole, mintExecutor.address);
+  });
+
+  it("permanently cancels a mint identity even while paused and rejects old and renewed signatures", async function () {
+    const attestation = await buildAttestation();
+    const signature = await signAttestation(attestationSigner, attestation);
+
+    await expect(
+      bridge.connect(user).cancelMint(sourceChainId, sourceBridge, sourceWithdrawalId),
+    ).to.be.reverted;
+    await bridge.setMintPaused(true);
+    await bridge.cancelMint(sourceChainId, sourceBridge, sourceWithdrawalId);
+    await bridge.setMintPaused(false);
+
+    await expect(
+      bridge.connect(admin).mintRepresentationWithAttestationV2(attestation, signature),
+    ).to.be.revertedWithCustomError(bridge, "DuplicateMint");
+    await expect(mintWithAttestation()).to.be.revertedWithCustomError(
+      bridge,
+      "DuplicateMint",
+    );
+
+    await bridge.cancelMint(sourceChainId, sourceBridge, sourceWithdrawalId);
+    expect(await token.balanceOf(user.address)).to.equal(0);
+    await mintWithAttestation({ sourceWithdrawalId: sourceWithdrawalId + 1n });
+    await bridge.setSourceBridge(sourceChainId + 1n, sourceBridge, true);
+    await mintWithAttestation({ sourceChainId: sourceChainId + 1n });
+    expect(await token.balanceOf(user.address)).to.equal(500);
+  });
+
+  it("does not certify cancellation after a mint already executed", async function () {
+    await mintWithAttestation();
+    await expect(
+      bridge.cancelMint(sourceChainId, sourceBridge, sourceWithdrawalId),
+    ).to.be.revertedWithCustomError(bridge, "DuplicateMint");
+    const mintId = ethers.keccak256(
+      ethers.AbiCoder.defaultAbiCoder().encode(
+        ["uint256", "address", "uint256"],
+        [sourceChainId, sourceBridge, sourceWithdrawalId],
+      ),
+    );
+    expect(await bridge.canceledMints(mintId)).to.equal(false);
+    expect(await token.balanceOf(user.address)).to.equal(250);
   });
 
   it("mints representation tokens with a valid STRATO withdrawal attestation", async function () {
@@ -111,7 +193,7 @@ describe("StratoNativeRepresentationBridge", function () {
     const signature = await signAttestation(attestationSigner, attestation);
 
     await expect(
-      bridge.connect(mintExecutor).mintRepresentationWithAttestation(attestation, [signature]),
+      bridge.connect(admin).mintRepresentationWithAttestationV2(attestation, signature),
     )
       .to.emit(bridge, "RepresentationMinted")
       .withArgs(
@@ -134,10 +216,34 @@ describe("StratoNativeRepresentationBridge", function () {
     expect(await token.transfersEnabled()).to.equal(false);
   });
 
-  it("grants MINT_EXECUTOR_ROLE to the initial admin", async function () {
+  it("requires a two-signer quorum and invalidates attestations after signer rotation", async function () {
+    await expect(bridge.setAttestationThreshold(1))
+      .to.be.revertedWithCustomError(bridge, "InvalidAttestationThreshold");
+
+    const attestation = await buildAttestation();
+    const signatures = await signAttestation(attestationSigner, attestation);
+    await bridge.setAttestationSigner(stratoRecipient.address, true);
+
+    await expect(
+      bridge
+        .connect(admin)
+        .mintRepresentationWithAttestationV2(attestation, signatures),
+    ).to.be.revertedWithCustomError(bridge, "InvalidAttestation");
+  });
+
+  it("grants the mint-executor role to the initial bridge admin", async function () {
     expect(mintExecutorRole).to.equal(ethers.id("MINT_EXECUTOR_ROLE"));
     expect(await bridge.hasRole(mintExecutorRole, admin.address)).to.equal(true);
     expect(await bridge.getRoleAdmin(mintExecutorRole)).to.equal(ethers.ZeroHash);
+  });
+
+  it("grants refund approval only to the initial bridge admin", async function () {
+    expect(
+      await bridge.hasRole(await bridge.REFUND_APPROVER_ROLE(), admin.address),
+    ).to.equal(true);
+    expect(
+      await bridge.hasRole(await bridge.REFUND_APPROVER_ROLE(), user.address),
+    ).to.equal(false);
   });
 
   it("rejects a validly signed attestation submitted by the attestation signer", async function () {
@@ -145,54 +251,55 @@ describe("StratoNativeRepresentationBridge", function () {
     const signature = await signAttestation(attestationSigner, attestation);
 
     await expect(
-      bridge.connect(attestationSigner).mintRepresentationWithAttestation(attestation, [signature]),
+      bridge.connect(attestationSigner).mintRepresentationWithAttestationV2(attestation, signature),
     )
       .to.be.revertedWithCustomError(bridge, "AccessControlUnauthorizedAccount")
-      .withArgs(attestationSigner.address, mintExecutorRole);
+      .withArgs(attestationSigner.address, ethers.ZeroHash);
 
     expect(await token.totalSupply()).to.equal(0n);
   });
 
-  it("rejects a validly signed attestation submitted by any non-executor", async function () {
+  it("rejects a validly signed manual attestation submitted by a non-admin", async function () {
     const attestation = await buildAttestation();
     const signature = await signAttestation(attestationSigner, attestation);
 
     await expect(
-      bridge.connect(user).mintRepresentationWithAttestation(attestation, [signature]),
+      bridge.connect(user).mintRepresentationWithAttestationV2(attestation, signature),
     )
       .to.be.revertedWithCustomError(bridge, "AccessControlUnauthorizedAccount")
-      .withArgs(user.address, mintExecutorRole);
+      .withArgs(user.address, ethers.ZeroHash);
 
     expect(await token.totalSupply()).to.equal(0n);
   });
 
-  it("does not let an attestation signer grant itself MINT_EXECUTOR_ROLE", async function () {
+  it("does not let an attestation signer grant itself the mint-executor role", async function () {
     await expect(
-      bridge.connect(attestationSigner).grantRole(mintExecutorRole, attestationSigner.address),
+      bridge
+        .connect(attestationSigner)
+        .grantRole(mintExecutorRole, attestationSigner.address),
     )
       .to.be.revertedWithCustomError(bridge, "AccessControlUnauthorizedAccount")
       .withArgs(attestationSigner.address, ethers.ZeroHash);
   });
 
-  it("stops minting once MINT_EXECUTOR_ROLE is revoked", async function () {
-    await bridge.revokeRole(mintExecutorRole, mintExecutor.address);
-
+  it("does not let the instant executor submit a manual V2 mint", async function () {
     const attestation = await buildAttestation();
     const signature = await signAttestation(attestationSigner, attestation);
 
     await expect(
-      bridge.connect(mintExecutor).mintRepresentationWithAttestation(attestation, [signature]),
+      bridge.connect(mintExecutor).mintRepresentationWithAttestationV2(attestation, signature),
     )
       .to.be.revertedWithCustomError(bridge, "AccessControlUnauthorizedAccount")
-      .withArgs(mintExecutor.address, mintExecutorRole);
+      .withArgs(mintExecutor.address, ethers.ZeroHash);
+    expect(await token.totalSupply()).to.equal(0n);
   });
 
-  it("still requires valid attestation signatures from the mint executor", async function () {
+  it("still requires valid attestation signatures from the bridge admin", async function () {
     const attestation = await buildAttestation();
     const signature = await signAttestation(mintExecutor, attestation);
 
     await expect(
-      bridge.connect(mintExecutor).mintRepresentationWithAttestation(attestation, [signature]),
+      bridge.connect(admin).mintRepresentationWithAttestationV2(attestation, signature),
     ).to.be.revertedWithCustomError(bridge, "BadAttestationSignatures");
   });
 
@@ -216,7 +323,7 @@ describe("StratoNativeRepresentationBridge", function () {
     const signature = await signAttestation(otherSigner, attestation);
 
     await expect(
-      bridge.connect(mintExecutor).mintRepresentationWithAttestation(attestation, [signature]),
+      bridge.connect(admin).mintRepresentationWithAttestationV2(attestation, signature),
     ).to.be.revertedWithCustomError(bridge, "BadAttestationSignatures");
   });
 
@@ -228,7 +335,7 @@ describe("StratoNativeRepresentationBridge", function () {
     const signature = await signAttestation(attestationSigner, attestation);
 
     await expect(
-      bridge.connect(mintExecutor).mintRepresentationWithAttestation(attestation, [signature]),
+      bridge.connect(admin).mintRepresentationWithAttestationV2(attestation, signature),
     ).to.be.revertedWithCustomError(bridge, "AttestationExpired");
   });
 
@@ -241,7 +348,7 @@ describe("StratoNativeRepresentationBridge", function () {
     const signature = await signAttestation(attestationSigner, attestation);
 
     await expect(
-      bridge.connect(mintExecutor).mintRepresentationWithAttestation(attestation, [signature]),
+      bridge.connect(admin).mintRepresentationWithAttestationV2(attestation, signature),
     ).to.be.revertedWithCustomError(bridge, "AttestationNotReady");
   });
 
@@ -254,7 +361,7 @@ describe("StratoNativeRepresentationBridge", function () {
     const signature = await signAttestation(attestationSigner, attestation);
 
     await expect(
-      bridge.connect(mintExecutor).mintRepresentationWithAttestation(attestation, [signature]),
+      bridge.connect(admin).mintRepresentationWithAttestationV2(attestation, signature),
     ).to.be.revertedWithCustomError(bridge, "InvalidAttestation");
   });
 
@@ -266,6 +373,52 @@ describe("StratoNativeRepresentationBridge", function () {
     expect(await bridge.maxAttestationValiditySeconds()).to.equal(3600n);
   });
 
+  it("limits instant mint attestations to thirty minutes while manual mints keep the configured limit", async function () {
+    const block = await ethers.provider.getBlock("latest");
+    const window = { notBefore: BigInt(block.timestamp), deadline: BigInt(block.timestamp) + 1801n };
+    const instant = await buildAttestation({ ...window, useInstantPath: true });
+    await expect(
+      bridge.connect(mintExecutor).mintRepresentationWithAttestationV2(instant, await signAttestation(attestationSigner, instant)),
+    ).to.be.revertedWithCustomError(bridge, "InvalidAttestation");
+    const manual = await buildAttestation(window);
+    await bridge.connect(admin).mintRepresentationWithAttestationV2(manual, await signAttestation(attestationSigner, manual));
+    const allowed = await buildAttestation({
+      notBefore: window.notBefore,
+      deadline: window.notBefore + 1800n,
+      useInstantPath: true,
+      sourceWithdrawalId: sourceWithdrawalId + 1n,
+    });
+    await bridge.connect(mintExecutor).mintRepresentationWithAttestationV2(allowed, await signAttestation(attestationSigner, allowed));
+    expect(await token.balanceOf(user.address)).to.equal(500);
+
+    await bridge.setMaxAttestationValiditySeconds(600n);
+    const shorter = await buildAttestation({
+      notBefore: window.notBefore,
+      deadline: window.notBefore + 601n,
+      useInstantPath: true,
+      sourceWithdrawalId: sourceWithdrawalId + 2n,
+    });
+    await expect(
+      bridge.connect(mintExecutor).mintRepresentationWithAttestationV2(shorter, await signAttestation(attestationSigner, shorter)),
+    ).to.be.revertedWithCustomError(bridge, "InvalidAttestation");
+  });
+
+  it("mints only for an allowlisted source bridge", async function () {
+    const other = ethers.Wallet.createRandom().address;
+    await expect(bridge.connect(user).setSourceBridge(sourceChainId, other, true))
+      .to.be.revertedWithCustomError(bridge, "AccessControlUnauthorizedAccount");
+    await expect(bridge.setSourceBridge(sourceChainId, ethers.ZeroAddress, true))
+      .to.be.revertedWithCustomError(bridge, "InvalidAttestation");
+    await expect(mintWithAttestation({ sourceBridge: other }))
+      .to.be.revertedWithCustomError(bridge, "SourceBridgeDisabled");
+    await expect(bridge.setSourceBridge(sourceChainId, other, true))
+      .to.emit(bridge, "SourceBridgeUpdated").withArgs(sourceChainId, other, true);
+    await mintWithAttestation({ sourceBridge: other });
+    await bridge.setSourceBridge(sourceChainId, sourceBridge, false);
+    await expect(mintWithAttestation({ sourceWithdrawalId: sourceWithdrawalId + 1n }))
+      .to.be.revertedWithCustomError(bridge, "SourceBridgeDisabled");
+  });
+
   it("rejects native mint attestations bound to another destination bridge", async function () {
     const attestation = await buildAttestation({
       destinationBridge: ethers.Wallet.createRandom().address,
@@ -273,7 +426,7 @@ describe("StratoNativeRepresentationBridge", function () {
     const signature = await signAttestation(attestationSigner, attestation);
 
     await expect(
-      bridge.connect(mintExecutor).mintRepresentationWithAttestation(attestation, [signature]),
+      bridge.connect(admin).mintRepresentationWithAttestationV2(attestation, signature),
     ).to.be.revertedWithCustomError(bridge, "InvalidAttestation");
   });
 
@@ -281,11 +434,56 @@ describe("StratoNativeRepresentationBridge", function () {
     const attestation = await buildAttestation();
     const signature = await signAttestation(attestationSigner, attestation);
 
-    await bridge.connect(mintExecutor).mintRepresentationWithAttestation(attestation, [signature]);
+    await bridge.connect(admin).mintRepresentationWithAttestationV2(attestation, signature);
 
     await expect(
-      bridge.connect(mintExecutor).mintRepresentationWithAttestation(attestation, [signature]),
+      bridge.connect(admin).mintRepresentationWithAttestationV2(attestation, signature),
     ).to.be.revertedWithCustomError(bridge, "DuplicateMint");
+  });
+
+  it("rate limits mints per representation token and refills over time", async function () {
+    await bridge.setMintPolicy(await token.getAddress(), 300n, 1n);
+    await mintWithAttestation();
+    const held = await buildAttestation({ sourceWithdrawalId: sourceWithdrawalId + 1n });
+    const signatures = await signAttestation(attestationSigner, held);
+    await expect(
+      bridge.connect(admin).mintRepresentationWithAttestationV2(held, signatures),
+    ).to.be.revertedWithCustomError(bridge, "MintLimitExceeded");
+
+    await bridge.setMintPolicy(await token.getAddress(), 300n, 1n);
+    await expect(
+      bridge.connect(admin).mintRepresentationWithAttestationV2(held, signatures),
+    ).to.be.revertedWithCustomError(bridge, "MintLimitExceeded");
+
+    await ethers.provider.send("evm_increaseTime", [200]);
+    await bridge.connect(admin).mintRepresentationWithAttestationV2(held, signatures);
+    expect(await token.totalSupply()).to.equal(500n);
+  });
+
+  it("does not mint for a representation token without a mint policy", async function () {
+    const Bridge = await ethers.getContractFactory("StratoNativeRepresentationBridge");
+    const fresh = await upgrades.deployProxy(Bridge, [admin.address], { initializer: "initialize" });
+    await expect(fresh.connect(user).setMintPolicy(await token.getAddress(), 300n, 1n))
+      .to.be.revertedWithCustomError(fresh, "AccessControlUnauthorizedAccount");
+    await expect(fresh.setMintPolicy(await token.getAddress(), 300n, 301n))
+      .to.be.revertedWithCustomError(fresh, "InvalidMintPolicy");
+    await token.grantRole(await token.BRIDGE_ROLE(), await fresh.getAddress());
+    await fresh.setTokenMapping(stratoToken, await token.getAddress());
+    await fresh.setSourceBridge(sourceChainId, sourceBridge, true);
+    await fresh.setAttestationSigner(attestationSigner.address, true);
+    await fresh.setAttestationSigner(quorumSigner.address, true);
+    await fresh.setAttestationThreshold(2);
+    const original = bridge;
+    bridge = fresh;
+    try {
+      const attestation = await buildAttestation();
+      const signatures = await signAttestation(attestationSigner, attestation);
+      await expect(
+        fresh.connect(admin).mintRepresentationWithAttestationV2(attestation, signatures),
+      ).to.be.revertedWithCustomError(fresh, "MintLimitExceeded");
+    } finally {
+      bridge = original;
+    }
   });
 
   it("redeems by pulling user tokens into the bridge, burning them, and emitting the redemption event", async function () {
@@ -304,6 +502,97 @@ describe("StratoNativeRepresentationBridge", function () {
     expect(await token.balanceOf(await bridge.getAddress())).to.equal(0n);
     expect(await token.totalSupply()).to.equal(50n);
     expect(await bridge.redemptionId()).to.equal(1n);
+    expect(await bridge.redemptionCommitments(1n)).to.equal(
+      await bridge.redemptionCommitment(await token.getAddress(), user.address, 200n),
+    );
+  });
+
+  it("burns a routed redemption and commits the recipient, output and minimum in one event", async function () {
+    await mintWithAttestation();
+    await token.connect(user).approve(await bridge.getAddress(), 100n);
+    const output = ethers.Wallet.createRandom().address;
+
+    await expect(
+      bridge
+        .connect(user)
+        .requestRedemptionWithRoute(
+          await token.getAddress(),
+          100n,
+          stratoRecipient.address,
+          output,
+          95n,
+        ),
+    )
+      .to.emit(bridge, "RedemptionRequestedWithRoute")
+      .withArgs(
+        await token.getAddress(),
+        100n,
+        user.address,
+        stratoRecipient.address,
+        1n,
+        output,
+        95n,
+      )
+      .and.not.to.emit(bridge, "RedemptionRequested");
+
+    expect(await token.balanceOf(user.address)).to.equal(150n);
+    expect(await token.totalSupply()).to.equal(150n);
+    expect(await bridge.version()).to.equal("1.2.0");
+  });
+
+  it("rejects invalid routed intent without burning and shares IDs with plain redemptions", async function () {
+    await mintWithAttestation();
+    await token.connect(user).approve(await bridge.getAddress(), 250n);
+    const output = ethers.Wallet.createRandom().address;
+
+    await expect(
+      bridge
+        .connect(user)
+        .requestRedemptionWithRoute(
+          await token.getAddress(),
+          100n,
+          stratoRecipient.address,
+          ethers.ZeroAddress,
+          95n,
+        ),
+    ).to.be.revertedWithCustomError(bridge, "InvalidAddress");
+    await expect(
+      bridge
+        .connect(user)
+        .requestRedemptionWithRoute(
+          await token.getAddress(),
+          100n,
+          stratoRecipient.address,
+          output,
+          0n,
+        ),
+    ).to.be.revertedWithCustomError(bridge, "ZeroAmount");
+
+    expect(await token.balanceOf(user.address)).to.equal(250n);
+    await bridge
+      .connect(user)
+      .requestRedemption(await token.getAddress(), 100n, stratoRecipient.address);
+    await expect(
+      bridge
+        .connect(user)
+        .requestRedemptionWithRoute(
+          await token.getAddress(),
+          100n,
+          stratoRecipient.address,
+          output,
+          95n,
+        ),
+    )
+      .to.emit(bridge, "RedemptionRequestedWithRoute")
+      .withArgs(
+        await token.getAddress(),
+        100n,
+        user.address,
+        stratoRecipient.address,
+        2n,
+        output,
+        95n,
+      );
   });
 
   it("allows redemption transfers to the bridge while peer transfers are disabled", async function () {
@@ -431,5 +720,168 @@ describe("StratoNativeRepresentationBridge", function () {
       await replacementToken.getAddress(),
     );
     expect(await bridge.routeFrozen(stratoToken)).to.equal(true);
+  });
+
+  describe("redemption refunds", function () {
+    const refundTypes = {
+      RedemptionRefund: [
+        { name: "sourceChainId", type: "uint256" },
+        { name: "sourceBridge", type: "address" },
+        { name: "destinationChainId", type: "uint256" },
+        { name: "destinationBridge", type: "address" },
+        { name: "redemptionId", type: "uint256" },
+        { name: "representationToken", type: "address" },
+        { name: "recipient", type: "address" },
+        { name: "amount", type: "uint256" },
+        { name: "deadline", type: "uint256" },
+        { name: "signerSetVersion", type: "uint256" },
+      ],
+    };
+
+    async function signRefund(refund) {
+      const signatures = await Promise.all(
+        [attestationSigner, quorumSigner].map(async (signer) => ({
+          signer: signer.address.toLowerCase(),
+          signature: await signer.signTypedData(
+            {
+              name: "StratoNativeRepresentationBridge",
+              version: "1",
+              chainId: refund.destinationChainId,
+              verifyingContract: await bridge.getAddress(),
+            },
+            refundTypes,
+            refund,
+          ),
+        })),
+      );
+      return signatures
+        .sort((a, b) => a.signer.localeCompare(b.signer))
+        .map(({ signature }) => signature);
+    }
+
+    async function buildRefund(approve = true) {
+      await mintWithAttestation();
+      await token.connect(user).approve(await bridge.getAddress(), 200n);
+      await bridge
+        .connect(user)
+        .requestRedemption(await token.getAddress(), 200n, stratoRecipient.address);
+      const refund = {
+        ...(await buildAttestation()),
+        redemptionId: 1n,
+        amount: 200n,
+      };
+      const signatures = await signRefund(refund);
+      if (approve) {
+        const digest = await bridge.redemptionRefundReviewDigest(refund);
+        await bridge.approveRedemptionRefund(digest, refund.deadline);
+      }
+      return [refund, signatures];
+    }
+
+    it("refunds only for an allowlisted source bridge", async function () {
+      const args = await buildRefund();
+      await bridge.setSourceBridge(sourceChainId, sourceBridge, false);
+      await expect(bridge.connect(mintExecutor).refundRedemption(...args))
+        .to.be.revertedWithCustomError(bridge, "SourceBridgeDisabled");
+      await bridge.setSourceBridge(sourceChainId, sourceBridge, true);
+      await bridge.connect(mintExecutor).refundRedemption(...args);
+    });
+
+    it("requires and consumes an exact Safe approval", async function () {
+      const args = await buildRefund(false);
+      await expect(
+        bridge.connect(mintExecutor).refundRedemption(...args),
+      ).to.be.revertedWithCustomError(
+        bridge,
+        "RedemptionRefundApprovalRequired",
+      );
+
+      const digest = await bridge.redemptionRefundReviewDigest(args[0]);
+      await expect(bridge.connect(user).approveRedemptionRefund(digest, args[0].deadline))
+        .to.be.revertedWithCustomError(bridge, "AccessControlUnauthorizedAccount");
+      await bridge.approveRedemptionRefund(digest, args[0].deadline);
+      await bridge.revokeRedemptionRefundApproval(digest);
+      await expect(
+        bridge.connect(mintExecutor).refundRedemption(...args),
+      ).to.be.revertedWithCustomError(
+        bridge,
+        "RedemptionRefundApprovalRequired",
+      );
+      await bridge.approveRedemptionRefund(digest, args[0].deadline);
+      await bridge.connect(mintExecutor).refundRedemption(...args);
+      expect(await bridge.redemptionRefundApprovalDeadline(digest)).to.equal(0n);
+    });
+
+    it("rejects a Safe-approved and quorum-signed refund that does not match the stored burn", async function () {
+      const [refund] = await buildRefund(false);
+      const forged = { ...refund, amount: 201n };
+      const signatures = await signRefund(forged);
+      const digest = await bridge.redemptionRefundReviewDigest(forged);
+      await bridge.approveRedemptionRefund(digest, forged.deadline);
+      await expect(
+        bridge.connect(mintExecutor).refundRedemption(forged, signatures),
+      ).to.be.revertedWithCustomError(bridge, "InvalidRedemptionCommitment");
+      expect(await bridge.refundedRedemptions(1n)).to.equal(false);
+    });
+
+    it("restores burned representations exactly once without consuming an outbound mint", async function () {
+      const args = await buildRefund();
+      expect(await token.totalSupply()).to.equal(50n);
+      await expect(bridge.connect(mintExecutor).refundRedemption(...args))
+        .to.emit(bridge, "RedemptionRefunded")
+        .withArgs(1n, await token.getAddress(), user.address, 200n);
+      expect(await token.totalSupply()).to.equal(250n);
+      expect(await token.balanceOf(user.address)).to.equal(250n);
+      await expect(
+        bridge.connect(mintExecutor).refundRedemption(...args),
+      ).to.be.revertedWithCustomError(bridge, "DuplicateMint");
+    });
+
+    it("counts refunds against the mint policy", async function () {
+      await bridge.setMintPolicy(await token.getAddress(), 300n, 1n);
+      const args = await buildRefund();
+      await expect(
+        bridge.connect(mintExecutor).refundRedemption(...args),
+      ).to.be.revertedWithCustomError(bridge, "MintLimitExceeded");
+      expect(await bridge.refundedRedemptions(1)).to.equal(false);
+      await ethers.provider.send("evm_increaseTime", [200]);
+      await bridge.connect(mintExecutor).refundRedemption(...args);
+      expect(await token.totalSupply()).to.equal(250n);
+    });
+
+    it("requires the mint executor and binds every refund field to the signatures", async function () {
+      const [refund, signatures] = await buildRefund();
+      await expect(
+        bridge.connect(user).refundRedemption(refund, signatures),
+      ).to.be.revertedWithCustomError(bridge, "AccessControlUnauthorizedAccount");
+      await expect(bridge.connect(mintExecutor).refundRedemption(refund, [])).to.be.reverted;
+
+      for (const { name, type } of refundTypes.RedemptionRefund) {
+        const value =
+          type === "address" ? otherSigner.address : BigInt(refund[name]) + 1n;
+        await expect(
+          bridge
+            .connect(mintExecutor)
+            .refundRedemption({ ...refund, [name]: value }, signatures),
+        ).to.be.reverted;
+      }
+
+      expect(await token.totalSupply()).to.equal(50n);
+      expect(await bridge.refundedRedemptions(1)).to.equal(false);
+    });
+
+    it("does not mint while paused or after a refund expires", async function () {
+      const args = await buildRefund();
+      await bridge.pause();
+      await expect(bridge.connect(mintExecutor).refundRedemption(...args)).to.be.reverted;
+      await bridge.unpause();
+      await ethers.provider.send("evm_setNextBlockTimestamp", [
+        Number(args[0].deadline) + 1,
+      ]);
+      await expect(
+        bridge.connect(mintExecutor).refundRedemption(...args),
+      ).to.be.revertedWithCustomError(bridge, "AttestationExpired");
+      expect(await token.totalSupply()).to.equal(50n);
+    });
   });
 });
