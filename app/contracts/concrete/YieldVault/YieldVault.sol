@@ -20,6 +20,8 @@ import "../Lending/PriceOracle.sol";
 /// - preserve NAV accounting while preventing donations from earning retroactive accrual
 contract record YieldVault is ERC4626, Ownable, Pausable {
     uint256 public constant MAX_PER_SECOND_SAVINGS_RATE = 1000000021979553151239153027;
+    uint256 public constant MINIMUM_LIQUIDITY = 1000;
+    address public constant DEAD_SHARES_ADDRESS = address(0x000000000000000000000000000000000000dEaD);
 
     struct WithdrawalRequest {
         uint256 shares;
@@ -174,6 +176,23 @@ contract record YieldVault is ERC4626, Ownable, Pausable {
         if (supply == 0) return shares;
         if (assetsBase == 0) return 0;
         return _mulDiv(shares, assetsBase, supply, roundUp);
+    }
+
+    /// @dev The first deposit locks MINIMUM_LIQUIDITY shares at DEAD_SHARES_ADDRESS, so supply is
+    ///      never small enough for a donated balance to round a later depositor's shares away.
+    function previewDeposit(uint256 assets) public view override returns (uint256) {
+        if (activeSupply() > 0) return _convertToShares(assets, false);
+        return assets > MINIMUM_LIQUIDITY ? assets - MINIMUM_LIQUIDITY : 0;
+    }
+
+    function previewMint(uint256 shares) public view override returns (uint256) {
+        if (activeSupply() > 0) return _convertToAssets(shares, true);
+        return shares == 0 ? 0 : shares + MINIMUM_LIQUIDITY;
+    }
+
+    function _deposit(address caller, address receiver, uint256 assets, uint256 shares) internal override {
+        if (activeSupply() == 0) _mint(DEAD_SHARES_ADDRESS, MINIMUM_LIQUIDITY);
+        super._deposit(caller, receiver, assets, shares);
     }
 
     function maxDeposit(address receiver) public view override returns (uint256) {
@@ -592,16 +611,25 @@ contract record YieldVault is ERC4626, Ownable, Pausable {
         emit CapitalReturned(from, assets, principalRepaid, realizedProfit, strategyDebt[from], deployedAssets);
     }
 
-    function reportStrategyLoss(address strategy, uint256 loss) external onlyOwner whenNotPaused nonReentrant {
+    /// @dev Callable while paused, so a loss is written down before exits reopen.
+    function reportStrategyLoss(address strategy, uint256 loss) external onlyOwner nonReentrant {
         _requireInitialized();
         require(strategy != address(0), "YieldVault: strategy=0");
         require(loss > 0, "YieldVault: zero loss");
         require(loss <= strategyDebt[strategy], "YieldVault: loss exceeds debt");
-        _accrue();
+        bool isPaused = paused();
+        if (!isPaused) {
+            _accrue();
+        }
 
         strategyDebt[strategy] -= loss;
         deployedAssets -= loss;
-        _checkpointAccrualBase();
+        if (!isPaused) {
+            _checkpointAccrualBase();
+        } else if (accrualBaseAssets > activeAssets()) {
+            // Paused: only lower the base, so the paused interval is not paid on lost assets.
+            accrualBaseAssets = activeAssets();
+        }
         emit StrategyLossReported(strategy, loss, strategyDebt[strategy], deployedAssets);
     }
 
@@ -755,9 +783,8 @@ contract record YieldVault is ERC4626, Ownable, Pausable {
 
     function maxDeploy() public view returns (uint256) {
         if (!vaultInitialized || paused()) return 0;
-        if (queueHead != 0) return 0;
 
-        uint256 freeIdle = _freeIdleForQueueProcessing();
+        uint256 freeIdle = _freeIdleForInstantWithdrawals();
         uint256 minIdleRequirement = _minIdleRequirement();
         if (freeIdle <= minIdleRequirement) return 0;
         return freeIdle - minIdleRequirement;
@@ -910,11 +937,12 @@ contract record YieldVault is ERC4626, Ownable, Pausable {
         return IERC20(asset()).balanceOf(address(this));
     }
 
+    /// @dev Idle cash beyond what the open queue is owed. The queue's share stays reserved for
+    ///      processQueue, so a small request does not stop instant exits or deployment.
     function _freeIdleForInstantWithdrawals() internal view returns (uint256) {
-        if (queueHead != 0) return 0;
-        uint256 idle = _idleBalance();
-        if (idle <= totalClaimableAssets) return 0;
-        return idle - totalClaimableAssets;
+        uint256 freeIdle = _freeIdleForQueueProcessing();
+        uint256 queuedAssets = _convertToAssets(totalQueuedShares, true);
+        return freeIdle > queuedAssets ? freeIdle - queuedAssets : 0;
     }
 
     function _freeIdleForQueueProcessing() internal view returns (uint256) {

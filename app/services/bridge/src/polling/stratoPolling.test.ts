@@ -27,6 +27,7 @@ const withPollStubs = async (
     pending: WithdrawalInfo[];
     eventHashes?: Record<string, string | null>;
     statuses?: Record<string, safeService.SafeTxStatus>;
+    existingPayouts?: Map<string, safeService.WithdrawalPayout[]>;
   },
   run: (seen: {
     eventLookups: string[][];
@@ -45,6 +46,7 @@ const withPollStubs = async (
     byStatus: cirrusService.getWithdrawalsByStatus,
     events: cirrusService.getSafeTxHashFromEvents,
     monitor: safeService.monitorSafeTransactionStatusBatch,
+    findPayouts: safeService.findWithdrawalPayouts,
     finalize: bridgeService.finaliseWithdrawalBatch,
     abort: bridgeService.handleRejectedWithdrawalBatch,
   };
@@ -59,6 +61,7 @@ const withPollStubs = async (
     seen.monitored.push(...withdrawals.map((w) => w.safeTxHash));
     return new Map(withdrawals.map((w) => [w.id, stubs.statuses?.[w.safeTxHash] ?? "pending"]));
   };
+  (safeService as any).findWithdrawalPayouts = async () => stubs.existingPayouts ?? new Map();
   (bridgeService as any).finaliseWithdrawalBatch = async (ids: number[]) => {
     seen.finalized.push(...ids);
   };
@@ -71,6 +74,7 @@ const withPollStubs = async (
     (cirrusService as any).getWithdrawalsByStatus = originals.byStatus;
     (cirrusService as any).getSafeTxHashFromEvents = originals.events;
     (safeService as any).monitorSafeTransactionStatusBatch = originals.monitor;
+    (safeService as any).findWithdrawalPayouts = originals.findPayouts;
     (bridgeService as any).finaliseWithdrawalBatch = originals.finalize;
     (bridgeService as any).handleRejectedWithdrawalBatch = originals.abort;
   }
@@ -117,6 +121,25 @@ test("the event table fills in a hash the record lacks", async () => {
       assert.deepEqual(seen.eventLookups, [["803"]]);
       assert.deepEqual(seen.monitored.sort(), ["0xfromevent", "0xrecorded"]);
       assert.deepEqual(seen.aborted, [803]);
+      assert.deepEqual(seen.finalized, []);
+    },
+  );
+});
+
+test("a rejected custody tx with a live replacement payout is not auto-aborted", async () => {
+  const existingPayouts = new Map<string, safeService.WithdrawalPayout[]>([
+    ["805", [{ withdrawalId: "805", safeAddress: "0xsafe", safeTxHash: "0xreplacement", nonce: 10, isExecuted: true }]],
+    ["806", [{ withdrawalId: "806", safeAddress: "0xsafe", safeTxHash: "0xselfrejected", nonce: 11, isExecuted: false }]],
+  ]);
+  await withPollStubs(
+    {
+      pending: [pendingWithdrawal("805", "0xold"), pendingWithdrawal("806", "0xselfrejected")],
+      statuses: { "0xold": "rejected", "0xselfrejected": "rejected" },
+      existingPayouts,
+    },
+    async (seen) => {
+      await processPendingWithdrawals();
+      assert.deepEqual(seen.aborted, [806]);
       assert.deepEqual(seen.finalized, []);
     },
   );

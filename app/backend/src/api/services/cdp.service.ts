@@ -67,6 +67,9 @@ const {
 const RAY = BigInt(10) ** BigInt(27);
 const WAD = BigInt(10) ** BigInt(18);
 
+// Interest allowed for between quoting a full liquidation and the transaction landing, in seconds
+const LIQUIDATION_ACCRUAL_HORIZON = 86400n;
+
 
 /**
  * Generic Cirrus fetch for the CDPRegistry row.
@@ -103,7 +106,8 @@ export const getCDPRegistry = async (
         "WAD::text," +
         `collateralConfigs:${CDPEngine}-collateralConfigs(asset:key,CollateralConfig:value),` +
         `collateralGlobalStates:${CDPEngine}-collateralGlobalStates(asset:key,CollateralGlobalState:value),` +
-        `isSupportedAsset:${CDPEngine}-isSupportedAsset(asset:key,value)` +
+        `isSupportedAsset:${CDPEngine}-isSupportedAsset(asset:key,value),` +
+        `badDebtUSDST:${CDPEngine}-badDebtUSDST(asset:key,value::text)` +
       ")",
       "cdpVault:cdpVault_fkey(address,registry)",
       "priceOracle:priceOracle_fkey(address," +
@@ -167,6 +171,12 @@ export const getCDPRegistry = async (
     throw new Error(`Error fetching ${extractContractName(CDPRegistry)} data from Cirrus`);
   }
 };
+
+// The engine counts an asset's bad debt against its debt ceiling, so each asset debt figure includes it.
+const getBadDebtUSD = (registry: Record<string, any>, asset: string): bigint =>
+  BigInt(registry?.cdpEngine?.badDebtUSDST?.find(
+    (b: any) => b.asset.toLowerCase() === asset.toLowerCase()
+  )?.value || "0");
 
 /**
  * Fetch user-specific vault data efficiently
@@ -344,11 +354,6 @@ export interface RefinedVaultCandidate {
   globalDebt: string;             // Global debt for this asset as string (USDST, 18 decimals)
   debtFloor: string;              // Minimum debt per vault as string (USDST, 18 decimals)
   debtCeiling: string;            // Maximum global debt as string (USDST, 18 decimals)
-}
-interface BadDebt {
-  asset: string;
-  badDebt: string;
-  symbol?: string; // Token symbol (e.g., "WBTC", "ETH")
 }
 
 export const getVaults = async (
@@ -555,7 +560,7 @@ export const getVaultCandidates = async (
     const globalState = globalStateByAsset.get(assetLower);
     const rateAccumulatorRay = BigInt(globalState?.rateAccumulator || RAY);
     const totalScaledDebt = BigInt(globalState?.totalScaledDebt || "0");
-    const globalDebtUSD = (totalScaledDebt * rateAccumulatorRay) / RAY;
+    const globalDebtUSD = (totalScaledDebt * rateAccumulatorRay) / RAY + getBadDebtUSD(registry, assetLower);
 
     // Get user's current debt from existing vault
     const userScaledDebt = BigInt(existing?.scaledDebt || "0");
@@ -944,7 +949,7 @@ export const getMaxMint = async (
 
   // Check debt ceiling constraint
   if (maxAmount > 0n && config.debtCeiling && BigInt(config.debtCeiling) > 0n) {
-    const assetDebtUSD = (BigInt(globalState?.totalScaledDebt || "0") * currentRateAccumulator) / RAY;
+    const assetDebtUSD = (BigInt(globalState?.totalScaledDebt || "0") * currentRateAccumulator) / RAY + getBadDebtUSD(registry, body.asset);
     const debtCeiling = BigInt(config.debtCeiling);
     
     if (assetDebtUSD + maxAmount > debtCeiling) {
@@ -1001,7 +1006,7 @@ export const getAssetDebtInfo = async (
 
   // Calculate current total debt for this asset
   const currentRateAccumulator = BigInt(globalState?.rateAccumulator || RAY);
-  const currentTotalDebt = (BigInt(globalState?.totalScaledDebt || "0") * currentRateAccumulator) / RAY;
+  const currentTotalDebt = (BigInt(globalState?.totalScaledDebt || "0") * currentRateAccumulator) / RAY + getBadDebtUSD(registry, body.asset);
 
   return {
     currentTotalDebt: currentTotalDebt.toString(),
@@ -1414,7 +1419,7 @@ export const getMaxLiquidatable = async (
   accessToken: string,
   userAddress: string,
   body: { collateralAsset: string; borrower: string }
-): Promise<{ maxAmount: string }> => {
+): Promise<{ maxAmount: string; debtToCover: string; maxPartialAmount: string }> => {
   
   const registry = await getCDPRegistry(accessToken, userAddress);
   
@@ -1425,7 +1430,7 @@ export const getMaxLiquidatable = async (
   // Get vault data for the borrower
   const vaultData = await getVault(accessToken, body.borrower, body.collateralAsset);
   if (!vaultData || vaultData.healthFactor >= 1.0) {
-    return { maxAmount: "0" };
+    return { maxAmount: "0", debtToCover: "0", maxPartialAmount: "0" };
   }
 
   // Get global state to calculate full debt amount
@@ -1447,7 +1452,9 @@ export const getMaxLiquidatable = async (
   }
 
   // Calculate total debt amount (Cap 1)
-  const rateAccumulator = BigInt(globalState.rateAccumulator);
+  // The accumulator is advanced to now, as CDPEngine._accrue does before it liquidates
+  const elapsed = BigInt(Math.floor(Date.now() / 1000)) - BigInt(globalState.lastAccrual);
+  const rateAccumulator = (BigInt(globalState.rateAccumulator) * rpow(BigInt(config.stabilityFeeRate), elapsed, RAY)) / RAY;
   const scaledDebt = BigInt(vaultData.scaledDebt);
   const totalDebtUSD = (scaledDebt * rateAccumulator) / RAY;
   
@@ -1476,23 +1483,33 @@ export const getMaxLiquidatable = async (
   const collateralUSD = (collateralAmount * price) / unitScale;
   const coverageCap = (collateralUSD * 10000n) / (10000n + liquidationPenaltyBps);
   
+  // Same rule as CDPEngine.liquidate: underwater vaults, and vaults the close factor would leave below the floor, liquidate in full
+  const debtFloor = BigInt(config.debtFloor || "0");
+  const liftCloseFactor = coverageCap < totalDebtUSD || totalDebtUSD <= debtFloor || totalDebtUSD - closeFactorCap < debtFloor;
+  const closeFactorLimit = liftCloseFactor ? totalDebtUSD : closeFactorCap;
+
   // Apply close factor and coverage caps
-  const actualMaxLiquidatable = BigInt(Math.min(
-    Number(closeFactorCap), 
-    Number(coverageCap)
-  ));
+  const actualMaxLiquidatable = closeFactorLimit < coverageCap ? closeFactorLimit : coverageCap;
   
   // Add a small buffer to prevent dust issues when liquidating the maximum amount
   // This ensures we can liquidate slightly more than the pure mathematical result
   const bufferWei = 100000n; // 100k wei buffer
   const maxLiquidatableWithBuffer = actualMaxLiquidatable + bufferWei;
   
+  // With the close factor lifted, an amount short of the engine's own cap leaves a remainder it rejects as dust.
+  // debtToCover is the whole debt: the engine clamps it to its cap and burns only what is owed
+  if (liftCloseFactor) {
+    const debtToCover = (totalDebtUSD * rpow(BigInt(config.stabilityFeeRate), LIQUIDATION_ACCRUAL_HORIZON, RAY)) / RAY + bufferWei;
+    const maxPartialAmount = actualMaxLiquidatable > debtFloor ? actualMaxLiquidatable - debtFloor : 0n;
+    return { maxAmount: actualMaxLiquidatable.toString(), debtToCover: debtToCover.toString(), maxPartialAmount: maxPartialAmount.toString() };
+  }
+
   // Final safety: ensure we never exceed the total debt amount
   const finalMaxLiquidatable = maxLiquidatableWithBuffer > totalDebtUSD 
     ? totalDebtUSD 
     : maxLiquidatableWithBuffer;
   
-  return { maxAmount: finalMaxLiquidatable.toString() };
+  return { maxAmount: finalMaxLiquidatable.toString(), debtToCover: finalMaxLiquidatable.toString(), maxPartialAmount: finalMaxLiquidatable.toString() };
 };
 
 // ----- Admin Service Methods (Owner Only) -----
@@ -1642,408 +1659,6 @@ export const getAllCollateralConfigs = async (
 ): Promise<AssetConfig[]> => {
   // Return all collateral assets (regardless of support status) for admin view
   return getAllCollateralAssets(accessToken);
-};
-
-export const getBadDebt = async (
-  accessToken: string,
-  userAddress: string
-): Promise<BadDebt[]> => {
-  const registry = await getCDPRegistry(accessToken, userAddress);
-  
-  if (!registry?.cdpEngine) {
-    throw new Error("CDP Engine not found");
-  }
-
-  try {
-    // Get the specific CDPEngine address from registry
-    const cdpEngineAddress = registry.cdpEngine.address || registry.cdpEngine;
-    
-    // Query the badDebt mapping from the CDP Engine contract
-    // Use ::text to force Cirrus to return large numbers as strings instead of scientific notation
-    const { data } = await cirrus.get(
-      accessToken,
-      `/${CDPEngine}-badDebtUSDST`,
-      {
-        params: {
-          select: "key,value::text",
-          address: `eq.${cdpEngineAddress}`
-        }
-      }
-    );
-
-
-    if (!data || data.length === 0) {
-      return [];
-    }
-
-    // Filter out zero bad debt entries
-    const nonZeroBadDebtEntries = data.filter((entry: any) => entry.value && entry.value !== "0");
-    
-    if (nonZeroBadDebtEntries.length === 0) {
-      return [];
-    }
-
-
-    // Fetch token symbols for each asset with bad debt
-    const badDebtEntries: BadDebt[] = [];
-    
-    for (const entry of nonZeroBadDebtEntries) {
-      const assetAddress = entry.key;
-      const badDebtAmount = entry.value;
-      
-      try {
-        
-        // Query the token contract's symbol
-        const symbolResponse = await cirrus.get(
-          accessToken,
-          `/BlockApps-Token`,
-          {
-            params: {
-              select: "_symbol",
-              address: `eq.${assetAddress}`
-            }
-          }
-        );
-
-        let symbol = "UNKNOWN";
-        if (symbolResponse.data && symbolResponse.data.length > 0 && symbolResponse.data[0]._symbol) {
-          symbol = symbolResponse.data[0]._symbol;
-        }
-
-        badDebtEntries.push({
-          asset: assetAddress,
-          badDebt: badDebtAmount,
-          symbol: symbol
-        });
-
-      } catch (error: any) {
-        console.error(`Error fetching symbol for asset ${assetAddress}:`, error.message);
-        
-        // Still include the entry without symbol
-        badDebtEntries.push({
-          asset: assetAddress,
-          badDebt: badDebtAmount,
-          symbol: "UNKNOWN"
-        });
-      }
-    }
-
-    return badDebtEntries;
-  } catch (error: any) {
-    console.error("Error fetching bad debt from Cirrus:", {
-      error: error.response?.data || error.message,
-      cdpEngine: registry.cdpEngine?.address
-    });
-    throw new Error("Failed to fetch bad debt data from blockchain");
-  }
-};
-
-interface JuniorNote {
-  owner: string;
-  capUSDST: string;
-  entryIndex: string;
-  claimableAmount: string; // Calculated using gas-free Cirrus queries
-}
-
-/**
- * Calculate claimable amount using gas-free Cirrus queries
- * Replicates the exact logic from CDPEngine.claimable() function
- */
-export const getClaimableAmount = async (
-  accessToken: string,
-  userAddress: string,
-  account: string
-): Promise<string> => {
-  const registry = await getCDPRegistry(accessToken, userAddress);
-  
-  if (!registry?.cdpEngine) {
-    throw new Error("CDP Engine not found");
-  }
-
-  const cdpEngineAddress = registry.cdpEngine.address || registry.cdpEngine;
-  const reserveAddress = registry.cdpReserve;
-  const usdstAddress = registry.usdst;
-  
-  try {
-    // Get all required data via Cirrus queries (gas-free)
-    const [
-      juniorNoteData,
-      juniorIndexData,
-      prevReserveBalanceData,
-      totalJuniorOutstandingData,
-      reserveBalanceData
-    ] = await Promise.all([
-      // 1. Get the user's junior note
-      cirrus.get(accessToken, `/${CDPEngine}-juniorNotes`, {
-        params: {
-          select: "key,JuniorNote:value",
-          key: `eq.${account}`,
-          address: `eq.${cdpEngineAddress}`
-        }
-      }),
-      
-      // 2. Get current junior index
-      cirrus.get(accessToken, `/${CDPEngine}`, {
-        params: {
-          select: "juniorIndex::text",
-          address: `eq.${cdpEngineAddress}`
-        }
-      }),
-      
-      // 3. Get previous reserve balance
-      cirrus.get(accessToken, `/${CDPEngine}`, {
-        params: {
-          select: "prevReserveBalance::text",
-          address: `eq.${cdpEngineAddress}`
-        }
-      }),
-      
-      // 4. Get total junior outstanding
-      cirrus.get(accessToken, `/${CDPEngine}`, {
-        params: {
-          select: "totalJuniorOutstandingUSDST::text",
-          address: `eq.${cdpEngineAddress}`
-        }
-      }),
-      
-      // 5. Get current reserve balance from USDST contract
-      cirrus.get(accessToken, `/BlockApps-Token-_balances`, {
-        params: {
-          select: "key,value::text", 
-          key: `eq.${reserveAddress}`,
-          address: `eq.${usdstAddress}`
-        }
-      })
-    ]);
-
-    // Parse junior note data
-    const noteData = juniorNoteData.data?.[0]?.JuniorNote;
-    if (!noteData || noteData.owner === "0000000000000000000000000000000000000000") {
-      return "0"; // No note exists
-    }
-
-    // Parse all the required values
-    const capUSDST = BigInt(noteData.capUSDST || "0");
-    const entryIndex = BigInt(noteData.entryIndex || "0");
-    const juniorIndex = BigInt(juniorIndexData.data?.[0]?.juniorIndex || "1000000000000000000000000000"); // Default to RAY (1e27)
-    const prevReserveBalance = BigInt(prevReserveBalanceData.data?.[0]?.prevReserveBalance || "0");
-    const totalJuniorOutstanding = BigInt(totalJuniorOutstandingData.data?.[0]?.totalJuniorOutstandingUSDST || "0");
-    const currentReserveBalance = BigInt(reserveBalanceData.data?.[0]?.value || "0");
-
-    // Replicate claimable() logic exactly
-    let effectiveIndex = juniorIndex === 0n ? 1000000000000000000000000000n : juniorIndex; // RAY = 1e27
-
-    // Check for new inflows and calculate index bump
-    if (currentReserveBalance > prevReserveBalance && totalJuniorOutstanding > 0n) {
-      const newInflows = currentReserveBalance - prevReserveBalance;
-      const indexBump = (newInflows * 1000000000000000000000000000n) / totalJuniorOutstanding; // * RAY / totalOutstanding
-      effectiveIndex += indexBump;
-    }
-
-    // Calculate entitlement using _entitlement logic
-    if (capUSDST === 0n) return "0";
-    if (effectiveIndex <= entryIndex) return "0";
-
-    // entitlement = (capUSDST * (effectiveIndex - entryIndex)) / RAY
-    const indexDiff = effectiveIndex - entryIndex;
-    let entitlement = (capUSDST * indexDiff) / 1000000000000000000000000000n; // Divide by RAY to convert back to wei
-
-    // Cap at remaining cap
-    if (entitlement > capUSDST) {
-      entitlement = capUSDST;
-    }
-
-    return entitlement.toString();
-  } catch (error: any) {
-    console.error("Failed to calculate claimable amount:", {
-      account,
-      error: error.response?.data || error.message
-    });
-    // Don't throw - return 0 to avoid breaking the UI
-    return "0";
-  }
-};
-
-export const getJuniorNotes = async (
-  accessToken: string,
-  userAddress: string,
-  account: string
-): Promise<JuniorNote | null> => {
-  const registry = await getCDPRegistry(accessToken, userAddress);
-  
-  if (!registry?.cdpEngine) {
-    throw new Error("CDP Engine not found");
-  }
-
-  try {
-    // Get the specific CDPEngine address from registry
-    const cdpEngineAddress = registry.cdpEngine.address || registry.cdpEngine;
-    
-    // Query the juniorNotes mapping for the specific account
-    const { data } = await cirrus.get(
-      accessToken,
-      `/${CDPEngine}-juniorNotes`,
-      {
-        params: {
-          select: "key,JuniorNote:value",
-          key: `eq.${account}`,
-          address: `eq.${cdpEngineAddress}`
-        }
-      }
-    );
-
-    if (!data || data.length === 0) {
-      return null;
-    }
-
-    const noteData = data[0]?.JuniorNote;
-    if (!noteData || noteData.owner === "0000000000000000000000000000000000000000") {
-      return null;
-    }
-
-    // Calculate claimable amount using gas-free Cirrus queries
-    let claimableAmount = "0";
-    try {
-      claimableAmount = await getClaimableAmount(accessToken, userAddress, account);
-    } catch (error) {
-      console.warn("Failed to calculate claimable amount, using 0:", error);
-    }
-
-    return {
-      owner: noteData.owner,
-      capUSDST: noteData.capUSDST || "0",
-      entryIndex: noteData.entryIndex || "0",
-      claimableAmount
-    };
-  } catch (error: any) {
-    console.error("Error fetching junior notes:", {
-      account,
-      error: error.response?.data || error.message
-    });
-    throw new Error("Error fetching junior notes data from Cirrus");
-  }
-};
-
-export const claimJuniorNote = async (
-  accessToken: string,
-  userAddress: string
-): Promise<{ status: string; hash: string }> => {
-  const registry = await getCDPRegistry(accessToken, userAddress, {}, "claimJuniorNote");
-  
-  if (!registry?.cdpEngine) {
-    throw new Error("CDP Engine not found");
-  }
-
-  const cdpEngineAddress = registry.cdpEngine.address;
-
-  const txData = {
-    type: "FUNCTION" as const,
-    payload: {
-      contractName: CDPEngine,
-      contractAddress: cdpEngineAddress,
-      method: "claimJunior",
-      args: {}
-    }
-  };
-
-  try {
-    const txResponse = await strato.post(accessToken, StratoPaths.transactionParallel, {
-      txs: [txData]
-    });
-
-    const result = txResponse.data?.[0];
-    if (result?.status !== "Success") {
-      throw new Error(`Transaction failed: ${result?.error || result?.status}`);
-    }
-
-    // claimJunior transaction was successful
-    // Frontend will use the pre-calculated claimable amount for display
-    return {
-      status: "success",
-      hash: result.hash || ""
-    };
-  } catch (error: any) {
-    console.error("Error claiming junior note:", {
-      userAddress,
-      error: error.response?.data || error.message
-    });
-    throw new Error("Error claiming junior note rewards");
-  }
-};
-
-export const topUpJuniorNote = async (
-  accessToken: string,
-  userAddress: string,
-  body: { amountUSDST: string }
-): Promise<{ status: string; hash: string; burnedUSDST?: string; capUSDST?: string }> => {
-  const registry = await getCDPRegistry(accessToken, userAddress, {}, "topUpJuniorNote");
-  
-  if (!registry?.cdpEngine) {
-    throw new Error("CDP Engine not found");
-  }
-
-  // Get the user's current junior note to confirm they have one
-  const juniorNote = await getJuniorNotes(accessToken, userAddress, userAddress);
-  if (!juniorNote) {
-    throw new Error("No existing junior note found to top up");
-  }
-
-  // Get bad debt information to find an asset with bad debt to top up
-  const badDebtData = await getBadDebt(accessToken, userAddress);
-  if (!badDebtData || badDebtData.length === 0) {
-    throw new Error("No bad debt found to top up for");
-  }
-  
-  // Use the first asset with bad debt for the top-up
-  const assetWithBadDebt = badDebtData.find(debt => parseFloat(debt.badDebt) > 0);
-  if (!assetWithBadDebt) {
-    throw new Error("No assets with bad debt available for top-up");
-  }
-
-  const { amountUSDST } = body;
-  const cdpEngineAddress = registry.cdpEngine.address;
-
-  const txData = {
-    type: "FUNCTION" as const,
-    payload: {
-      contractName: CDPEngine,
-      contractAddress: cdpEngineAddress,
-      method: "openJuniorNote",
-      args: {
-        asset: assetWithBadDebt.asset,
-        amountUSDST
-      }
-    }
-  };
-
-  try {
-    const txResponse = await strato.post(accessToken, StratoPaths.transactionParallel, {
-      txs: [txData]
-    });
-
-    const result = txResponse.data?.[0];
-    if (result?.status !== "Success") {
-      throw new Error(`Transaction failed: ${result?.error || result?.status}`);
-    }
-
-    // Extract return values from transaction result
-    const returnValues = result.data?.contents || [];
-    const burnedUSDST = returnValues[0] || "0";
-    const capUSDST = returnValues[1] || "0";
-
-    return {
-      status: "success",
-      hash: result.hash || "",
-      burnedUSDST,
-      capUSDST
-    };
-  } catch (error: any) {
-    console.error("Error topping up junior note:", {
-      amountUSDST,
-      error: error.response?.data || error.message
-    });
-    throw new Error("Failed to top up junior note");
-  }
 };
 
 // CDP Stats interface for aggregated data
@@ -2356,62 +1971,4 @@ export const getInterestAccrued = async (
     totalAllTimeInterestUSD: totalAllTimeInterestUSD.toString(),
     assets: assetsData
   };
-};
-
-export const openJuniorNote = async (
-  accessToken: string,
-  userAddress: string,
-  body: { asset: string; amountUSDST: string }
-): Promise<{ status: string; hash: string; burnedUSDST?: string; capUSDST?: string }> => {
-  const registry = await getCDPRegistry(accessToken, userAddress, {}, "openJuniorNote");
-  
-  if (!registry?.cdpEngine) {
-    throw new Error("CDP Engine not found");
-  }
-
-  const { asset, amountUSDST } = body;
-  const cdpEngineAddress = registry.cdpEngine.address;
-
-  const txData = {
-    type: "FUNCTION" as const,
-    payload: {
-      contractName: CDPEngine,
-      contractAddress: cdpEngineAddress,
-      method: "openJuniorNote",
-      args: {
-        asset,
-        amountUSDST
-      }
-    }
-  };
-
-  try {
-    const txResponse = await strato.post(accessToken, StratoPaths.transactionParallel, {
-      txs: [txData]
-    });
-
-    const result = txResponse.data?.[0];
-    if (result?.status !== "Success") {
-      throw new Error(`Transaction failed: ${result?.error || result?.status}`);
-    }
-
-    // Extract return values from transaction result
-    const returnValues = result.data?.contents || [];
-    const burnedUSDST = returnValues[0] || "0";
-    const capUSDST = returnValues[1] || "0";
-
-    return {
-      status: "success",
-      hash: result.hash || "",
-      burnedUSDST,
-      capUSDST
-    };
-  } catch (error: any) {
-    console.error("Error opening junior note:", {
-      asset,
-      amountUSDST,
-      error: error.response?.data || error.message
-    });
-    throw new Error("Failed to open junior note");
-  }
 };

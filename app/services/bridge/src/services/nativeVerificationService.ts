@@ -70,11 +70,18 @@ export const verifyNativeRedemptionsBatch = async (
           if (!log.address || normalizeAddress(log.address) !== normalizeAddress(expectedBridgeAddress)) {
             return false;
           }
-
-          return (
-            log.topics.length >= 4 &&
-            log.topics[0].toLowerCase() === NATIVE_REDEMPTION_EVENT_SIGNATURE.toLowerCase()
-          );
+          if (
+            log.topics.length < 4 ||
+            log.topics[0].toLowerCase() !== NATIVE_REDEMPTION_EVENT_SIGNATURE.toLowerCase()
+          ) {
+            return false;
+          }
+          try {
+            const decoded = decodeNativeRedemptionData(log.data);
+            return decoded.redemptionId === BigInt(deposit.externalRedemptionId);
+          } catch {
+            return false;
+          }
         });
 
         if (!matchingLog) {

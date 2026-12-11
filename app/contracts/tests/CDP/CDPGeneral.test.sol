@@ -34,12 +34,6 @@ contract Describe_CDPGeneral {
         uint totalScaledDebt;   // sum of normalized principal (scaledDebt) across vaults
     }
 
-    struct JuniorNote {
-        address owner;
-        uint256 capUSDST;     // remaining cap in wei (decreases on claims)
-        uint256 entryIndex;   // earning baseline (resets on claims)
-    }
-
     constructor() {
     }
 
@@ -188,12 +182,11 @@ contract Describe_CDPGeneral {
             log("✅ Zero liquidation correctly rejected");
         }
 
-        // Test zero junior note (should fail gracefully)
-        user1.do(USDST, "approve", address(engine), 0);
-        try user1.do(address(engine), "openJuniorNote", ETHST, 0) {
-            log("⚠️  Zero junior note accepted (may be intended behavior)");
+        // Test zero bad debt cover (should fail gracefully)
+        try user1.do(address(engine), "coverBadDebt", ETHST, 0) {
+            log("⚠️  Zero bad debt cover accepted (may be intended behavior)");
         } catch {
-            log("✅ Zero junior note correctly rejected");
+            log("✅ Zero bad debt cover correctly rejected");
         }
     }
 
@@ -615,11 +608,9 @@ contract Describe_CDPGeneral {
         // Test efficient state reads
         uint cr = engine.collateralizationRatio(address(user1), ETHST);
         uint badDebt = engine.badDebtUSDST(ETHST);
-        uint juniorIndex = engine.juniorIndex();
 
         require(cr > 0 || cr == 115792089237316195423570985008687907853269984665640564039457584007913129639935, "Collateralization ratio should be valid");
         require(badDebt >= 0, "Bad debt should be non-negative");
-        require(juniorIndex >= 0, "Junior index should be non-negative");
 
         log("✅ Gas-optimized state reads completed successfully");
     }
@@ -635,17 +626,14 @@ contract Describe_CDPGeneral {
         // Final state verification
         uint finalBadDebt = engine.badDebtUSDST(ETHST);
         uint finalReserveBalance = IERC20(USDST).balanceOf(address(reserve));
-        uint finalJuniorIndex = engine.juniorIndex();
 
         log("📊 Final Test State:");
         log("   Bad Debt: " + string(finalBadDebt / 1e18) + " USDST");
         log("   Reserve Balance: " + string(finalReserveBalance / 1e18) + " USDST");
-        log("   Junior Index: " + string(finalJuniorIndex));
 
         // Verify system is in consistent state
         require(finalBadDebt >= 0, "Final bad debt should be non-negative");
         require(finalReserveBalance >= 0, "Final reserve balance should be non-negative");
-        require(finalJuniorIndex >= 0, "Final junior index should be non-negative");
 
         log("✅ Test state cleanup and verification completed");
     }
