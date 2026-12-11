@@ -28,6 +28,9 @@ import "../../abstract/ERC20/access/Ownable.sol";
  */
 contract record Pool is Ownable {
 
+    uint256 public constant MINIMUM_LIQUIDITY = 1000;
+    address public constant DEAD_LP_ADDRESS = address(0x000000000000000000000000000000000000dEaD);
+
     // ============ EVENTS ============
 
     /// @notice Emitted when a swap occurs
@@ -294,6 +297,28 @@ contract record Pool is Ownable {
         uint256 maxTokenAAmount,
         uint256 deadline
     ) external whenNotPaused onlyActiveTokens returns (uint256) {
+        return _addLiquidity(tokenBAmount, maxTokenAAmount, 0, 1, deadline);
+    }
+
+    /// @notice Add liquidity with explicit lower bounds on tokenA consumed and LP tokens minted
+    function addLiquidityWithMin(
+        uint256 tokenBAmount,
+        uint256 maxTokenAAmount,
+        uint256 minTokenAAmount,
+        uint256 minLpOut,
+        uint256 deadline
+    ) external whenNotPaused onlyActiveTokens returns (uint256) {
+        require(minLpOut > 0, "Invalid minLpOut");
+        return _addLiquidity(tokenBAmount, maxTokenAAmount, minTokenAAmount, minLpOut, deadline);
+    }
+
+    function _addLiquidity(
+        uint256 tokenBAmount,
+        uint256 maxTokenAAmount,
+        uint256 minTokenAAmount,
+        uint256 minLpOut,
+        uint256 deadline
+    ) internal returns (uint256) {
         require(tokenBAmount > 0 && maxTokenAAmount > 0, "Invalid inputs");
         require(block.timestamp <= deadline, "EXPIRED");
 
@@ -305,13 +330,19 @@ contract record Pool is Ownable {
             // Compute the required tokenA to match current pool ratio
             tokenAAmount = (tokenBAmount * tokenABalance) / tokenBBalance;
             require(maxTokenAAmount >= tokenAAmount, "Insufficient tokenA amount");
+            require(tokenAAmount >= minTokenAAmount, "TokenA below min");
             // Min-of-both rule for LP minting (consistent with single-token path)
             uint256 mintAmountA = (tokenAAmount * totalLiquidity) / tokenABalance;
             uint256 mintAmountB = (tokenBAmount * totalLiquidity) / tokenBBalance;
             mintAmount = mintAmountA < mintAmountB ? mintAmountA : mintAmountB;
+            require(mintAmount > 0 && mintAmount >= minLpOut, "Insufficient liquidity");
         } else {
             tokenAAmount = maxTokenAAmount;
-            mintAmount = tokenBAmount;
+            require(tokenAAmount >= minTokenAAmount, "TokenA below min");
+            require(tokenBAmount > MINIMUM_LIQUIDITY, "Initial liquidity too low");
+            mintAmount = tokenBAmount - MINIMUM_LIQUIDITY;
+            require(mintAmount >= minLpOut, "Insufficient liquidity");
+            AdminRegistry(lpToken.owner()).castVoteOnIssue(address(lpToken), "mint", DEAD_LP_ADDRESS, MINIMUM_LIQUIDITY);
         }
 
         AdminRegistry(lpToken.owner()).castVoteOnIssue(address(lpToken), "mint", msg.sender, mintAmount);
@@ -503,6 +534,26 @@ contract record Pool is Ownable {
         uint256 amountIn,
         uint256 deadline
     ) external whenNotPaused onlyActiveTokens returns (uint256 liquidityMinted) {
+        return _addLiquiditySingleToken(isAToB, amountIn, 1, deadline);
+    }
+
+    /// @notice Single-token zap liquidity provision with caller-supplied minimum LP floor
+    function addLiquiditySingleTokenWithMin(
+        bool isAToB,
+        uint256 amountIn,
+        uint256 minLpOut,
+        uint256 deadline
+    ) external whenNotPaused onlyActiveTokens returns (uint256 liquidityMinted) {
+        require(minLpOut > 0, "Invalid minLpOut");
+        return _addLiquiditySingleToken(isAToB, amountIn, minLpOut, deadline);
+    }
+
+    function _addLiquiditySingleToken(
+        bool isAToB,
+        uint256 amountIn,
+        uint256 minLpOut,
+        uint256 deadline
+    ) internal returns (uint256 liquidityMinted) {
         require(amountIn > 0, "Invalid input");
         require(block.timestamp <= deadline, "EXPIRED");
         require(lpToken.totalSupply() > 0, "POOL_EMPTY");
@@ -541,7 +592,7 @@ contract record Pool is Ownable {
         uint256 liquidityA = (tokenAAmount * totalLiquidity) / postA;
         uint256 liquidityB = (tokenBAmount * totalLiquidity) / postB;
         liquidityMinted = liquidityA < liquidityB ? liquidityA : liquidityB;
-        require(liquidityMinted > 0, "Insufficient liquidity");
+        require(liquidityMinted > 0 && liquidityMinted >= minLpOut, "Insufficient liquidity");
         AdminRegistry(lpToken.owner()).castVoteOnIssue(address(lpToken), "mint", msg.sender, liquidityMinted);
 
         // 5) Update final reserves (opposite side unchanged)
