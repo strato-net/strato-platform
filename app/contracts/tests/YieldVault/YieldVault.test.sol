@@ -610,7 +610,7 @@ contract Describe_YieldVault {
         require(vault.maxRedeem(address(bob)) == 0, "bob redeem should be fully blocked until more idle arrives");
     }
 
-    function it_open_queue_blocks_instant_exits_and_deployment_after_capital_returns() public {
+    function it_open_queue_reserves_only_what_it_is_owed_after_capital_returns() public {
         User alice = new User();
         User bob = new User();
         User strategy = new User();
@@ -626,18 +626,50 @@ contract Describe_YieldVault {
         strategy.do(asset, "approve", address(vault), INFINITY);
         vault.returnCapital(address(strategy), 100e18);
 
-        require(vault.freeIdleForInstantWithdrawals() == 0, "open queue should zero instant idle");
-        require(vault.maxWithdraw(address(bob)) == 0, "returned idle should not be available to non-queued users");
-        require(vault.maxRedeem(address(bob)) == 0, "returned idle should not enable instant redeem");
-        require(vault.maxDeploy() == 0, "returned idle should not be redeployable while queue is open");
+        require(vault.freeIdleForInstantWithdrawals() == 50e18 + MIN_LIQ, "only idle beyond the queued 100 should be instant");
+        require(vault.maxWithdraw(address(bob)) == 50e18 + MIN_LIQ, "non-queued users should reach only the surplus");
+        require(vault.maxRedeem(address(bob)) == 50e18 + MIN_LIQ, "instant redeem should be capped at the surplus");
+        require(vault.maxDeploy() == 50e18 + MIN_LIQ, "only the surplus should be redeployable while queue is open");
         require(vault.freeIdleForQueueProcessing() == 150e18, "returned idle should remain available for queue processing");
 
         bool reverted = false;
-        try bob.do(address(vault), "redeem(uint256,address,address)", 10e18, address(bob), address(bob)) {
+        try bob.do(address(vault), "redeem(uint256,address,address)", 60e18, address(bob), address(bob)) {
         } catch {
             reverted = true;
         }
-        require(reverted, "instant redeem should revert while queue is open");
+        require(reverted, "instant redeem should not reach idle owed to the queue");
+
+        bob.do(address(vault), "redeem(uint256,address,address)", 50e18 + MIN_LIQ, address(bob), address(bob));
+        require(IERC20(asset).balanceOf(address(bob)) == 50e18 + MIN_LIQ, "bob should redeem the surplus instantly");
+        require(vault.freeIdleForInstantWithdrawals() == 0, "nothing should stay instant once the surplus is gone");
+
+        vault.processQueue(1, INFINITY);
+        require(vault.claimableAssets(address(alice)) == 100e18 - MIN_LIQ, "queued request should still be paid in full");
+        require(vault.queueHead() == 0, "queue should clear");
+    }
+
+    function it_dust_request_does_not_block_instant_exits_or_deployment() public {
+        User alice = new User();
+        User bob = new User();
+        User strategy = new User();
+
+        _mintAndDeposit(alice, 100e18);
+        _mintAndDeposit(bob, 100e18);
+        _approveStrategy(address(strategy));
+
+        alice.do(address(vault), "requestRedeem(uint256,address,address)", 1, address(alice), address(alice));
+        require(vault.queueHead() != 0, "dust request should open the queue");
+        require(vault.freeIdleForInstantWithdrawals() == 200e18 - 1, "dust request should reserve only itself");
+
+        bob.do(address(vault), "redeemOrQueue(uint256,address,address)", 10e18, address(bob), address(bob));
+        require(IERC20(asset).balanceOf(address(bob)) == 10e18, "bob should be paid instantly");
+        require(vault.activeRequestId(address(bob)) == 0, "bob should not be queued behind the dust request");
+
+        vault.deployCapital(address(strategy), 100e18);
+        require(vault.deployedAssets() == 100e18, "deployment should proceed while the dust request is open");
+
+        vault.processQueue(1, INFINITY);
+        require(vault.claimableAssets(address(alice)) == 1, "dust request should be paid");
     }
 
     function it_proxy_single_open_request_keeps_head_and_tail_aligned() public {
