@@ -592,16 +592,25 @@ contract record YieldVault is ERC4626, Ownable, Pausable {
         emit CapitalReturned(from, assets, principalRepaid, realizedProfit, strategyDebt[from], deployedAssets);
     }
 
-    function reportStrategyLoss(address strategy, uint256 loss) external onlyOwner whenNotPaused nonReentrant {
+    /// @dev Callable while paused, so a loss is written down before exits reopen.
+    function reportStrategyLoss(address strategy, uint256 loss) external onlyOwner nonReentrant {
         _requireInitialized();
         require(strategy != address(0), "YieldVault: strategy=0");
         require(loss > 0, "YieldVault: zero loss");
         require(loss <= strategyDebt[strategy], "YieldVault: loss exceeds debt");
-        _accrue();
+        bool isPaused = paused();
+        if (!isPaused) {
+            _accrue();
+        }
 
         strategyDebt[strategy] -= loss;
         deployedAssets -= loss;
-        _checkpointAccrualBase();
+        if (!isPaused) {
+            _checkpointAccrualBase();
+        } else if (accrualBaseAssets > activeAssets()) {
+            // Paused: only lower the base, so the paused interval is not paid on lost assets.
+            accrualBaseAssets = activeAssets();
+        }
         emit StrategyLossReported(strategy, loss, strategyDebt[strategy], deployedAssets);
     }
 

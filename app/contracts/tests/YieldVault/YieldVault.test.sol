@@ -209,6 +209,48 @@ contract Describe_YieldVault {
         require(vault.totalAssets() == 170e18, "active assets reflect realized write-down");
     }
 
+    function it_reportStrategyLoss_while_paused_shares_the_loss_before_exits_reopen() public {
+        User alice = new User();
+        User bob = new User();
+        User strategy = new User();
+
+        _mintAndDeposit(alice, 500e18);
+        _mintAndDeposit(bob, 500e18);
+        _approveStrategy(address(strategy));
+        vault.deployCapital(address(strategy), 500e18);
+
+        vault.pause();
+        vault.reportStrategyLoss(address(strategy), 400e18);
+        require(vault.totalAssets() == 600e18, "loss should be written down while paused");
+        vault.unpause();
+
+        bob.do(address(vault), "redeem(uint256,address,address)", 500e18, address(bob), address(bob));
+        require(IERC20(asset).balanceOf(address(bob)) == 300e18, "an exit after unpause should carry its share of the loss");
+    }
+
+    function it_reportStrategyLoss_while_paused_lowers_the_accrual_base() public {
+        User alice = new User();
+        User distributor = new User();
+        User strategy = new User();
+
+        _mintAndDeposit(alice, 1000e18);
+        _approveStrategy(address(strategy));
+        vault.deployCapital(address(strategy), 900e18);
+
+        m.adminRegistry().castVoteOnIssue(asset, "mint", address(distributor), 100e18);
+        distributor.do(asset, "approve", address(vault), INFINITY);
+        _configureFundedAccrual(distributor, MAX_RATE);
+
+        vault.pause();
+        fastForward(MONTH);
+        vault.reportStrategyLoss(address(strategy), 900e18);
+        require(vault.accrualBaseAssets() == 100e18, "lost assets should leave the accrual base");
+
+        vault.unpause();
+        uint credited = vault.accrue();
+        require(credited > 5e18 && credited < 6e18, "elapsed reward should not be paid on lost assets");
+    }
+
     function it_pause_blocks_new_entry_and_admin_mutation_but_allows_unwind() public {
         User alice = new User();
         User strategy = new User();
@@ -246,12 +288,8 @@ contract Describe_YieldVault {
         }
         require(reverted, "queue processing should revert when paused");
 
-        reverted = false;
-        try vault.reportStrategyLoss(address(strategy), 1e18) {
-        } catch {
-            reverted = true;
-        }
-        require(reverted, "loss write-down should revert when paused");
+        vault.reportStrategyLoss(address(strategy), 1e18);
+        require(vault.deployedAssets() == 59e18, "loss write-down should still work while paused");
 
         m.adminRegistry().castVoteOnIssue(asset, "mint", address(strategy), 60e18);
         strategy.do(asset, "approve", address(vault), INFINITY);
