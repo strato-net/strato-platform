@@ -16,7 +16,7 @@ module Network.JsonRpc.Server
 
     -- ** Methods
     RpcResult,
-    Method,
+    Method (..),
     toMethod,
     call,
     callWithBatchStrategy,

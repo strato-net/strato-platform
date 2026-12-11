@@ -62,6 +62,45 @@ if type(parsed) ~= "table" then
   return reject(400, -32600, "Invalid Request")
 end
 
+-- cjson keeps the last value of a repeated key and the upstream parser the
+-- first, so a repeated "method" would hide a blocked method from the check
+-- below. A body with a repeated key, at any depth, is refused: it has more
+-- keys (one per colon outside its strings) than the parsed tree.
+local function count_colons(text)
+  local count, in_string, i = 0, false, 1
+  while i <= #text do
+    local char = text:byte(i)
+    if in_string then
+      if char == 92 then -- a backslash: the next character is escaped
+        i = i + 1
+      elseif char == 34 then
+        in_string = false
+      end
+    elseif char == 34 then -- a double quote
+      in_string = true
+    elseif char == 58 then -- a colon
+      count = count + 1
+    end
+    i = i + 1
+  end
+  return count
+end
+local function count_keys(value)
+  local count = 0
+  for key, item in pairs(value) do
+    if type(key) == "string" then
+      count = count + 1
+    end
+    if type(item) == "table" then
+      count = count + count_keys(item)
+    end
+  end
+  return count
+end
+if count_colons(body) ~= count_keys(parsed) then
+  return reject(400, -32600, "Invalid Request")
+end
+
 if parsed[1] ~= nil then
   -- Batch request: reject if any sub-call targets a blocked method.
   for _, call in ipairs(parsed) do
