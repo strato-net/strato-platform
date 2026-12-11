@@ -755,9 +755,8 @@ contract record YieldVault is ERC4626, Ownable, Pausable {
 
     function maxDeploy() public view returns (uint256) {
         if (!vaultInitialized || paused()) return 0;
-        if (queueHead != 0) return 0;
 
-        uint256 freeIdle = _freeIdleForQueueProcessing();
+        uint256 freeIdle = _freeIdleForInstantWithdrawals();
         uint256 minIdleRequirement = _minIdleRequirement();
         if (freeIdle <= minIdleRequirement) return 0;
         return freeIdle - minIdleRequirement;
@@ -910,11 +909,12 @@ contract record YieldVault is ERC4626, Ownable, Pausable {
         return IERC20(asset()).balanceOf(address(this));
     }
 
+    /// @dev Idle cash beyond what the open queue is owed. The queue's share stays reserved for
+    ///      processQueue, so a small request does not stop instant exits or deployment.
     function _freeIdleForInstantWithdrawals() internal view returns (uint256) {
-        if (queueHead != 0) return 0;
-        uint256 idle = _idleBalance();
-        if (idle <= totalClaimableAssets) return 0;
-        return idle - totalClaimableAssets;
+        uint256 freeIdle = _freeIdleForQueueProcessing();
+        uint256 queuedAssets = _convertToAssets(totalQueuedShares, true);
+        return freeIdle > queuedAssets ? freeIdle - queuedAssets : 0;
     }
 
     function _freeIdleForQueueProcessing() internal view returns (uint256) {
