@@ -382,7 +382,8 @@ const LiquidationsView: React.FC<LiquidationsViewProps> = ({ guestMode = false }
   };
 
   const isAtPositionMax = (vaultKey: string): boolean =>
-    !!maxStates[vaultKey] && !isBalanceLimitingProfit(vaultKey);
+    !!maxStates[vaultKey] && !isBalanceLimitingProfit(vaultKey) &&
+    Math.abs(parseFloat(liquidationAmounts[vaultKey] || "0") - maxValues[vaultKey]) < 0.000001;
 
   // Short of the position max, the engine rejects an amount that leaves less than the debt floor
   const leavesDust = (vaultKey: string): boolean => {
