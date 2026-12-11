@@ -53,8 +53,11 @@ async function worker() {
         if (phase === "outage") throw Object.assign(Error("Unavailable"), { statusCode: 503 });
         return {};
       },
+      getPendingTransactions: async () => ({ results: state.pending || [] }),
       proposeTransaction: async (proposal: any) => {
-        state.hashes.push(proposal.safeTxHash); persist();
+        state.hashes.push(proposal.safeTxHash);
+        state.pending = [{ ...proposal.safeTransactionData, nonce: String(proposal.safeTransactionData.nonce), safeTxHash: proposal.safeTxHash }];
+        persist();
         if (phase === "crash") throw Error("lost response after remote acceptance");
         if (phase === "queued-failure" && proposal.safeTransactionData.nonce === 1) throw Error("first proposal failed");
       },
@@ -115,6 +118,27 @@ if (process.argv[2] === "worker") {
       assert.equal(child.status, 0, child.stderr + child.stdout);
       const state = JSON.parse(readFileSync(join(directory, "remote.json"), "utf8"));
       assert.equal(state.hashes.length, 1);
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+  });
+
+  test("a lost journal reuses the matching review proposal still pending in the Safe queue", () => {
+    const directory = mkdtempSync(join(tmpdir(), "safe-review-lost-"));
+    const statePath = join(directory, "remote.json");
+    writeFileSync(statePath, JSON.stringify({ nonces: 0, hashes: [] }));
+    const run = (phase: string) => {
+      rmSync(join(directory, "data"), { recursive: true, force: true });
+      const child = spawnSync(process.execPath, [__filename, "worker", phase], { cwd: directory, encoding: "utf8" });
+      assert.equal(child.status, 0, child.stderr + child.stdout);
+      return JSON.parse(readFileSync(statePath, "utf8"));
+    };
+    try {
+      run("restart");
+      assert.equal(run("restart").hashes.length, 1, "the pending proposal is reused instead of proposed again");
+      const state = JSON.parse(readFileSync(statePath, "utf8"));
+      state.pending[0].to = address("7");
+      writeFileSync(statePath, JSON.stringify(state));
+      assert.equal(run("restart").hashes.length, 2, "a pending transaction for another target is not reused");
+      assert.equal(run("expired").hashes.length, 3, "an expired pending approval is not reused");
     } finally { rmSync(directory, { recursive: true, force: true }); }
   });
 

@@ -6,6 +6,8 @@ export const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 export const STRATO_DECIMALS = 18;
 export const WAD = 10n ** 18n;
 export const VERIFIER_REQUEST_TIMEOUT_MS = 60_000;
+// Pending Safe transactions read when looking for an existing review proposal.
+export const SAFE_PENDING_SCAN_LIMIT = 100;
 export const NATIVE_VERIFIER_REQUEST_TIMEOUT_MS = Number(
   process.env.NATIVE_VERIFIER_REQUEST_TIMEOUT_MS || VERIFIER_REQUEST_TIMEOUT_MS,
 );

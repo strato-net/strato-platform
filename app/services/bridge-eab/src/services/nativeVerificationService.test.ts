@@ -1429,7 +1429,8 @@ test("native cancellation recovers Safe proposals and records only confirmed, ma
       }
     },
   );
-  t.mock.method(safeQueue, "withSafeProposalQueue", async (_chain: number, _key: string, work: any) => work({
+  let queueRecorded: any;
+  t.mock.method(safeQueue, "withSafeProposalQueue", async (_chain: number, _key: string, work: any, recorded: any) => (queueRecorded = recorded, work)({
     apiKit: { getNextNonce: async () => "4", getTransaction: async () => { throw { status: 404 }; },
       proposeTransaction: async (p: any) => { saved = p; published++; } },
     protocolKit: { getNonce: async () => 4, createTransaction: async ({ transactions, options }: any) => ({ data: { ...transactions[0], nonce: options.nonce } }),
@@ -1446,6 +1447,10 @@ test("native cancellation recovers Safe proposals and records only confirmed, ma
   await processNativeMintCancellation(w, "2001");
   assert.equal(saved, original, "restart republishes the same durable proposal");
   assert.equal(published, 2);
+  await processNativeMintCancellation({ ...w, cancellationProposalHash: hash }, "2001");
+  assert.equal(queueRecorded.hash, hash, "the cancellation proposal recorded on STRATO is offered for reuse after journal loss");
+  assert.equal(queueRecorded.accepts(saved.safeTransactionData), true);
+  assert.equal(queueRecorded.accepts({ ...saved.safeTransactionData, data: "0x" }), false);
   calls.length = 0; minted = true;
   await assert.rejects(processNativeMintCancellation(w, "2001"), /already executed/);
   assert.equal(calls.length, 0);

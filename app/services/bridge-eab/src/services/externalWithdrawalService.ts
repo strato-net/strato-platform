@@ -1,5 +1,5 @@
 import { verifierAuthorizationHeader } from "../utils/verifierAccessToken";
-import { withSafeProposalQueue } from "./safeProposalService";
+import { toSafeTransactionData, withSafeProposalQueue } from "./safeProposalService";
 import { promises as fs } from "fs";
 import path from "path";
 import { randomUUID } from "crypto";
@@ -21,6 +21,7 @@ import { verifierIssues } from "../utils/processingIssues";
 import {
   config,
   VERIFIER_REQUEST_TIMEOUT_MS,
+  SAFE_PENDING_SCAN_LIMIT,
   EXTERNAL_BRIDGE_LOG_BLOCK_RANGE,
   getDepositConfirmationPolicy,
   getExternalBridgeExecutorKmsConfig,
@@ -220,6 +221,20 @@ const createWithdrawalReviewProposal = async (
           return { reviewDigest, approvalDeadline: saved.approvalDeadline, proposalHash: saved.proposal.safeTxHash };
         }
       }
+    }
+  }
+  if (!saved) {
+    // The journal can be lost, and a READY withdrawal has no review hash on STRATO: reuse a matching proposal still in the Safe queue.
+    const { results } = await apiKit.getPendingTransactions(safeAddress, { limit: SAFE_PENDING_SCAN_LIMIT });
+    for (const tx of results) {
+      const data = toSafeTransactionData(tx);
+      let digest: string, deadline: bigint;
+      try { [digest, deadline] = vaultInterface.decodeFunctionData("approveLargeWithdrawal", data.data); } catch { continue; }
+      if (data.to.toLowerCase() !== review.destinationVault.toLowerCase() || String(data.value) !== "0" ||
+          Number(data.operation) !== OperationType.Call || digest.toLowerCase() !== reviewDigest.toLowerCase() ||
+          BigInt(deadline) <= BigInt(latestBlock.timestamp) ||
+          (await protocolKit.getTransactionHash({ data } as any)).toLowerCase() !== tx.safeTxHash.toLowerCase()) continue;
+      return { reviewDigest, approvalDeadline: String(deadline), proposalHash: tx.safeTxHash };
     }
   }
   let nonce = Number(

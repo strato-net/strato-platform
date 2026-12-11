@@ -2,14 +2,22 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import type { ProposeTransactionProps } from "@safe-global/api-kit";
+import type { SafeMultisigTransactionResponse } from "@safe-global/types-kit";
+import { ZeroAddress } from "ethers";
 import { initializeSafeForChain } from "../utils/safeHelper";
 import { config } from "../config";
 
 const queues = new Map<string, Promise<unknown>>();
 
+// The fields of a Safe service transaction that its Safe transaction hash commits to.
+export const toSafeTransactionData = (tx: SafeMultisigTransactionResponse): ProposeTransactionProps["safeTransactionData"] => ({
+  to: tx.to, value: tx.value, data: tx.data || "0x", operation: tx.operation, safeTxGas: tx.safeTxGas, baseGas: tx.baseGas,
+  gasPrice: tx.gasPrice, gasToken: tx.gasToken, refundReceiver: tx.refundReceiver || ZeroAddress, nonce: Number(tx.nonce) });
+
 // Hold this queue until the signed proposal is durable and publication has finished.
 export const withSafeProposalQueue = <T>(chainId: number, operation: string,
-  work: (kits: Awaited<ReturnType<typeof initializeSafeForChain>>, saved?: ProposeTransactionProps) => Promise<T>): Promise<T> => {
+  work: (kits: Awaited<ReturnType<typeof initializeSafeForChain>>, saved?: ProposeTransactionProps) => Promise<T>,
+  recorded?: { hash?: string; accepts: (data: ProposeTransactionProps["safeTransactionData"]) => boolean }): Promise<T> => {
   const safe = config.safe.address || "";
   const directory = path.join(process.cwd(), "data", "safe-proposals", `${chainId}-${safe.toLowerCase()}`);
   const previous = queues.get(directory) || Promise.resolve();
@@ -44,6 +52,23 @@ export const withSafeProposalQueue = <T>(chainId: number, operation: string,
             safeAddress: safe, safeTransactionData: entry.data, safeTxHash: entry.hash,
             senderAddress: config.safe.safeProposerAddress!, senderSignature: entry.signature,
           });
+        }
+      }
+      // The journal can be lost: adopt the proposal recorded on STRATO while the Safe service still holds it unexecuted.
+      if (!saved && recorded?.hash && /^(0x)?[0-9a-f]{64}$/i.test(recorded.hash)) {
+        let tx: Awaited<ReturnType<typeof kits.apiKit.getTransaction>> | undefined;
+        try { tx = await kits.apiKit.getTransaction(`0x${recorded.hash.replace(/^0x/i, "")}`); }
+        catch (error: any) { if (error.statusCode !== 404 && error.status !== 404 && error.response?.status !== 404) throw error; }
+        if (tx && !tx.isExecuted) {
+          const data = toSafeTransactionData(tx);
+          const safeTxHash = await kits.protocolKit.getTransactionHash({ data } as any);
+          // The Safe service is not trusted: the hash must be the recorded one, recomputed from the returned fields.
+          if (safeTxHash.toLowerCase().slice(2) === recorded.hash.replace(/^0x/i, "").toLowerCase() && recorded.accepts(data)) {
+            const proposer = config.safe.safeProposerAddress!;
+            saved = { safeAddress: tx.safe, safeTransactionData: data, safeTxHash, senderAddress: proposer,
+              senderSignature: tx.confirmations?.find(c => c.owner.toLowerCase() === proposer.toLowerCase())?.signature || "" };
+            validate(saved);
+          }
         }
       }
       const getNextNonce = kits.apiKit.getNextNonce.bind(kits.apiKit);

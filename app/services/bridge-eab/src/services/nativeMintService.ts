@@ -542,7 +542,8 @@ export const processNativeMintCancellation = async (w: NativeWithdrawalInfo, sou
       await apiKit.proposeTransaction({ safeAddress: safe, safeTransactionData: tx.data, safeTxHash,
         senderAddress: config.safe.safeProposerAddress!, senderSignature: signature.data });
       return safeTxHash;
-    });
+    }, { hash: w.cancellationProposalHash, accepts: (data) => data.to.toLowerCase() === destination.toLowerCase() &&
+      data.data === iface.encodeFunctionData("cancelMint", [sourceChainId, source, w.withdrawalId]) });
     if (w.cancellationProposalHash?.replace(/^0x/i, "").toLowerCase() !== proposalHash.slice(2).toLowerCase()) {
       await execute({ contractName: "StratoNativeBridge", contractAddress: config.nativeBridge.address!,
         method: "recordWithdrawalCancellationProposal", args: { id: w.withdrawalId, proposalHash } });

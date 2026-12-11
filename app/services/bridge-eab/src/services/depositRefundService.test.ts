@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, rm, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { Interface, Wallet, keccak256, toUtf8Bytes } from "ethers";
@@ -92,20 +92,22 @@ test("EAB deposit refunds reuse and replace persisted Safe approval proposals", 
       return iface.encodeFunctionResult(name, [values[name]]);
     } };
   t.mock.method(rpc, "getChainProvider", () => provider as any);
-  const published = new Set<string>(); let proposals = 0;
+  const published = new Map<string, any>(); let proposals = 0;
   t.mock.method(helper, "initializeSafeForChain", async () => ({
     apiKit: {
       getNextNonce: async () => currentNonce,
       getTransaction: async (safeHash: string) => {
         if (!published.has(safeHash)) throw Object.assign(new Error("Not found"), { status: 404 });
-        return {};
+        return published.get(safeHash);
       },
-      proposeTransaction: async ({ safeTxHash }: any) => { proposals++; published.add(safeTxHash); },
+      proposeTransaction: async ({ safeAddress, safeTxHash, safeTransactionData }: any) => {
+        proposals++; published.set(safeTxHash, { ...safeTransactionData, safe: safeAddress, nonce: String(safeTransactionData.nonce), isExecuted: false });
+      },
     },
     protocolKit: {
       getNonce: async () => currentNonce,
       createTransaction: async ({ transactions, options }: any) => ({ data: { ...transactions[0], nonce: options.nonce } }),
-      getTransactionHash: async ({ data }: any) => keccak256(toUtf8Bytes(JSON.stringify(data))),
+      getTransactionHash: async ({ data }: any) => keccak256(toUtf8Bytes([data.to, data.data, data.nonce].join())),
       signHash: async () => ({ data: "safe-signature" }),
     },
   }) as any);
@@ -123,6 +125,18 @@ test("EAB deposit refunds reuse and replace persisted Safe approval proposals", 
   const proposalDirectories = await import("node:fs/promises").then(fs => fs.readdir(path.join(directory, "data", "safe-proposals")));
   const files = await import("node:fs/promises").then(fs => fs.readdir(path.join(directory, "data", "safe-proposals", proposalDirectories[0])));
   assert.equal(files.length, 1);
+  const journals = path.join(directory, "data", "safe-proposals");
+  await rm(journals, { recursive: true });
+  await recoverExternalDepositRefund(1, addr("5"), "7");
+  assert.equal(proposals, 3, "after journal loss the pending proposal recorded on STRATO is reused");
+  await rm(journals, { recursive: true, force: true });
+  published.get(recorded!).data = "0x";
+  await recoverExternalDepositRefund(1, addr("5"), "7");
+  assert.equal(proposals, 4, "a Safe service answer that does not hash to the recorded proposal is not adopted");
+  await rm(journals, { recursive: true });
+  published.get(recorded!).isExecuted = true;
+  await recoverExternalDepositRefund(1, addr("5"), "7");
+  assert.equal(proposals, 5, "an executed recorded proposal is not adopted");
 });
 
 test("native Safe refunds survive restart, deduplicate proposals, replace stale nonces and verify completion", async t => {
@@ -198,19 +212,19 @@ test("native Safe refunds survive restart, deduplicate proposals, replace stale 
       return iface.encodeFunctionResult(parsed.name, [value]);
     } };
   t.mock.method(rpc, "getChainProvider", () => provider as any);
-  const published = new Set<string>(); let proposals = 0, proposedApprovalDeadline: bigint | undefined, submittedRefundDeadline: bigint | undefined;
+  const published = new Map<string, any>(); let proposals = 0, proposedApprovalDeadline: bigint | undefined, submittedRefundDeadline: bigint | undefined;
   t.mock.method(helper, "initializeSafeForChain", async () => ({
     apiKit: { getNextNonce: async () => currentNonce, getTransaction: async (id: string) => {
-      if (!published.has(id)) throw Object.assign(new Error("Not found"), { status: 404 }); return {};
-    }, proposeTransaction: async ({ safeTxHash, safeTransactionData }: any) => {
-      proposals++; published.add(safeTxHash);
+      if (!published.has(id)) throw Object.assign(new Error("Not found"), { status: 404 }); return published.get(id);
+    }, proposeTransaction: async ({ safeAddress, safeTxHash, safeTransactionData }: any) => {
+      proposals++; published.set(safeTxHash, { ...safeTransactionData, safe: safeAddress, nonce: String(safeTransactionData.nonce), isExecuted: false });
       const parsed = iface.parseTransaction({ data: safeTransactionData.data })!;
       if (parsed.name === "approveRedemptionRefund") proposedApprovalDeadline = BigInt(parsed.args[1]);
       if (parsed.name === "refundRedemption") submittedRefundDeadline = BigInt(parsed.args[0].deadline);
     } },
     protocolKit: { getNonce: async () => currentNonce,
       createTransaction: async ({ transactions, options }: any) => ({ data: { ...transactions[0], nonce: options.nonce } }),
-      getTransactionHash: async ({ data }: any) => keccak256(toUtf8Bytes(JSON.stringify(data))),
+      getTransactionHash: async ({ data }: any) => keccak256(toUtf8Bytes([data.to, data.data, data.nonce].join())),
       signHash: async () => ({ data: "safe-signature" }) },
   }) as any);
   t.mock.method(cirrus, "getNativeDepositRefundProposal", async () => recorded);
@@ -262,6 +276,12 @@ test("native Safe refunds survive restart, deduplicate proposals, replace stale 
   assert.equal(proposals, 5, "rotation after expiry renews once and reuses the unconsumed nonce");
   const journal = path.join(directory, "data/native-refunds", `1-${d.externalBridge}-7.json`);
   const saved = await readFile(journal, "utf8"), tampered = JSON.parse(saved);
+  // A longer approval lets a rebuilt authorization take a new deadline, so only reuse keeps the proposal count.
+  approvedUntil = 10n ** 9n; timestamp++;
+  await rm(path.join(directory, "data"), { recursive: true });
+  await recoverNativeDepositRefund(d);
+  assert.equal(proposals, 5, "after journal loss the pending refund proposal recorded on STRATO is reused");
+  await mkdir(path.dirname(journal), { recursive: true });
   tampered.data.value = "1"; await writeFile(journal, JSON.stringify(tampered));
   await assert.rejects(recoverNativeDepositRefund(d), /Invalid native refund proposal journal/);
   await writeFile(journal, saved);
