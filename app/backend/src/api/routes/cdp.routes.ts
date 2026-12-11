@@ -459,6 +459,10 @@ router.get("/liquidatable", authHandler.authorizeRequest(), CDPController.getLiq
  *               properties:
  *                 maxAmount:
  *                   type: string
+ *                 debtToCover:
+ *                   type: string
+ *                 maxPartialAmount:
+ *                   type: string
  */
 router.post("/max-liquidatable", walletAuth, CDPController.getMaxLiquidatable);
 
@@ -724,129 +728,6 @@ router.get("/admin/global-paused", authHandler.authorizeRequest(), CDPController
  *                 additionalProperties: true
  */
 router.get("/admin/all-configs", authHandler.authorizeRequest(), CDPController.getAllCollateralConfigs);
-
-/**
- * @openapi
- * /cdp/bad-debt:
- *   get:
- *     summary: Retrieve bad-debt balances per asset
- *     tags: [CDP]
- *     responses:
- *       200:
- *         description: Bad-debt entries
- *         content:
- *           application/json:
- *             schema:
- *               type: array
- *               items:
- *                 type: object
- *                 additionalProperties: true
- */
-router.get("/bad-debt", authHandler.authorizeRequest(), CDPController.getBadDebt);
-
-/**
- * @openapi
- * /cdp/bad-debt/juniors/{account}:
- *   get:
- *     summary: List junior notes for an account
- *     tags: [CDP]
- *     parameters:
- *       - name: account
- *         in: path
- *         required: true
- *         description: Account address to inspect
- *         schema:
- *           type: string
- *     responses:
- *       200:
- *         description: Junior note positions
- *         content:
- *           application/json:
- *             schema:
- *               type: array
- *               items:
- *                 type: object
- *                 additionalProperties: true
- */
-router.get("/bad-debt/juniors/:account", authHandler.authorizeRequest(), CDPController.getJuniorNotes);
-
-/**
- * @openapi
- * /cdp/bad-debt/open-junior-note:
- *   post:
- *     summary: Open a junior note position
- *     tags: [CDP]
- *     requestBody:
- *       required: true
- *       content:
- *         application/json:
- *           schema:
- *             type: object
- *             required:
- *               - asset
- *               - amountUSDST
- *             properties:
- *               asset:
- *                 type: string
- *               amountUSDST:
- *                 type: string
- *                 description: USDST contribution (decimal string)
- *     responses:
- *       200:
- *         description: Junior note transaction result
- *         content:
- *           application/json:
- *             schema:
- *               type: object
- *               additionalProperties: true
- */
-router.post("/bad-debt/open-junior-note", walletAuth, CDPController.openJuniorNote);
-
-/**
- * @openapi
- * /cdp/bad-debt/top-up-junior-note:
- *   post:
- *     summary: Top up the active junior note
- *     tags: [CDP]
- *     requestBody:
- *       required: true
- *       content:
- *         application/json:
- *           schema:
- *             type: object
- *             required:
- *               - amountUSDST
- *             properties:
- *               amountUSDST:
- *                 type: string
- *                 description: Additional USDST to contribute (decimal string)
- *     responses:
- *       200:
- *         description: Junior note transaction result
- *         content:
- *           application/json:
- *             schema:
- *               type: object
- *               additionalProperties: true
- */
-router.post("/bad-debt/top-up-junior-note", walletAuth, CDPController.topUpJuniorNote);
-
-/**
- * @openapi
- * /cdp/bad-debt/claim-junior-note:
- *   post:
- *     summary: Claim proceeds from the junior note
- *     tags: [CDP]
- *     responses:
- *       200:
- *         description: Claim transaction result
- *         content:
- *           application/json:
- *             schema:
- *               type: object
- *               additionalProperties: true
- */
-router.post("/bad-debt/claim-junior-note", walletAuth, CDPController.claimJuniorNote);
 
 /**
  * @openapi

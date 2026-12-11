@@ -53,16 +53,3 @@ export interface TransactionResponse {
   status: string;                         // Transaction status (e.g., "success")
   hash: string;                           // Transaction hash
 }
-
-export interface BadDebt {
-  asset: string;                          // Asset address
-  badDebt: string;                        // Raw integer string (wei format, 18 decimals)
-  symbol?: string;                        // Token symbol (e.g., "WBTC", "ETH")
-}
-
-export interface JuniorNote {
-  owner: string;                          // Account that owns the note
-  capUSDST: string;                       // Remaining payout cap in wei (18 decimals)
-  entryIndex: string;                     // Earning baseline (RAY format, 27 decimals)
-  claimableAmount: string;                // Real-time claimable amount calculated via gas-free Cirrus queries
-}
