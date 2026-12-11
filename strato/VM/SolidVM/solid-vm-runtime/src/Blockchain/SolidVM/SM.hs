@@ -48,6 +48,10 @@ module Blockchain.SolidVM.SM
     trimCallStackToDepth,
     purgeStorageOnCommit,
     withLocalVars,
+    markMemoryLocal,
+    isMemoryLocal,
+    setReturnLocations,
+    storageDeclarer,
     getCurrentCallInfo,
     setCallArguments,
     getCallStackDepth,
@@ -160,6 +164,12 @@ data CallInfo = CallInfo
     codeCollection :: CC.CodeCollection,
     collectionHash :: Keccak256,
     localVariables :: NE.NonEmpty (Map SolidString Variable),
+    -- | Per scope, as 'localVariables': the names of the locals declared
+    -- memory, which a storage array or struct assigned to is copied into.
+    memoryLocals :: NE.NonEmpty (S.Set SolidString),
+    -- | Where the function this call runs declares its return values, so a
+    -- return statement can copy storage it returns as memory.
+    returnLocations :: [Maybe CC.Location],
     callArguments :: [Variable],
     stateMap :: !(M.Map Address AddressStateModification),
     storageMap :: !(M.Map (Address, MS.StoragePath) MS.BasicValue),
@@ -881,6 +891,8 @@ addCallInfo a codeAddr c fn hsh cc initialLocalVariables ro ff = do
             codeCollection = cc,
             collectionHash = hsh,
             localVariables = NE.singleton initialLocalVariables,
+            memoryLocals = NE.singleton S.empty,
+            returnLocations = [],
             callArguments = [],
             stateMap = M.empty,
             storageMap = M.empty,
@@ -920,15 +932,47 @@ pushLocalVars = Mod.modify_ (Mod.Proxy @[CallInfo]) $ \case
   (curFrame : rest) -> do
     let lvs = case localVariables curFrame of
                 v NE.:| vs -> v NE.:| v:vs
-    pure $ curFrame{localVariables = lvs} : rest
+        mls = case memoryLocals curFrame of
+                m NE.:| ms -> m NE.:| m:ms
+    pure $ curFrame{localVariables = lvs, memoryLocals = mls} : rest
 
 -- The inverse operation as above, called when exiting a statement block and those declared variables need to be destroyed
 popLocalVars :: MonadSM m => m ()
 popLocalVars = Mod.modify_ (Mod.Proxy @[CallInfo]) $ \case
   [] -> throw (InternalError "popLocalVars was called with an empty stack")
-  (curFrame : rest) -> case localVariables curFrame of
-    _ NE.:| v:vs -> pure $ curFrame{localVariables = v NE.:| vs} : rest
+  (curFrame : rest) -> case (localVariables curFrame, memoryLocals curFrame) of
+    (_ NE.:| v:vs, _ NE.:| m:ms) -> pure $ curFrame{localVariables = v NE.:| vs, memoryLocals = m NE.:| ms} : rest
     _ -> throw (InternalError "popLocalVars was called with an empty stack")
+
+-- | Record that a local just declared in the current scope was declared memory.
+-- Declaring a local again under the name clears it.
+markMemoryLocal :: MonadSM m => SolidString -> m ()
+markMemoryLocal name = Mod.modify_ (Mod.Proxy @[CallInfo]) $ \case
+  [] -> throw (InternalError "markMemoryLocal was called with an empty stack")
+  (curFrame : rest) -> case memoryLocals curFrame of
+    m NE.:| ms -> pure $ curFrame{memoryLocals = S.insert name m NE.:| ms} : rest
+
+-- | Whether the local a name refers to in the current scope was declared memory.
+isMemoryLocal :: MonadSM m => SolidString -> m Bool
+isMemoryLocal name = S.member name . NE.head . memoryLocals <$> getCurrentCallInfo
+
+-- | Record where the function the current call runs declares its return values.
+setReturnLocations :: MonadSM m => [Maybe CC.Location] -> m ()
+setReturnLocations locations = Mod.modify_ (Mod.Proxy @[CallInfo]) $ \case
+  [] -> throw (InternalError "setReturnLocations was called with an empty stack")
+  (curFrame : rest) -> pure $ curFrame{returnLocations = locations} : rest
+
+-- | The contract that declares a state variable of the account the current call
+-- runs on: the current contract, or in a library function the nearest caller
+-- on the same account that declares it.
+storageDeclarer :: MonadSM m => SolidString -> m (Maybe CC.Contract)
+storageDeclarer name = do
+  stack <- Mod.get (Mod.Proxy @[CallInfo])
+  pure $ case stack of
+    [] -> Nothing
+    current : _ ->
+      currentContract
+        <$> find (\frame -> currentAddress frame == currentAddress current && M.member name (CC._storageDefs $ currentContract frame)) stack
 
 withContractConstruction :: MonadSM m => Address -> (Bool -> m a) -> m a
 withContractConstruction address f = do

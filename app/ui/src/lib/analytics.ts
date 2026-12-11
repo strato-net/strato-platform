@@ -45,9 +45,6 @@ export type ApiAction =
   | 'cdp_repay'
   | 'cdp_repay_all'
   | 'cdp_liquidate'
-  | 'junior_note_open'
-  | 'junior_note_topup'
-  | 'junior_note_claim'
   // staking + safety module
   | 'stake'
   | 'unstake'
@@ -178,9 +175,6 @@ const API_EVENT_MAP: Record<string, ApiAction> = {
   'POST /cdp/repay': 'cdp_repay',
   'POST /cdp/repay-all': 'cdp_repay_all',
   'POST /cdp/liquidate': 'cdp_liquidate',
-  'POST /cdp/bad-debt/open-junior-note': 'junior_note_open',
-  'POST /cdp/bad-debt/top-up-junior-note': 'junior_note_topup',
-  'POST /cdp/bad-debt/claim-junior-note': 'junior_note_claim',
 
   // staking
   'POST /staking/stake': 'stake',

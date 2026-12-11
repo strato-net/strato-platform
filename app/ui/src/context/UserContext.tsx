@@ -470,6 +470,14 @@ export const UserProvider = ({ children }: { children: React.ReactNode }) => {
             gasLimit: BigInt(d.gasLimit),
             network: d.network,
           },
+        }).catch((error: unknown) => {
+          // MetaMask Mobile 8.18+ leaves the account off a network the site added or switched to
+          // after connecting, and rejects its signatures until the site is connected again
+          // (MetaMask/metamask-mobile#40127).
+          if (error instanceof Error && error.message.includes("must provide an Ethereum address")) {
+            throw new Error("MetaMask has not allowed this account on the STRATO network for this site. In MetaMask, disconnect this site, then connect again and retry.");
+          }
+          throw error;
         });
       });
     } else {
