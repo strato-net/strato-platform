@@ -273,7 +273,7 @@ assertHandshake ::
   Maybe Message ->
   m ()
 assertHandshake mmsg = do
-  let theFail = maybe PeerDisconnected EventBeforeHandshake mmsg
+  let theFail = maybe PeerDisconnected (EventBeforeHandshake . shortDescription) mmsg
   $logErrorS "assertHandshake" . T.pack $ "assertHandshake called: " ++ show theFail
   throwIO theFail
 
