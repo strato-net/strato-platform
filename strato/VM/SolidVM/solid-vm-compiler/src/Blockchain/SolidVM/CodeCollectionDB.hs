@@ -119,14 +119,14 @@ maxCacheSize :: Integer
 maxCacheSize = 128
 
 {-# NOINLINE unsafeCodeCacheIORef #-}
-unsafeCodeCacheIORef :: IORef (LRU.LRU (Keccak256, Bool) ([(Address, Maybe CodePtr)], Compact CodeCollection))
+unsafeCodeCacheIORef :: IORef (LRU.LRU (Keccak256, Bool, Bool) ([(Address, Maybe CodePtr)], Compact CodeCollection))
 unsafeCodeCacheIORef = unsafePerformIO $ newIORef $ LRU.newLRU (Just maxCacheSize)
 
 codeCacheLookup :: (MonadIO m, A.Selectable Address AddressState m) => ParseOptions -> Keccak256 -> m (Maybe CodeCollection)
 codeCacheLookup opts hsh = do
   entry <- liftIO $ do
     cache <- readIORef unsafeCodeCacheIORef
-    case LRU.lookup (hsh, parseLegacyOperatorPrecedence opts) cache of
+    case LRU.lookup (cacheKey opts hsh) cache of
       (cache', Just e) -> writeIORef unsafeCodeCacheIORef cache' >> pure (Just e)
       (_, Nothing) -> pure Nothing
   case entry of
@@ -142,7 +142,10 @@ codeCacheInsert opts hsh cc = do
   targets <- importTargets opts hsh
   liftIO $ do
     c <- compact cc
-    modifyIORef' unsafeCodeCacheIORef (LRU.insert (hsh, parseLegacyOperatorPrecedence opts) (targets, c))
+    modifyIORef' unsafeCodeCacheIORef (LRU.insert (cacheKey opts hsh) (targets, c))
+
+cacheKey :: ParseOptions -> Keccak256 -> (Keccak256, Bool, Bool)
+cacheKey opts hsh = (hsh, parseLegacyOperatorPrecedence opts, parseVariablesKeepTypes opts)
 
 codeAt :: A.Selectable Address AddressState m => Address -> m (Maybe CodePtr)
 codeAt = fmap (fmap addressStateCodeHash) . A.select (A.Proxy :: A.Proxy AddressState)
@@ -167,12 +170,20 @@ data ParseOptions = ParseOptions
     parseLegacyOperatorPrecedence :: Bool,
     -- | Recompile a cached collection whose imported addresses no longer hold
     -- what they held when it was compiled.
-    parseCheckImportTargets :: Bool
+    parseCheckImportTargets :: Bool,
+    -- | Refuse source that assigns or compares two variables of different
+    -- types. It applies to source being created: see 'forStoredCode'.
+    parseVariablesKeepTypes :: Bool
   }
   deriving (Eq, Show)
 
 defaultParseOptions :: ParseOptions
-defaultParseOptions = ParseOptions {parseLegacyOperatorPrecedence = False, parseCheckImportTargets = True}
+defaultParseOptions = ParseOptions {parseLegacyOperatorPrecedence = False, parseCheckImportTargets = True, parseVariablesKeepTypes = True}
+
+-- | The options for code a chain already holds. It was accepted by the rules
+-- of its time and stays loadable, so the checks added since are left out.
+forStoredCode :: ParseOptions -> ParseOptions
+forStoredCode opts = opts {parseVariablesKeepTypes = False}
 
 parserStateFor :: ParseOptions -> ParserState
 parserStateFor opts = withLegacyOperatorPrecedence (parseLegacyOperatorPrecedence opts) initialParserState
@@ -288,7 +299,7 @@ compileSource'With opts isRunningTests typeCheck mTT = do
           else Right cc
     Left x -> Left x
   where
-    typeCheckDetector ecc = case TypeChecker.detector' isRunningTests ecc <> ConstantFunctions.detector ecc <> MultipleDeclarations.detector ecc of
+    typeCheckDetector ecc = case TypeChecker.detector' (TypeChecker.Rules isRunningTests (parseVariablesKeepTypes opts)) ecc <> ConstantFunctions.detector ecc <> MultipleDeclarations.detector ecc of
       [] -> Right ecc
       xs -> Left $ TCEx xs
 
@@ -361,6 +372,7 @@ codeCollectionFromSourceWith opts isRunningTests typeCheck initCode = do
             Left (SVMEx (s, _)) -> throw s
             Left (TCEx xs) -> throw (TypeError "Typechecker" $ T.unpack (typeErrorToAnnotation xs))
       codeCacheInsert opts hsh cc
+      codeCacheInsert (forStoredCode opts) hsh cc
       return $ assert (hsh == hsh') (hsh, cc)
 
 -- | The addresses a submitted source imports that hold no SolidVM code.
@@ -406,7 +418,8 @@ codeCollectionFromHashWith ::
   Bool ->
   Keccak256 ->
   m CodeCollection
-codeCollectionFromHashWith opts isRunningTests typeCheck hsh = do
+codeCollectionFromHashWith created isRunningTests typeCheck hsh = do
+  let opts = forStoredCode created
   mcc <- codeCacheLookup opts hsh
   case mcc of
     Just cc -> do
@@ -428,8 +441,8 @@ codeCollectionFromHashNoCacheWith ::
   Bool ->
   Keccak256 ->
   m CodeCollection
-codeCollectionFromHashNoCacheWith opts isRunningTests mergeFuncs typeCheck hsh =
-  getCode hsh >>= \case
+codeCollectionFromHashNoCacheWith created isRunningTests mergeFuncs typeCheck hsh =
+  let opts = forStoredCode created in getCode hsh >>= \case
     Nothing -> throw (InternalError ("unknown code hash: " ++ show hsh))
     Just initCode -> do
       let initMap = case Aeson.decode $ BL.fromStrict initCode of

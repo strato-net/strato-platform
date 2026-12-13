@@ -7,6 +7,7 @@
 
 module Commands
   ( methods,
+    publicMethods,
   )
 where
 
@@ -160,6 +161,11 @@ methods =
     eth_submitHashrate,
     debug_traceBlockByHash
   ]
+
+-- | The methods of the public /rpc endpoint: all but the strato_* namespace,
+-- the rule of nginx's rpc-guard.lua.
+publicMethods :: [Method Server]
+publicMethods = [m | m@(Method name _) <- methods, not ("strato_" `T.isPrefixOf` name)]
 
 rpc_modules :: Method Server
 rpc_modules = flip (toMethod "rpc_modules") () $ do

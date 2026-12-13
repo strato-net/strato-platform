@@ -399,7 +399,7 @@ contract record StablePool is Ownable {
         for (uint i = 0; i < coins.length; i++) {
             if (_oracles[i] != address(0xffffffffffffffffffffffffffffffffffffffff)) { // Allow oracles to be set to 0
                 address tokenAddr = address(coins[i]);
-                rateOracles[tokenAddr] = _oracles[i];
+                rateOracles[tokenAddr] = PriceOracle(_oracles[i]);
             }
         }
     }

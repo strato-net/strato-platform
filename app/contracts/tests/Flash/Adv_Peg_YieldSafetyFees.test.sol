@@ -422,8 +422,9 @@ contract Describe_Adv_Peg_YieldSafetyFees {
         require(tB > tA * 2, "the distributor now pays yield on donated, share-less capital");
     }
 
-    /// Queue DoS: one wei of shares freezes instant withdrawals and capital deployment.
-    function it_y6_one_wei_queue_request_freezes_the_whole_vault() public {
+    /// Queue DoS attempt: one wei of queued shares reserves only itself, so instant
+    /// withdrawals and capital deployment carry on.
+    function it_y6_one_wei_queue_request_does_not_freeze_the_vault() public {
         uint freeIdle0 = yv.freeIdleForInstantWithdrawals();
         uint maxDeploy0 = yv.maxDeploy();
         uint lpMax0 = yv.maxWithdraw(address(lp));
@@ -445,15 +446,14 @@ contract Describe_Adv_Peg_YieldSafetyFees {
         catch Error(string e) { err = e; }
         log("LP withdraw(1e18) revert   = " + err);
 
-        require(yv.freeIdleForInstantWithdrawals() == 0, "DEMONSTRATED: 1 wei of queued shares zeroes instant liquidity");
-        require(yv.maxWithdraw(address(lp)) == 0, "DEMONSTRATED: every LP is frozen out of the instant path");
-        require(yv.maxDeploy() == 0, "DEMONSTRATED: capital deployment is frozen too");
-        require(err != "", "LP withdraw must revert while a request sits at the head");
+        require(yv.freeIdleForInstantWithdrawals() >= freeIdle0, "1 wei of queued shares must not reduce instant liquidity");
+        require(yv.maxWithdraw(address(lp)) >= lpMax0, "LPs must keep the instant path");
+        require(yv.maxDeploy() >= maxDeploy0, "capital deployment must stay open");
+        require(err == "", "LP withdraw must succeed while a dust request sits at the head");
 
-        // owner has to spend a transaction to clear it
         yv.processQueue(10, INFINITY);
         log("after owner processQueue: freeIdle = " + string(yv.freeIdleForInstantWithdrawals()));
-        require(yv.freeIdleForInstantWithdrawals() > 0, "owner intervention restores it");
+        require(yv.totalQueuedShares() == 0, "processQueue still settles the dust request");
     }
 
     // ─────────────────────────────────────────────────────────────────────

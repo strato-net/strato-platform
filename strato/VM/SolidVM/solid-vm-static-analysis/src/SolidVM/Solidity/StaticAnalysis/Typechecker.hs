@@ -8,6 +8,7 @@
 module SolidVM.Solidity.StaticAnalysis.Typechecker
   ( detector
   , detector'
+  , Rules (..)
   , showType
   , expressionType
   , isIntegerLiteral
@@ -27,7 +28,7 @@ import Data.Foldable (traverse_)
 import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.List.NonEmpty as NE
 import qualified Data.Map.Strict as M
-import Data.Maybe (catMaybes, fromMaybe, isNothing)
+import Data.Maybe (catMaybes, fromMaybe, isNothing, listToMaybe, mapMaybe)
 import qualified Data.Set as S
 import Data.Source
 import Data.String (IsString, fromString)
@@ -59,15 +60,24 @@ expressionType :: CodeCollection -> Contract -> M.Map SolidString SVMType.Type -
 expressionType cc ct locals expression = concrete result
   where
     annotate annotation = annotation {_sourceAnnotationAnnotation = ""}
-    environment = R False (annotate <$> cc) (annotate <$> ct) Nothing Nothing Nothing
+    environment = R (Rules False False) (annotate <$> cc) (annotate <$> ct) Nothing Nothing Nothing
     variables = M.mapWithKey (\name typ -> VarDefEntry (Just typ) Nothing name emptyAnnotation) locals
     result = runReader (evalStateT (tcExpr $ annotate <$> expression) ((Nothing, variables) :| [])) environment
     concrete (Static typ _) = Just typ
     concrete (Mutable typ) = concrete typ
     concrete _ = Nothing
 
-data R = R
+-- | What the checker is asked to enforce.
+data Rules = Rules
   { isRunningTests :: Bool,
+    -- | Two variables of different types cannot be assigned or compared. Off,
+    -- that one mismatch goes unreported, as it did before
+    -- 'Blockchain.Forks.isVariableTypeForkActive'.
+    variablesKeepTypes :: Bool
+  }
+
+data R = R
+  { rules :: Rules,
     codeCollection :: Annotated CodeCollectionF,
     contract :: Annotated ContractF,
     function :: Maybe (Annotated FuncF),
@@ -529,18 +539,6 @@ certType' x = Static (SVMType.Mapping Nothing (SVMType.String Nothing) (SVMType.
 topType' :: SourceAnnotation Text -> Type'
 topType' = Top S.empty
 
-simpleType' :: SourceAnnotation Text -> Type'
-simpleType' x =
-  Sum $
-    stringType' x
-      :| [ addressType' x,
-           intType' x,
-           boolType' x,
-           bytesType' x,
-           decimalType' x,
-           enumType' x
-         ]
-
 -- arrayType' :: SourceAnnotation Text -> Type'
 -- arrayType' x = Static (SVMType.Array (SVMType.UnknownLabel "*") Nothing) x
 
@@ -582,8 +580,8 @@ context' (Sum (a :| _)) = context' a
 context' MultiVariate {..} = multiVariateContext
 context' (SolidVM.Solidity.StaticAnalysis.Typechecker.Modifier _ _ _ a) = a
 
-typecheck' :: Monad m => (SourceAnnotation Text -> SolidString -> Type -> m Type') -> Type' -> Type' -> m Type'
-typecheck' unify r1 r2 = case (r1, r2) of
+typecheck' :: Monad m => Bool -> (SourceAnnotation Text -> SolidString -> Type -> m Type') -> Type' -> Type' -> m Type'
+typecheck' keepTypes unify r1 r2 = case (r1, r2) of
   (Bottom e1, Bottom e2) -> pure $ Bottom (e1 <> e2)
   (Bottom e, _) -> pure $ Bottom e
   (_, Bottom e) -> pure $ Bottom e
@@ -592,27 +590,29 @@ typecheck' unify r1 r2 = case (r1, r2) of
   (m@(Static t x), Top names _) -> m <$ reduceType' x . (m :) <$> traverse (\n -> unify x n t) (S.toList names)
   (Top _ _, m) -> pure m
   (m, Top _ _) -> pure m
-  (Mutable t1, Mutable t2) -> Mutable <$> typecheck' unify t1 t2
-  (Mutable t1, t2) -> typecheck' unify t1 t2
-  (t1, Mutable t2) -> typecheck' unify t1 t2
-  (t1, Sum t2) -> pickType' (context' t1) <$> traverse (typecheck' unify t1) (NE.toList t2)
-  (Sum t1, t2) -> pickType' (context' t2) <$> traverse (flip (typecheck' unify) t2) (NE.toList t1)
+  (Mutable t1, Mutable t2) -> typecheck' keepTypes unify t1 t2 <&> \case
+    b@Bottom{} | keepTypes -> b
+    t -> Mutable t
+  (Mutable t1, t2) -> typecheck' keepTypes unify t1 t2
+  (t1, Mutable t2) -> typecheck' keepTypes unify t1 t2
+  (t1, Sum t2) -> pickType' (context' t1) <$> traverse (typecheck' keepTypes unify t1) (NE.toList t2)
+  (Sum t1, t2) -> pickType' (context' t2) <$> traverse (flip (typecheck' keepTypes unify) t2) (NE.toList t1)
   (Static t1 _, Static t2 x) -> pure $ case typecheckStatic t1 t2 of
     Left msg -> bottom $ msg <$ x
     Right t -> Static t x
   (a, Static SVMType.Variadic _) -> pure a
   (Static SVMType.Variadic _, b) -> pure b
-  (Product (a,b,c) x, Product (d,e,f) _) -> typecheckProduct unify x (a:b:c) (d:e:f)
-  (MultiVariate a _, MultiVariate b _) -> typecheck' unify a b
-  (MultiVariate a _, Product (x1,x2,xs) x) -> typecheckProduct unify x (replicate (2 + length xs) a) (x1:x2:xs)
-  (Product (x1,x2,xs) x, MultiVariate a _) -> typecheckProduct unify x (x1:x2:xs) (replicate (2 + length xs) a)
-  (MultiVariate a _, b) -> typecheck' unify a b
-  (a, MultiVariate b _) -> typecheck' unify a b
-  (Product (a,b,c) x, d) -> typecheckProduct unify x (a:b:c) [d]
-  (a, Product (b,c,d) x) -> typecheckProduct unify x [a] (b:c:d)
+  (Product (a,b,c) x, Product (d,e,f) _) -> typecheckProduct keepTypes unify x (a:b:c) (d:e:f)
+  (MultiVariate a _, MultiVariate b _) -> typecheck' keepTypes unify a b
+  (MultiVariate a _, Product (x1,x2,xs) x) -> typecheckProduct keepTypes unify x (replicate (2 + length xs) a) (x1:x2:xs)
+  (Product (x1,x2,xs) x, MultiVariate a _) -> typecheckProduct keepTypes unify x (x1:x2:xs) (replicate (2 + length xs) a)
+  (MultiVariate a _, b) -> typecheck' keepTypes unify a b
+  (a, MultiVariate b _) -> typecheck' keepTypes unify a b
+  (Product (a,b,c) x, d) -> typecheckProduct keepTypes unify x (a:b:c) [d]
+  (a, Product (b,c,d) x) -> typecheckProduct keepTypes unify x [a] (b:c:d)
   (Function a1 v1 x _ _ _, Function a2 v2 _ _ _ _) -> do
-    a <- typecheck' unify a1 a2
-    v <- typecheck' unify v1 v2
+    a <- typecheck' keepTypes unify a1 a2
+    v <- typecheck' keepTypes unify v1 v2
     pure $ case (a, v) of
       (Bottom es, Bottom ess) -> Bottom (es <> ess)
       (Bottom es, _) -> Bottom es
@@ -632,7 +632,9 @@ typecheck' unify r1 r2 = case (r1, r2) of
         <$ context' a
 
 typecheck :: Type' -> Type' -> SSS Type'
-typecheck = typecheck' setVarType'
+typecheck a b = do
+  keepTypes <- asks $ variablesKeepTypes . rules
+  typecheck' keepTypes setVarType' a b
 
 (~>) :: Type' -> SSS Type' -> SSS Type'
 a ~> b = b >>= typecheck a
@@ -655,8 +657,8 @@ ma !> mb = do
 
 infixl 5 !>
 
-typecheckProduct :: Monad m => (SourceAnnotation Text -> SolidString -> Type -> m Type') -> SourceAnnotation Text -> [Type'] -> [Type'] -> m Type'
-typecheckProduct unify c t1 t2 = typecheckProduct' t1 t2
+typecheckProduct :: Monad m => Bool -> (SourceAnnotation Text -> SolidString -> Type -> m Type') -> SourceAnnotation Text -> [Type'] -> [Type'] -> m Type'
+typecheckProduct keepTypes unify c t1 t2 = typecheckProduct' t1 t2
   where
     p1 = toType c t1
     p2 = toType c t2
@@ -686,7 +688,7 @@ typecheckProduct unify c t1 t2 = typecheckProduct' t1 t2
         )
           <$ c
     typecheckProduct' (x : xs) (y : ys) = do
-      t <- typecheck' unify x y
+      t <- typecheck' keepTypes unify x y
       ts <- typecheckProduct' xs ys
       pure $ case (t, ts) of
         (Bottom es, Bottom ess) -> Bottom (es <> ess)
@@ -1023,7 +1025,7 @@ typecheckMember t@(Static svmType x) n = do
 typecheckMember x n = pure . bottom $ ("Unknown member: " <> showType' x <> "." <> labelToText n) <$ context' x
 
 typecheckFuncs :: Annotated CodeCollectionF -> SourceAnnotation Text -> SolidString -> Annotated FuncF -> Annotated FuncF -> Type'
-typecheckFuncs cc x n f g = runIdentity $ typecheck' ignoreTops (functionType cc x n f) (functionType cc x n g)
+typecheckFuncs cc x n f g = runIdentity $ typecheck' True ignoreTops (functionType cc x n f) (functionType cc x n g)
 
 getConstructorType' :: MonadReader R m => SourceAnnotation Text -> SolidString -> m Type'
 getConstructorType' x l = do
@@ -1053,9 +1055,9 @@ const' _           (Bottom ess) = Bottom ess
 const' t           _            = t
 
 detector :: CompilerDetector
-detector = detector' False
+detector = detector' (Rules False True)
 
-detector' :: Bool -> CompilerDetector
+detector' :: Rules -> CompilerDetector
 detector' test cc =
   let cc'@CodeCollection {..} = (\sa -> sa {_sourceAnnotationAnnotation = ""}) <$> cc
    in fromMaybe []
@@ -1065,7 +1067,7 @@ detector' test cc =
           <$> M.elems _contracts
 
 contractHelper ::
-  Bool ->
+  Rules ->
   Annotated CodeCollectionF ->
   Annotated ContractF ->
   Type'
@@ -1092,7 +1094,7 @@ contractHelper test cc c =
   in reduceType' (_contractContext c) [varTypes', constTypes', funcTypes', constTypes'', modifierTypes']
 
 varDeclHelper ::
-  Bool ->
+  Rules ->
   Annotated CodeCollectionF ->
   Annotated ContractF ->
   Annotated VariableDeclF ->
@@ -1111,7 +1113,7 @@ varDeclHelper test cc c VariableDecl {..} =
            in runReader (evalStateT (ty ~> tcExpr e) ((Nothing, M.empty) :| [])) r
 
 constDeclHelper ::
-  Bool ->
+  Rules ->
   Annotated CodeCollectionF ->
   Annotated ContractF ->
   Annotated ConstantDeclF ->
@@ -1225,7 +1227,7 @@ checkOverrides cc c funcName f =
                             <$ ctx
 
 modifierHelper ::
-  Bool ->
+  Rules ->
   Annotated CodeCollectionF ->
   Annotated ContractF ->
   Annotated ModifierF ->
@@ -1247,7 +1249,7 @@ modifierHelper test cc c m@SolidVM.Model.CodeCollection.Modifier {..} =
     in runReader (statementsHelperM (M.fromList args) contents') r
 
 functionHelper ::
-  Bool ->
+  Rules ->
   Annotated CodeCollectionF ->
   Annotated ContractF ->
   SolidString ->
@@ -1267,14 +1269,14 @@ functionHelper test cc c funcName f@Func {..} =
                     args =
                       ( \(it, n) ->
                           ( n,
-                            VarDefEntry (Just $ indexedTypeType it) Nothing n _funcContext
+                            VarDefEntry (Just $ indexedTypeType it) (indexedTypeLocation it) n _funcContext
                           )
                       )
                         <$> (catMaybes $ sequence . swap <$> _funcArgs)
                     vals =
                       ( \(it, n) ->
                           ( n,
-                            VarDefEntry (Just $ indexedTypeType it) Nothing n _funcContext
+                            VarDefEntry (Just $ indexedTypeType it) (indexedTypeLocation it) n _funcContext
                           )
                       )
                         <$> (catMaybes $ sequence . swap <$> _funcVals)
@@ -1317,14 +1319,14 @@ functionHelper test cc c funcName f@Func {..} =
                         args =
                           ( \(it, n) ->
                               ( n,
-                                VarDefEntry (Just $ indexedTypeType it) Nothing n _funcContext
+                                VarDefEntry (Just $ indexedTypeType it) (indexedTypeLocation it) n _funcContext
                               )
                           )
                             <$> (catMaybes $ sequence . swap <$> _funcArgs)
                         vals =
                           ( \(it, n) ->
                               ( n,
-                                VarDefEntry (Just $ indexedTypeType it) Nothing n _funcContext
+                                VarDefEntry (Just $ indexedTypeType it) (indexedTypeLocation it) n _funcContext
                               )
                           )
                             <$> (catMaybes $ sequence . swap <$> _funcVals)
@@ -1348,14 +1350,14 @@ functionHelper test cc c funcName f@Func {..} =
                   args =
                     ( \(it, n) ->
                         ( n,
-                          VarDefEntry (Just $ indexedTypeType it) Nothing n _funcContext
+                          VarDefEntry (Just $ indexedTypeType it) (indexedTypeLocation it) n _funcContext
                         )
                     )
                       <$> (catMaybes $ sequence . swap <$> _funcArgs)
                   vals =
                     ( \(it, n) ->
                         ( n,
-                          VarDefEntry (Just $ indexedTypeType it) Nothing n _funcContext
+                          VarDefEntry (Just $ indexedTypeType it) (indexedTypeLocation it) n _funcContext
                         )
                     )
                       <$> (catMaybes $ sequence . swap <$> _funcVals)
@@ -1388,6 +1390,7 @@ statementsHelperM args ss = do
       throw (ModifierError "you cannot return a value as part of a modifier" (show x))
     Just m -> do
       let x = _modifierContext m
+      keepTypes <- asks $ variablesKeepTypes . rules
       ~(ts', s) <- flip runStateT ((Nothing, args) :| []) $ traverse statementHelper ss
       let ret = case fst $ NE.head s of
             Nothing -> Unit x
@@ -1400,7 +1403,7 @@ statementsHelperM args ss = do
                         (Bottom es, _) -> pure $ Bottom es
                         (_, Bottom ess) -> pure $ Bottom ess
                         _ -> do
-                          t' <- typecheck' ignoreTops a b
+                          t' <- typecheck' keepTypes ignoreTops a b
                           case t' of
                             Bottom _ -> pure . bottom $ "not all paths return a value." <$ x
                             _ -> pure t'
@@ -1422,6 +1425,7 @@ statementsHelper args ss = do
       pure . bottom $ "Cannot use keyword 'return' outside of a function" <$ x
     Just f -> do
       let x = _funcContext f
+      keepTypes <- asks $ variablesKeepTypes . rules
       ~(ts', s) <- flip runStateT ((Nothing, args) :| []) $ traverse statementHelper ss
       let ret = case fst $ NE.head s of
             Nothing -> Unit x
@@ -1434,7 +1438,7 @@ statementsHelper args ss = do
                         (Bottom es, _) -> pure $ Bottom es
                         (_, Bottom ess) -> pure $ Bottom ess
                         _ -> do
-                          t' <- typecheck' ignoreTops a b
+                          t' <- typecheck' keepTypes ignoreTops a b
                           case t' of
                             Bottom _ -> pure . bottom $ ("not all paths return a value: " <> T.pack (show rs)) <$ x
                             _ -> pure t'
@@ -1505,9 +1509,6 @@ addressArgs x =
            bytesType' x,
            contractType' x
          ]
-
-deleteArgs :: SourceAnnotation Text -> Type'
-deleteArgs x = simpleType' x -- sumType' (simpleType' x) . Sum $ Static (SVMType.Struct Nothing "") x :| [arrayType' x]
 
 boolArgs :: SourceAnnotation Text -> Type'
 boolArgs x =
@@ -1794,12 +1795,12 @@ getVarType' "parseCert" ctx = pure $ Function (parseCertArgs ctx) (certType' ctx
 getVarType' "create" ctx = pure $ Function (createFuncArgs ctx) (addressType' ctx) ctx [] [] False
 getVarType' "create2" ctx = pure $ Function (saltCreateArgs ctx) (addressType' ctx) ctx [] [] False
 getVarType' "fastForward" ctx = do
-  test <- asks isRunningTests
+  test <- asks $ isRunningTests . rules
   if test
     then pure $ Function (fastForwardArgs ctx) (Unit ctx) ctx [] [] False
     else pure . bottom $ "fastForward can only be called while running tests" <$ ctx
 getVarType' "setBlockContext" ctx = do
-  test <- asks isRunningTests
+  test <- asks $ isRunningTests . rules
   if test
     then pure $ Function (setBlockContextArgs ctx) (Unit ctx) ctx [] [] False
     else pure . bottom $ "setBlockContext can only be called while running tests" <$ ctx
@@ -2276,9 +2277,23 @@ tcExpr (Unitary x "--" a) = intType' x ~> (mutable <$> tcExpr a)
 tcExpr (Unitary x "!" a) = boolType' x ~> tcExpr a
 tcExpr (Unitary x "delete" a) = do
   t <- mutable <$> tcExpr a
-  t' <- typecheck (deleteArgs x) t
-  pure $ case t' of
-    Bottom{} -> t'
+  declared <- case a of
+    Variable _ name -> gets $ listToMaybe . mapMaybe (M.lookup name . snd) . NE.toList
+    _ -> pure Nothing
+  declaredType <- traverse (varDefsToType' x) declared
+  let arrayOrStruct = \case
+        Static SVMType.Array{} _ -> True
+        Static SVMType.Struct{} _ -> True
+        Sum ts -> any arrayOrStruct ts
+        _ -> False
+  pure $ case (t, fromMutable t, declared) of
+    (Bottom{}, _, _) -> t
+    -- A mapping keeps no list of its keys, so there is nothing to clear.
+    (_, Static SVMType.Mapping{} _, _) -> bottom $ "Cannot delete a mapping" <$ x
+    -- A storage reference names a place; it has no empty value of its own.
+    -- An array or struct variable not declared memory may be one.
+    (_, _, Just VarDefEntry {_vardefLocation = location})
+      | location == Just Storage || (isNothing location && any (arrayOrStruct . fromMutable) declaredType) -> bottom $ "Cannot delete a storage reference" <$ x
     _ -> Unit x
 tcExpr (Unitary _ _ a) = tcExpr a
 tcExpr (Ternary x a b c) =

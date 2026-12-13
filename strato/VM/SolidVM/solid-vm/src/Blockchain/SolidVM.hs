@@ -37,7 +37,7 @@ import qualified Blockchain.Data.BlockHeader as BlockHeader
 import Blockchain.Data.VmTrace
 import Blockchain.Data.ExecResults
 import qualified Control.Monad.Composable.StateDB as MP
-import Blockchain.Forks (isEmitArgForkActive)
+import Blockchain.Forks (isArgumentTypeForkActive, isEmitArgForkActive)
 import Blockchain.SolidVM.Builtins.ABI.Values.Metered (abiDecode)
 import qualified Blockchain.SolidVM.Builtins as Builtins
 import qualified Blockchain.SolidVM.Builtins.Casts as Casts
@@ -502,29 +502,45 @@ call' from to' fnCalltype functionName valList = do
             -- and the return type isn't an array/struct we could materialize.
             SReference _ -> pure $ Just SNULL
             v' -> pure $ Just v'
+        -- Each part of a returned tuple is copied from the contract that returned it.
+        Just (STuple returned) | isExternal -> storageCopyForkActive >>= \case
+          False -> pure v
+          True -> do
+            let types = [t | (_, CC.IndexedType _ t _) <- ts] ++ repeat (SVMType.UnknownLabel "")
+            resolved <- for (zip types $ V.toList returned) $ \(t, var) ->
+              Constant <$> (resolveArgRef storageAddress contract cc t =<< weakGetVar var)
+            pure . Just . STuple $ V.fromList resolved
+        -- Nor does a place inside a returned array or struct leave its contract.
+        Just returned | isExternal -> do
+          let retType = case ts of
+                [(_, CC.IndexedType _ t _)] -> t
+                _ -> SVMType.UnknownLabel ""
+          Just <$> resolveArgRef storageAddress contract cc retType returned
         _ -> pure v
 
       resolveArgs shouldResolve theFunction args
         | shouldResolve = resolveArgRefs from contract cc (CC._funcArgs theFunction) args
         | otherwise     = pure args
 
+      -- The functions of a name that this caller may run: from another
+      -- contract, the public and external ones. The first stands for the
+      -- name and carries the rest as its overloads.
+      callable candidate = not isExternal || candidate ^. CC.funcVisibility `notElem` [Just CC.Private, Just CC.Internal]
+      reachable declared = case filter callable (declared : CC._funcOverload declared) of
+        [] -> throw (UnknownFunction "logFunctionCall" (labelToString functionName))
+        first : others -> pure first {CC._funcOverload = others}
+
       -- A delegatecall shares the caller's storage, so array, struct and
       -- mapping references stay live. A value-typed reference is read now.
-      isReferenceType = \case
-        SVMType.Array {} -> True
-        SVMType.Mapping {} -> True
-        SVMType.Struct {} -> True
-        SVMType.Variadic -> True
-        SVMType.UnknownLabel s -> isJust $ (M.lookup s $ contract ^. CC.structs) <|> (M.lookup s $ cc ^. CC.flStructs)
-        _ -> False
       resolveDelegateArgs theFunction args = argReferenceForkActive >>= \case
         False -> pure args
-        True ->
-          let go ((_, CC.IndexedType _ t _) : ts') (v@(SReference _) : vs')
-                | not (isReferenceType t) = (:) <$> resolveArgRef from contract cc t v <*> go ts' vs'
+        True -> do
+          let staysLive t = isReferenceType cc contract t || t == SVMType.Variadic
+              go ((_, CC.IndexedType _ t _) : ts') (v@(SReference _) : vs')
+                | not (staysLive t) = (:) <$> resolveArgRef from contract cc t v <*> go ts' vs'
               go (_ : ts') (v : vs') = (v :) <$> go ts' vs'
               go _ vs' = pure vs'
-           in go (CC._funcArgs theFunction) args
+          go (CC._funcArgs theFunction) args
 
   let isConstructorName n = T.strip (T.takeWhile (/= '(') (labelToText n)) == "<constructor>"
   when (any isConstructorName [functionName, functionName']) $
@@ -533,18 +549,21 @@ call' from to' fnCalltype functionName valList = do
   f <- (nullifyRefs =<<) <$> case (lookupFunction functionName', fnCalltype) of
       -- Standard contract call
       -- (Just theFunction, _)
-      (Just theFunction, CC.DefaultCall) -> do
-        let isForbidden = theFunction ^. CC.funcVisibility == Just CC.Private || theFunction ^. CC.funcVisibility == Just CC.Internal
-        when (isExternal && isForbidden) $
-          throw (UnknownFunction "logFunctionCall" (labelToString functionName)) -- contract) -- ^. CC.contractName)
+      (Just declared, CC.DefaultCall) -> do
+        theFunction <- reachable declared
         resolvedValList <- resolveArgs shouldPushSender theFunction valList
+        -- An overloaded name runs the function that matches the arguments.
+        (matched, vals, validation) <-
+          if null (CC._funcOverload theFunction)
+            then pure (theFunction, resolvedValList, NeedsValidation)
+            else validateFunctionArguments cc contract theFunction resolvedValList >>= \case
+              Just (overload, vals') -> pure (overload, vals', validatedCallMode overload vals')
+              Nothing -> pure (theFunction, resolvedValList, NeedsValidation)
         pure . bool id (pushSender from) shouldPushSender $
-          runTheCall storageAddress codeAddress contract functionName' hsh cc theFunction resolvedValList currentReadOnly False
+          runTheCallValidated validation storageAddress codeAddress contract functionName' hsh cc matched vals currentReadOnly False
       -- Handles .call() and .delegatecall() logic
-      (Just theFunction, _) -> do
-        let isForbidden = theFunction ^. CC.funcVisibility == Just CC.Private || theFunction ^. CC.funcVisibility == Just CC.Internal
-        when (isExternal && isForbidden) $
-          throw (UnknownFunction "logFunctionCall" (labelToString functionName)) -- contract ^. CC.contractName)
+      (Just declared, _) -> do
+        theFunction <- reachable declared
         validateFunctionArguments cc contract theFunction valList >>= \case
           Just (theFunction', valList') -> do
             resolvedValList <-
@@ -689,18 +708,25 @@ zipStructFields [(name, ft, _)] args
 zipStructFields ((name, _, _) : rest) (v : vs) = (name, v) : zipStructFields rest vs
 zipStructFields _ [] = []
 
-runModifiersAndStatements :: MonadSM m => [[CC.Statement]] -> [CC.Statement] -> m (Maybe Value)
-runModifiersAndStatements []   stmts = runStatementBlock stmts
-runModifiersAndStatements mods stmts = withLocalVars $ go mods
-  where go [] = pure Nothing
-        go (ss:rest) = do
-          (mv, ss') <- runStatements ss
-          case mv of
-            Just SContinue -> do
-              mv1 <- runModifiersAndStatements rest stmts
-              mv2 <- go $ ss':rest
-              pure $ mv2 <|> mv1
-            _ -> pure mv
+-- | Run a function's modifiers around its body. Each modifier runs in a scope
+-- of its own that holds its parameters; the body and the later modifiers run
+-- in the function's scope and see none of them.
+runModifiersAndStatements :: MonadSM m => [([((SolidString, SVMType.Type), Value)], [CC.Statement])] -> m (Maybe Value) -> m (Maybe Value)
+runModifiersAndStatements mods body = do
+  functionScope <- NE.head . localVariables <$> getCurrentCallInfo
+  let run [] = body
+      run ((params, ss) : rest) = withLocalVars $ do
+        for_ params $ \((n, typ), v) -> addTypedLocalVariable typ n v
+        let go statements = do
+              (mv, statements') <- runStatements statements
+              case mv of
+                Just SContinue -> do
+                  mv1 <- withLocalVars $ setLocalScope functionScope >> run rest
+                  mv2 <- go statements'
+                  pure $ mv2 <|> mv1
+                _ -> pure mv
+        go ss
+  run mods
 
 runStatementBlock :: MonadSM m => [CC.Statement] -> m (Maybe Value)
 runStatementBlock = fmap fst . runStatementBlock'
@@ -784,7 +810,7 @@ runStatement st@(CC.SimpleStatement (CC.ExpressionStatement ep@(CC.Binary _ "=" 
       case indVal of
         SIntegral ind -> do
           when ((ind >= toInteger (V.length fs) || 0 > ind)) (throw (InvalidWrite "Cannot assign a value outside the allocated space for an array" (unparseStatement st)))
-          setArrayElement pVar elementT fs (fromIntegral ind) =<< memoryCopyOf srcVal
+          setArrayElement pVar elementT fs (fromIntegral ind) srcVal
           return Nothing
         _ -> throw (TypeError ("array index value (" ++ (T.unpack (renderValueShallow indVal)) ++ ") is not an integer") (unparseStatement st))
     SMap keyT valueT theMap -> do
@@ -792,7 +818,7 @@ runStatement st@(CC.SimpleStatement (CC.ExpressionStatement ep@(CC.Binary _ "=" 
       case pVar of
         TypedVariable (SVMType.Mapping _ keyType _ _ _) _ -> void $ enforceUnsignedType keyType theIndex
         _ -> pure ()
-      cell <- liftIO . fmap (Variable valueT) . newIORef =<< memoryCopyOf srcVal
+      cell <- liftIO $ Variable valueT <$> newIORef srcVal
       let newMap = M.insert theIndex cell theMap
       setVar pVar (SMap keyT valueT newMap)
       return Nothing
@@ -815,7 +841,7 @@ runStatement st@(CC.SimpleStatement (CC.ExpressionStatement ep@(CC.Binary _ "=" 
     _ -> do
       -- If it's a mapping, (expToVar dst) IS a reference, so we can set directly to it
       dstVar <- expToVar dst
-      setVar dstVar =<< memoryAssignment dst dstVar srcVal
+      setVar dstVar srcVal
       return Nothing
 runStatement st@(CC.SimpleStatement (CC.ExpressionStatement (CC.Binary _ "=" (CC.IndexAccess _ _ Nothing) _)) pos) = do
   solidVMBreakpoint pos
@@ -823,7 +849,7 @@ runStatement st@(CC.SimpleStatement (CC.ExpressionStatement (CC.Binary _ "=" (CC
 runStatement (CC.SimpleStatement (CC.ExpressionStatement (CC.Binary _ "=" dst src)) pos) = do
   solidVMBreakpoint pos
   dstVar <- expToVar dst
-  srcVal <- memoryAssignment dst dstVar =<< getVar =<< expToVar src
+  srcVal <- getVar =<< expToVar src
 
   setVar dstVar srcVal
 
@@ -856,21 +882,27 @@ runStatement s@(CC.SimpleStatement (CC.VariableDefinition entries maybeExpressio
     case maybeExpression of
       Nothing -> do
         ctract <- getCurrentContract
-        createDefaultValueWith (decrementGas 1) cc ctract singleType
+        forked <- storageCopyForkActive
+        -- A storage variable declared without a value names no place yet.
+        if forked && maybeLoc == Just CC.Storage
+          then pure SNULL
+          else createDefaultValueWith (decrementGas 1) cc ctract singleType
       Just e -> do
-        rhs <- weakGetVar =<< expToVar e
+        source <- expToVar e
+        rhs <- weakGetVar source
+        contract <- getCurrentContract
+        forked <- storageCopyForkActive
         case (maybeLoc, rhs) of
-          (Just CC.Storage, SReference {}) -> return rhs
-          (_, SReference path) -> do
-            contract <- getCurrentContract
-            let aggregate = case singleType of
-                  SVMType.Array{} -> True
-                  SVMType.Mapping{} -> True
-                  SVMType.Struct{} -> True
-                  SVMType.UnknownLabel name -> M.member name (contract ^. CC.structs) || M.member name (cc ^. CC.flStructs)
-                  _ -> False
-            copies <- if maybeLoc == Just CC.Memory then storageCopyForkActive else pure False
-            if copies then memoryCopy path else if aggregate then getMemberBase (Constant rhs) else getVar (Constant rhs)
+          (Just CC.Storage, SReference {}) | not forked -> return rhs
+          (_, SReference {}) | not forked ->
+            if referenceTypeBeforeCopyRules cc contract singleType && singleType /= SVMType.Variadic
+              then getMemberBase (Constant rhs)
+              else getVar (Constant rhs)
+          -- A variable declared memory holds a copy of what is in storage.
+          (Just CC.Memory, SReference {}) -> toMemory singleType rhs
+          -- Any other variable of an array, struct or mapping type is another name for the place.
+          (_, SReference {}) | isReferenceType cc contract singleType -> return rhs
+          (_, SReference {}) -> getVar source
           (_, c) -> return c
 
   cntrct <- getCurrentContract
@@ -885,21 +917,25 @@ runStatement s@(CC.SimpleStatement (CC.VariableDefinition entries maybeExpressio
     withSrcPos pos $ printf "             to: %s\n" valueString
 
   case (entries, value) of
-    ([CC.VarDefEntry typ _ name _], _) -> do
-      maybe (addLocalVariable name value) (\t -> addTypedLocalVariable t name value) typ
-      when (maybeLoc == Just CC.Memory) $ markMemoryLocal name
+    ([CC.VarDefEntry typ _ name _], _) -> maybe (addLocalVariable name value) (\t -> addTypedLocalVariable t name value) typ
     ([CC.BlankEntry], _) -> throw (ParseError "cannot declare single nameless variable" (unparseStatement s))
     (_, STuple variables) -> do
       checkArity "var declaration tuple" (V.length variables) (length entries)
       let nonBlanks = [(n, typ, loc, v) | (CC.VarDefEntry typ loc n _, v) <- zip entries $ V.toList variables]
+      contract <- getCurrentContract
       --We get the values first so in the case of (x,y) = (y,x) we can still set the variables to the correct values
       nonBlanks' <- forM nonBlanks $ \(n, typ, loc, v) -> do
-        v' <- (if loc == Just CC.Memory then memoryCopyOf else pure) =<< getVar v
-        return (n, typ, loc, v')
-      forM_ nonBlanks' $ \(name', typ, loc, v) -> do
+        v' <- weakGetVar v >>= \case
+          -- As in a declaration of one variable: memory holds a copy, any other array or struct variable names the place.
+          place@SReference {} | loc == Just CC.Memory, Just t <- typ -> toMemory t place
+          place@SReference {} | Just t <- typ, isReferenceType cc contract t -> pure place
+          SReference {} -> getVar v
+          -- An array or struct already in memory is shared.
+          held -> pure held
+        return (n, typ, v')
+      forM_ nonBlanks' $ \(name', typ, v) -> do
         logAssigningVariable v
         maybe (addLocalVariable name' v) (\t -> addTypedLocalVariable t name' v) typ
-        when (loc == Just CC.Memory) $ markMemoryLocal name'
     _ -> throw (TypeError "VariableDefinition expected a tuple" $ T.unpack (renderValueShallow value))
 
   return Nothing
@@ -1008,9 +1044,7 @@ runStatement (CC.Return maybeExpression pos) = do
   case maybeExpression of
     Just e -> do
       var <- expToVar e
-      returned <- getVar var
-      locations <- returnLocations <$> getCurrentCallInfo
-      var' <- fromMaybe returned <$> memoryReturns locations (Just returned)
+      var' <- getVar var
       onTraced $ liftIO $ putStrLn $ (C.green ">> Returned value: ") ++ show var'
       return $ Just var'
     Nothing -> return $ Just SNULL
@@ -1132,6 +1166,7 @@ expToPath x@(CC.IndexAccess _ parent mIndex) = do
     parvar <- expToVar parent
     case parvar of
       Constant (SReference apt) -> return apt
+      TypedVariable _ (Constant (SReference apt)) -> return apt
       _ -> expToPath parent
 
   idx <- getVar =<< maybe (throw (TypeError "empty index is only valid at type level" $ unparseExpression x)) expToVar mIndex
@@ -1424,7 +1459,7 @@ expToVar' x@(CC.MemberAccess _ expr name) = do
     (SString s, "length") -> Constant . SInteger . fromIntegral <$> Metered.stringLength (T.pack s)
     (SBytes bs, "length") -> return . Constant . SInteger . fromIntegral $ B.length bs
     (SNULL, "length") -> return . Constant $ SInteger 0
-    (SReference p, itemName) -> return . Constant . SReference $ MS.snoc p $ MS.Field $ BC.pack $ labelToString itemName
+    (SReference p, itemName) -> placeIn var (MS.snoc p $ MS.Field $ BC.pack $ labelToString itemName) (Just itemName)
     ((SUserDefined alias notSure actualType), "wrap") -> return . Constant $ (SUserDefined alias notSure actualType) -- return $ Constant . SUserDefined alias val actualType
     (SNULL, _) -> return $ Constant SNULL
     m -> throw (TypeError ("illegal member access: " ++ (unparseExpression x)) ("parsed as " ++ format (renderValueShallow (fst m), snd m) ++ "with full exp" ++ unparseExpression x))
@@ -1473,7 +1508,7 @@ expToVar' x@(CC.IndexAccess _ parent (Just mIndex)) = do
             Just (SContractItem _ n) -> pure $ Constant $ SContractItem 0x0 n
             Just (SMap k v _) -> pure $ Constant $ SMap k v M.empty
             _ -> throw (TypeError "Type of Mapping not allowed" (format [(renderValueShallow key, value) | (key, value) <- M.toList theMap]))
-        (SReference _, _) -> Constant . SReference <$> expToPath x
+        (SReference _, _) -> expToPath x >>= \path -> placeIn var path Nothing
         _ -> throw (TypeError "unsupported types for index access" $ format (renderValueShallow val, renderValueShallow theIndex, T.pack (unparseExpression x)))
 --    _ -> error $ "unknown case in expToVar' for IndexAccess: " ++ show var
 
@@ -1580,12 +1615,11 @@ expToVar' (CC.TupleExpression _ exps) = do
   vars <- for exps $ maybe (return $ Constant SNULL) $ expToVar
   return $ Constant $ STuple $ V.fromList vars
 expToVar' (CC.ArrayExpression _ exps) = do
-  -- an element holds the value its variable had here, not the variable's cell,
-  -- and from the storage-copy fork a copy of the storage it named
+  -- an element holds the value its variable had here, not the variable's cell
   let snapshot var = case var of
-        Variable _ cell -> snapshot . Constant =<< liftIO (readIORef cell)
+        Variable _ cell -> Constant <$> (inMemory Nothing =<< liftIO (readIORef cell))
         TypedVariable t inner -> TypedVariable t <$> snapshot inner
-        Constant value -> Constant <$> memoryCopyOf value
+        Constant value -> Constant <$> inMemory Nothing value
   vars <- for exps $ snapshot <=< expToVar
   --  return $ Constant $ SArray (error "array type from array literal not known") $ V.fromList vars
   return $ Constant $ SArray undeterminedType $ V.fromList vars
@@ -1826,16 +1860,14 @@ expToVar' (CC.FunctionCall _ e args) = do
               return . Constant . fromMaybe SNULL $ res
             Constant (SStructDef structName) -> do
               contract' <- getCurrentContract
-              fieldVals <- traverse memoryCopyOf argVals
-              case M.lookup structName $ contract' ^. CC.structs of
-                Just vals -> do
-                  return . Constant . SStruct structName . fmap Constant . M.fromList $
-                    zipStructFields vals fieldVals
-                Nothing -> do
-                  cc <- getCurrentCodeCollection
-                  let !vals' = fromMaybe (throw (MissingType "struct constructor not found" (labelToString structName))) $ M.lookup structName $ (snd cc) ^. CC.flStructs
-                  return . Constant . SStruct structName . fmap Constant . M.fromList $
-                    zipStructFields vals' fieldVals
+              (_, cc) <- getCurrentCodeCollection
+              let !defs =
+                    fromMaybe (throw (MissingType "struct constructor not found" (labelToString structName))) $
+                      M.lookup structName (contract' ^. CC.structs) <|> M.lookup structName (cc ^. CC.flStructs)
+              -- Each field holds what it was given as memory holds it.
+              fields <- for (zipStructFields defs argVals) $ \(field, value) ->
+                (field,) . Constant <$> inMemory (lookup field [(n, CC.fieldTypeType t) | (n, t, _) <- defs]) value
+              return . Constant . SStruct structName $ M.fromList fields
             Constant (SContractDef contractName') -> do
               convertedArgs <- Builtin.contractCast argVals
               case convertedArgs of
@@ -2011,7 +2043,7 @@ expToVar' ep@(CC.Binary _ "=" dst@(CC.IndexAccess _ parent (Just indExp)) src) =
       case indVal of
         SIntegral ind -> do
           when ((ind >= toInteger (V.length fs) || 0 > ind)) (throw (InvalidWrite "Cannot assign a value outside the allocated space for an array" (unparseExpression ep)))
-          setArrayElement pVar elementT fs (fromIntegral ind) =<< memoryCopyOf srcVal
+          setArrayElement pVar elementT fs (fromIntegral ind) srcVal
           return $ Constant $ SBool True
         _ -> throw (TypeError ("array index value (" ++ (T.unpack (renderValueShallow indVal)) ++ ") is not an integer") (unparseExpression ep))
     SMap keyT valueT theMap -> do
@@ -2019,7 +2051,7 @@ expToVar' ep@(CC.Binary _ "=" dst@(CC.IndexAccess _ parent (Just indExp)) src) =
       case pVar of
         TypedVariable (SVMType.Mapping _ keyType _ _ _) _ -> void $ enforceUnsignedType keyType theIndex
         _ -> pure ()
-      cell <- liftIO . fmap (Variable valueT) . newIORef =<< memoryCopyOf srcVal
+      cell <- liftIO $ Variable valueT <$> newIORef srcVal
       let newMap = M.insert theIndex cell theMap
       setVar pVar (SMap keyT valueT newMap)
       return $ Constant $ SBool True
@@ -2042,15 +2074,13 @@ expToVar' ep@(CC.Binary _ "=" dst@(CC.IndexAccess _ parent (Just indExp)) src) =
     _ -> do
       -- If it's a mapping, (expToVar dst) IS a reference, so we can set directly to it
       dstVar <- expToVar dst
-      assigned <- memoryAssignment dst dstVar srcVal
-      setVar dstVar assigned
-      assignmentValue dstVar assigned
+      setVar dstVar srcVal
+      assignmentValue dstVar srcVal
 expToVar' ep@(CC.Binary _ "=" (CC.IndexAccess _ _ Nothing) _) = do
   throw (MissingField "index value cannot be empty" (unparseExpression ep))
 expToVar' (CC.Binary _ "=" dst src) = do
-  given <- getVar =<< expToVar src
+  srcVal <- getVar =<< expToVar src
   dstVar <- expToVar dst
-  srcVal <- memoryAssignment dst dstVar given
 
   setVar dstVar srcVal
 
@@ -2316,7 +2346,7 @@ callBuiltinFunction n args' = do
   let args = case reverse args' of
         SVariadic vs : rest -> reverse rest ++ vs
         _ -> args'
-  callBuiltin n args
+  callBuiltin n =<< traverse (inMemory Nothing) args
 
 cryptoResult :: MonadSM m => [Value] -> m a -> m a
 cryptoResult values operation = operation `catch` \err -> case err of
@@ -2676,7 +2706,6 @@ runTheConstructors from to hsh cc contractName' argVals' = do
 
   void . withCallInfo to to contract' "constructor" hsh cc (M.fromList [(n, v) | (Just n, v) <- zipped, n /= ""]) False False . pushSender from $ do
     setCallArguments (map snd zipped)
-    mapM_ markMemoryLocal [n | (Just n, CC.IndexedType _ _ (Just CC.Memory)) <- argPairs]
 
     forM_ [(n, e) | (n, CC.VariableDecl _ _ (Just e) _ _) <- M.toList $ contract' ^. CC.storageDefs] $ \(n, e) -> do
       v <- expToVar e
@@ -2723,26 +2752,18 @@ runTheConstructors from to hsh cc contractName' argVals' = do
           Just cms -> pure cms
         -- let modifierArgs = map CC.modifierArgs theModifiers
         let !modContentsList = map (\m -> fromMaybe (throw (MissingField "Function call: Modifier has been declared but not defined" (show $ CC._modifierContext m))) (CC._modifierContents m)) theModifiers
-        _ <- runModifiersAndStatements modContentsList commands
+        _ <- runModifiersAndStatements (map ([],) modContentsList) (runStatementBlock commands)
         pure ()
       Nothing -> return ()
     addDelegatecall to hsh $ labelToText contractName'
 
   return ()
 
--- | Materialize an incoming `SReference` argument by loading its array/struct contents
--- from the *source* address's storage. This is needed when an external call or a contract
--- creation passes a storage reference from the caller — the callee can't read the caller's
--- storage, so we snapshot the value into a concrete `SArray`/`SStruct` here.
-resolveArgRef ::
-  MonadSM m =>
-  Address ->
-  CC.Contract ->
-  CC.CodeCollection ->
-  SVMType.Type ->
-  Value ->
-  m Value
-resolveArgRef src contract cc argType arg = case arg of
+-- | How a storage reference handed to another contract was read before
+-- 'storageCopyForkActive'. Kept only so that blocks before the fork replay as
+-- they ran.
+resolveArgRefBeforeCopyRules :: MonadSM m => Address -> CC.Contract -> CC.CodeCollection -> SVMType.Type -> Value -> m Value
+resolveArgRefBeforeCopyRules src contract cc argType arg = case arg of
   SReference r -> do
     stored <- getStorageValue src r
     case stored of
@@ -2776,6 +2797,43 @@ resolveArgRef src contract cc argType arg = case arg of
             Nothing -> pure arg
         _ -> createDefaultValueWith (decrementGas 1) cc contract argType
       v' -> pure v'
+  _ -> pure arg
+
+-- | Which types were taken for arrays, structs and mappings before
+-- 'storageCopyForkActive': a struct named with its contract was not.
+referenceTypeBeforeCopyRules :: CC.CodeCollection -> CC.Contract -> SVMType.Type -> Bool
+referenceTypeBeforeCopyRules cc contract = \case
+  SVMType.Array {} -> True
+  SVMType.Mapping {} -> True
+  SVMType.Struct {} -> True
+  SVMType.Variadic -> True
+  SVMType.UnknownLabel s -> isJust $ (M.lookup s $ contract ^. CC.structs) <|> (M.lookup s $ cc ^. CC.flStructs)
+  _ -> False
+
+-- | Materialize an incoming `SReference` argument by loading its array/struct contents
+-- from the *source* address's storage. This is needed when an external call or a contract
+-- creation passes a storage reference from the caller — the callee can't read the caller's
+-- storage, so we snapshot the value into a concrete `SArray`/`SStruct` here.
+resolveArgRef ::
+  MonadSM m =>
+  Address ->
+  CC.Contract ->
+  CC.CodeCollection ->
+  SVMType.Type ->
+  Value ->
+  m Value
+resolveArgRef src contract cc argType arg = case arg of
+  SReference r -> storageCopyForkActive >>= \case
+    False -> resolveArgRefBeforeCopyRules src contract cc argType arg
+    True -> do
+      -- The place is laid out as the contract it belongs to declares it: the
+      -- running contract when the place is its own, and otherwise the one
+      -- given. What the other side declares under the same name is not asked.
+      running <- getCurrentCallInfoIfExists
+      let owners = [(currentContract frame, codeCollection frame) | Just frame <- [running], currentAddress frame == src] ++ [(contract, cc)]
+      case [(owner, ownerCC, t) | (owner, ownerCC) <- owners, Just t <- [declaredType ownerCC owner r]] of
+        (owner, ownerCC, t) : _ -> fromStorage src ownerCC owner t r
+        [] -> fromStorage src cc contract argType r
   SArray elementT vs ->
     let t' = case argType of
                SVMType.Array t'' _ -> t''
@@ -2821,15 +2879,21 @@ addLocalBinding name newVariable = unless (name == "") $ do
     [] -> throw (InternalError ("addLocalVariable called with an empty stack: " ++ format (name, newVariable)))
     (currentSlice : rest) -> do
       let lvs NE.:| lvs' = localVariables currentSlice
-          mls NE.:| mls' = memoryLocals currentSlice
       Mod.put (Mod.Proxy @[CallInfo]) $
         currentSlice
           { localVariables =
               M.insert name newVariable lvs
-                NE.:| lvs',
-            memoryLocals = S.delete name mls NE.:| mls'
+                NE.:| lvs'
           } :
         rest
+
+-- | Replace the innermost scope of local variables.
+setLocalScope :: MonadSM m => M.Map SolidString Variable -> m ()
+setLocalScope scope = Mod.modify_ (Mod.Proxy @[CallInfo]) $ \case
+  [] -> throw (InternalError "setLocalScope was called with an empty stack")
+  (frame : rest) ->
+    let _ NE.:| outer = localVariables frame
+     in pure $ frame {localVariables = scope NE.:| outer} : rest
 
 addTypedLocalVariable :: MonadSM m => SVMType.Type -> SolidString -> Value -> m ()
 addTypedLocalVariable typ name value = do
@@ -2938,6 +3002,25 @@ canonicalHostBuiltin contract' funcName theFunction
           ) -> match body
         _ -> Nothing
 
+-- | The variable a parameter was bound to before 'storageCopyForkActive': the
+-- caller's own variable for an array or struct in memory, and otherwise a new
+-- one holding the argument as it came. Kept only so that blocks before the
+-- fork replay as they ran.
+parameterBeforeCopyRules :: MonadSM m => SVMType.Type -> Value -> Maybe Variable -> Maybe CC.Location -> m Variable
+parameterBeforeCopyRules typ v given mLoc = do
+  currentBlockNum <- BlockHeader.number . Env.blockHeader <$> getEnv
+  -- Helium network ID = 114784819836269
+  let heliumPassByRefForkBlock = 33918 :: Integer
+      passByRefEnabled = not (Conf.networkID (networkConfig ethConf) == 114784819836269 && currentBlockNum < heliumPassByRefForkBlock)
+  case given of
+    Just var | passByRefEnabled -> case (v, mLoc) of
+      (SArray _ _, Just CC.Memory) -> pure var
+      (SStruct _ _, Just CC.Memory) -> pure var
+      (SArray _ _, Nothing) -> pure var
+      (SStruct _ _, Nothing) -> pure var
+      _ -> liftIO $ fmap (Variable typ) $ newIORef v
+    _ -> liftIO $ fmap (Variable typ) $ newIORef v
+
 -- | Like runTheCall but accepts optional Variables for pass-by-reference semantics.
 -- For memory arrays/structs, if a Variable is provided, it's used directly instead
 -- of creating a new IORef wrapper. This allows modifications to propagate to caller.
@@ -2967,13 +3050,13 @@ runTheCallWithVars _ _ contract' funcName _ _ theFunction argVals' _ _ _ _
 runTheCallWithVars address' codeAddr contract' funcName hsh cc theFunction argVals' argVars validation ro ff = do
   Metered.functionEntry (ValueArguments argVals')
   let !returnNamesAndTypes = [(n, t) | (Just n, CC.IndexedType _ t _) <- CC._funcVals theFunction]
-      !theModifierNames = map fst $ (CC._funcModifiers theFunction)
   !returns <- traverse (\(n, t) -> (n,) <$> createDefaultValueWith (decrementGas 1) cc contract' t) returnNamesAndTypes
 
-  theModifiers' <- forM theModifierNames $ \name -> do
+  -- Each use of a modifier keeps its own arguments.
+  theModifiers' <- forM (CC._funcModifiers theFunction) $ \(name, margList) -> do
     case M.lookup name (contract' ^. CC.modifiers) of
       Just theModifier -> do
-        return $ Just theModifier
+        return $ Just (theModifier, margList)
       Nothing -> if name `elem` contract' ^. CC.parents then return Nothing else throw (MissingField "modifier not found" (labelToString name))
   let !theModifiers = catMaybes theModifiers'
 
@@ -3004,47 +3087,30 @@ runTheCallWithVars address' codeAddr contract' funcName hsh cc theFunction argVa
             ++ zipWith (\(n,t) (_,v) -> (Just n,t,v)) returnNamesAndTypes returns
   -- Build location map for args
   let argLocations = [(n, CC.indexedTypeLocation it) | (n, it, _) <- argsWithLoc]
-  -- Zip args with provided Variables (padded with Nothing for missing entries)
-  let argVarsPadded = map Just argVars ++ repeat Nothing
-  -- Helium network ID = 114784819836269
-  -- Pass-by-reference for memory arrays/structs is only enabled after fork block on helium
-  -- Set to high value until network upgrade is coordinated
-  passByRefEnabled <-
-    if null argVars
-      then pure False
-      else do
-        currentBlockNum <- BlockHeader.number . Env.blockHeader <$> getEnv
-        let heliumPassByRefForkBlock = 33918 :: Integer
-        pure $ not (Conf.networkID (networkConfig ethConf) == 114784819836269 && currentBlockNum < heliumPassByRefForkBlock)
+  forked <- storageCopyForkActive
   localVars1 <-
-    forM (zip3 locals argVarsPadded (map snd argLocations ++ repeat Nothing)) $ \((n, typ, given), offered, mLoc) -> do
-      (v, mVar) <- memoryArgument mLoc given offered
-      newVar <- case mVar of
-        -- For memory arrays/structs, use provided Variable (pass by reference)
-        -- Only if: 1) fork is enabled, AND 2) location is Memory (or no location for backward compat)
-        Just var | passByRefEnabled -> case (v, mLoc) of
-          -- Explicitly marked as memory - pass by reference for arrays/structs
-          (SArray _ _, Just CC.Memory) -> pure var
-          (SStruct _ _, Just CC.Memory) -> pure var
-          -- No location annotation - use type-based heuristic (backward compat after fork)
-          (SArray _ _, Nothing) -> pure var
-          (SStruct _ _, Nothing) -> pure var
-          -- Explicitly marked as storage or calldata, or other types - pass by value
-          _ -> liftIO $ fmap (Variable typ) $ newIORef v
-        -- Pre-fork or no Variable provided, create new IORef (pass by value)
-        _ -> liftIO $ fmap (Variable typ) $ newIORef v
+    forM (zip3 locals (map Just argVars ++ repeat Nothing) (map snd argLocations ++ repeat Nothing)) $ \((n, typ, v), given, mLoc) -> do
+      newVar <-
+        if forked
+          then do
+            -- A parameter declared memory holds a copy of what is in storage. An
+            -- array or struct the caller has in memory is shared with it: the
+            -- parameter holds the caller's own, not the checked copy of it.
+            shared <- traverse weakGetVar given
+            held <- case (v, mLoc, shared) of
+              (SReference _, Just location, _) | location /= CC.Storage -> toMemory typ v
+              (SArray {}, _, Just own@SArray {}) -> memoryValue own
+              (SStruct {}, _, Just own@SStruct {}) -> memoryValue own
+              _ -> memoryValue v
+            liftIO $ Variable typ <$> newIORef held
+          else parameterBeforeCopyRules typ v given mLoc
       typed <- typedVariable typ newVar
       return (n, typed)
   let args = [(fromMaybe "" n, v) | (n, _, v) <- argsWithLoc]
 
   val' <- withCallInfo address' codeAddr contract' funcName hsh cc (M.fromList [(n, v) | (Just n, v) <- localVars1, n /= ""]) ro ff $ do -- [(n, (t, Constant v)) | (n, (t, v)) <- locals]
     setCallArguments (map snd $ take (length argsWithLoc) localVars1)
-    mapM_ markMemoryLocal [n | (Just n, CC.IndexedType _ _ (Just CC.Memory)) <- CC._funcArgs theFunction ++ CC._funcVals theFunction]
-    setReturnLocations $ map (CC.indexedTypeLocation . snd) $ CC._funcVals theFunction
-    matchedArgvals <- forM theModifiers $ \modi -> do
-      let !margList =
-              fromMaybe []
-              $ M.lookup (textToLabel (CC._modifierSelector modi)) $ M.fromList $ CC._funcModifiers theFunction
+    matchedArgvals <- forM theModifiers $ \(modi, margList) -> do
       vs <- argsToVals margList
       let argMeta = [(n, CC.indexedTypeType it) | (n, it) <- CC._modifierArgs modi]
       return $ zip argMeta vs
@@ -3059,14 +3125,21 @@ runTheCallWithVars address' codeAddr contract' funcName hsh cc theFunction argVa
     --       newVar <- liftIO $ fmap Variable $ newIORef v
     --       myCombinerForEfficiency ((n, (t, newVar)) : xs) ys
 
-    forM_ (concat matchedArgvals) $ \((n, typ), v) -> do
-      addTypedLocalVariable typ n v
-
     -- theCallInfo <- getCurrentCallInfo
     -- when (True || (not $ null matchedArgvals)) $ error (show theCallInfo)
     let !commands = fromMaybe (throw (MissingField "Function call: function has been declared but not defined" (labelToString funcName))) $ CC._funcContents theFunction
-    let modContentsList = map (\m -> fromMaybe (throw (MissingField "Function call: Modifier has been declared but not defined" (show $ CC._modifierContext m))) (CC._modifierContents m)) theModifiers
-    val <- runModifiersAndStatements modContentsList commands
+    let modContentsList = map (\(m, _) -> fromMaybe (throw (MissingField "Function call: Modifier has been declared but not defined" (show $ CC._modifierContext m))) (CC._modifierContents m)) theModifiers
+    -- What a function returns as memory is a copy of what is in storage, taken
+    -- when the body returns and before the rest of a modifier runs.
+    let asDeclared (CC.IndexedType _ t location) place@SReference {} | location == Just CC.Memory = toMemory t place
+        asDeclared _ other = pure other
+        asReturned returned = case (returned, map snd $ CC._funcVals theFunction) of
+          (STuple items, declared) | V.length items == length declared ->
+            STuple . V.fromList <$> for (zip declared $ V.toList items) (\(it, item) -> Constant <$> (asDeclared it =<< weakGetVar item))
+          (_, [it]) -> asDeclared it returned
+          _ -> pure returned
+    val <- runModifiersAndStatements (zip matchedArgvals modContentsList) $
+      (if forked then traverse asReturned else pure) =<< runStatementBlock commands
 
     let findNamedReturns = do
           case returns of
@@ -3102,74 +3175,13 @@ runTheCallWithVars address' codeAddr contract' funcName hsh cc theFunction argVa
       Nothing -> findNamedReturns >>= checkMissingReturn
       Just SNULL -> findNamedReturns >>= checkMissingReturn
       Just {} -> pure val
-    pure val'
+    for val' asReturned
 
   for_ val' $ \v -> do
     mTracer <- Mod.get (Mod.Proxy @(Maybe VmTracer))
     traceSetLastOutput mTracer (renderValueShallow v)
 
   return val'
-
--- | From the storage-copy fork, a storage array or struct assigned to memory is
--- copied: to a local declared memory, or to a field or element of a memory
--- value, also as part of a tuple. Any other destination, a storage pointer
--- among them, gets it as is.
-memoryAssignment :: MonadSM m => CC.Expression -> Variable -> Value -> m Value
-memoryAssignment destination variable value = case (value, destination, variable) of
-  (SReference _, _, _) -> memoryDestination destination variable >>= bool (pure value) (memoryCopyOf value)
-  (STuple sources, CC.TupleExpression _ targets, Constant (STuple variables))
-    | V.length variables == V.length sources ->
-        storageCopyForkActive >>= bool (pure value) (STuple <$> V.zipWithM part (V.zip (V.fromList targets) variables) sources)
-  _ -> pure value
-  where
-    part (Just target, var) source = weakGetVar source >>= \case
-      given@(SReference _) -> memoryDestination target var >>= bool (pure source) (Constant <$> memoryCopyOf given)
-      _ -> pure source
-    part _ source = pure source
-
--- | Whether an assignment's destination is memory: a local declared memory, or
--- a field or element of a memory value.
-memoryDestination :: MonadSM m => CC.Expression -> Variable -> m Bool
-memoryDestination destination variable = case destination of
-  CC.Variable _ name -> isMemoryLocal name
-  _ -> pure $ inMemory variable
-  where
-    inMemory (Constant _) = False
-    inMemory (TypedVariable _ var) = inMemory var
-    inMemory (Variable _ _) = True
-
--- | From the storage-copy fork, a storage array or struct as a new memory value;
--- before it, and for any other value, the value itself.
-memoryCopyOf :: MonadSM m => Value -> m Value
-memoryCopyOf value = case value of
-  SReference path -> storageCopyForkActive >>= bool (pure value) (memoryCopy path)
-  _ -> pure value
-
--- | From the storage-copy fork, a storage array or struct passed for a memory
--- parameter is copied into memory, as Solidity does. Before it the parameter
--- named the caller's storage, and writes to it went there.
-memoryArgument :: MonadSM m => Maybe CC.Location -> Value -> Maybe Variable -> m (Value, Maybe Variable)
-memoryArgument (Just CC.Memory) (SReference path) offered = storageCopyForkActive >>= \case
-  True -> (\copied -> (copied, Nothing)) <$> memoryCopy path
-  False -> pure (SReference path, offered)
-memoryArgument _ value offered = pure (value, offered)
-
--- | From the storage-copy fork, a storage array or struct returned where the
--- function declares a memory return is copied into memory, when the return
--- statement runs and before any modifier code after its @_@.
-memoryReturns :: MonadSM m => [Maybe CC.Location] -> Maybe Value -> m (Maybe Value)
-memoryReturns locations returned = storageCopyForkActive >>= \case
-  False -> pure returned
-  True -> case (locations, returned) of
-    ([Just CC.Memory], Just (SReference path)) -> Just <$> memoryCopy path
-    (_ : _ : _, Just (STuple vs)) | length locations == V.length vs ->
-      Just . STuple <$> V.zipWithM copyElement (V.fromList locations) vs
-    _ -> pure returned
-  where
-    copyElement (Just CC.Memory) var = weakGetVar var >>= \case
-      SReference path -> Constant <$> memoryCopy path
-      _ -> pure var
-    copyElement _ var = pure var
 
 logAssigningVariable :: MonadSM m => Value -> m ()
 logAssigningVariable v = do
@@ -3638,7 +3650,12 @@ validateFunctionArguments cc contract' func argVals = mapM_ chargeInnerAggregate
         Just (xs, (_, x)) | CC.indexedTypeType x == SVMType.Variadic -> argValsLength >= length xs
         _ -> False
     marshalValue :: MonadSM m => (SVMType.Type, Value) -> m (Maybe Value)
-    marshalValue (t, v) =
+    marshalValue pair = do
+      blockNumber <- BlockHeader.number . Env.blockHeader <$> getEnv
+      if isArgumentTypeForkActive blockNumber then marshalIn contract' pair else marshalBeforeArgumentTypes pair
+    -- The check as it stood before the argument type fork.
+    marshalBeforeArgumentTypes :: MonadSM m => (SVMType.Type, Value) -> m (Maybe Value)
+    marshalBeforeArgumentTypes (t, v) =
       -- These cases might not be all inclusive of all valid combinations.
       case (v, t) of
         (SIntegral i, SVMType.Int _ _) -> pure . Just $ SInteger i
@@ -3664,17 +3681,68 @@ validateFunctionArguments cc contract' func argVals = mapM_ chargeInnerAggregate
         (SContract r x, SVMType.UnknownLabel u) -> pure . bool Nothing (Just $ SContract r x) $ r == u
         (SArray _ vs, SVMType.Array y ml) ->
           if (Just $ V.length vs) `SVMType.maybeEq` (fromIntegral <$> ml)
-            then fmap (SArray y) . sequence <$> traverse (fmap (fmap Constant) . marshalValue . (y,) <=< getVar) vs
+            then fmap (SArray y) . sequence <$> traverse (fmap (fmap Constant) . marshalBeforeArgumentTypes . (y,) <=< getVar) vs
             else pure Nothing
         (SArray _ vs, SVMType.Variadic) -> Just . SVariadic . V.toList <$> traverse getVar vs
         (SVariadic x, SVMType.Variadic) -> pure . Just $ SVariadic x
         (SVariadic vs, SVMType.Array y ml) ->
           if (Just $ length vs) `SVMType.maybeEq` (fromIntegral <$> ml)
-            then fmap (SArray y . V.fromList . map Constant) . sequence <$> traverse (marshalValue . (y,)) vs
+            then fmap (SArray y . V.fromList . map Constant) . sequence <$> traverse (marshalBeforeArgumentTypes . (y,)) vs
             else pure Nothing
         (r@(SReference _), _) -> pure $ Just r
         (SNULL, t') -> Just <$> createDefaultValueWith (decrementGas 1) cc contract' t'
         _ -> pure Nothing
+    -- The argument as a value of the declared type, or nothing when it cannot
+    -- be one. A value keeps its type. A number is all a caller has for an
+    -- address, an enum or a contract, so it is read as the one declared. The
+    -- names in the type are resolved in the given contract.
+    marshalIn :: MonadSM m => CC.Contract -> (SVMType.Type, Value) -> m (Maybe Value)
+    marshalIn owner (t, v) =
+      case (v, t) of
+        (SReference _, _) -> pure $ Just v
+        (SNULL, _) -> Just <$> createDefaultValueWith (decrementGas 1) cc owner t
+        (SIntegral i, SVMType.Int _ _) -> pure . Just $ SInteger i
+        (SIntegral i, SVMType.Address b) -> pure $ addressOf b i
+        (SIntegral i, SVMType.Decimal) -> pure . Just . SDecimal $ fromInteger i
+        (SDecimal d, SVMType.Decimal) -> pure . Just $ SDecimal d
+        (SString s, SVMType.String _) -> pure . Just $ SString s
+        (SString s, SVMType.Bytes _ _) -> pure . Just $ SBytes $ DT.encodeUtf8 $ T.pack s
+        (SBytes bs, SVMType.Bytes _ _) -> pure . Just $ SBytes bs
+        (SBool b, SVMType.Bool) -> pure . Just $ SBool b
+        (SAddress a _, SVMType.Address b) -> pure . Just $ SAddress a b
+        (SMap {}, SVMType.Mapping {}) -> pure $ Just v
+        (SArray _ vs, SVMType.Array y ml) ->
+          if (Just $ V.length vs) `SVMType.maybeEq` (fromIntegral <$> ml)
+            then fmap (SArray y) . sequence <$> traverse (fmap (fmap Constant) . marshalIn owner . (y,) <=< getVar) vs
+            else pure Nothing
+        (SArray _ vs, SVMType.Variadic) -> Just . SVariadic . V.toList <$> traverse getVar vs
+        (SVariadic x, SVMType.Variadic) -> pure . Just $ SVariadic x
+        (SVariadic vs, SVMType.Array y ml) ->
+          if (Just $ length vs) `SVMType.maybeEq` (fromIntegral <$> ml)
+            then fmap (SArray y . V.fromList . map Constant) . sequence <$> traverse (marshalIn owner . (y,)) vs
+            else pure Nothing
+        (_, SVMType.UnknownLabel u)
+          | Just members <- enumMembers cc owner t -> pure $ case v of
+              SEnumVal r _ _ | r == u -> Just v
+              SIntegral i | i >= 0, member : _ <- drop (fromInteger i) members -> Just $ SEnumVal u member (fromInteger i)
+              _ -> Nothing
+          | Fields fieldOwner fields <- layout cc owner t -> case v of
+              -- A struct written without a name is one of the declared type.
+              SStruct r held | r == stringToLabel "" || r == u, M.keys held == sort (map fst fields) ->
+                fmap (SStruct u . M.fromList) . sequence <$> for fields (\(field, fieldType) ->
+                  -- A variadic field holds any values, kept as the array given.
+                  if fieldType == SVMType.Variadic
+                    then pure $ Just (field, held M.! field)
+                    else fmap ((field,) . Constant) <$> (marshalIn fieldOwner . (fieldType,) =<< getVar (held M.! field)))
+              _ -> pure Nothing
+          | otherwise -> pure $ case v of
+              SContract r _ | r == u -> Just v
+              SIntegral i -> addressOf False i
+              _ -> Nothing
+        _ -> pure Nothing
+    addressOf payable i
+      | i >= 0 && i < 2 ^ (160 :: Int) = Just $ SAddress (fromInteger i) payable
+      | otherwise = Nothing
     mapArgValues :: MonadSM m => CC.FuncF a -> m (Maybe [(SVMType.Type, Value)])
     mapArgValues theFunc =
         let go [(_, CC.IndexedType _ SVMType.Variadic _)] [SVariadic args] = pure $ Just [(SVMType.Variadic, SVariadic args)]
