@@ -132,7 +132,7 @@ spec = describe "SolidVM import paths" $ do
       eCC `shouldDefine` ["X", "B", "Main"]
       reads' `shouldRead` ["x.sol", "b.sol"]
 
-    it "treats ./dir/file.sol as dir/file.sol when resolving its imports" $ do
+    it "climbs from ./dir/file.sol as from dir/file.sol" $ do
       let (eCC, reads') =
             compileOnDisk
               (M.fromList [("../concrete/C.sol", "contract C {}")])
@@ -188,6 +188,14 @@ spec = describe "SolidVM import paths" $ do
       eCC `shouldDefine` ["A", "B", "C", "D", "Main"]
       reads' `shouldRead` ["dir/a.sol", "dir/b.sol", "c.sol", "/abs/d.sol"]
 
+    it "keeps the ./ of an importing file named ./x" $ do
+      let (eCC, reads') =
+            compileOnDisk
+              (M.fromList [("./b.sol", "contract B {}"), ("./c.sol", "contract C {}")])
+              (M.fromList [("./a.sol", "import \"b.sol\";\nimport \"./c.sol\";\ncontract A is B, C {}")])
+      eCC `shouldDefine` ["A", "B", "C"]
+      reads' `shouldRead` ["./b.sol", "./c.sol"]
+
     it "resolves ../x from a file with no directory to ../x" $ do
       let (eCC, reads') =
             compileOnDisk
@@ -217,3 +225,33 @@ spec = describe "SolidVM import paths" $ do
               ("../../abstract/Ownable.sol", "contract Ownable {}")
             ]
       eCC `shouldDefine` ["Ownable", "PriceOracle", "Pool"]
+
+    it "resolves imports between ./-prefixed keys to those keys" $ do
+      eCC <-
+        compileMapOnly $
+          M.fromList
+            [ ("./a.sol", "import {B} from \"./b.sol\";\nimport {C} from \"c.sol\";\ncontract A is B, C {}"),
+              ("./b.sol", "contract B {}"),
+              ("./c.sol", "contract C {}")
+            ]
+      eCC `shouldDefine` ["A", "B", "C"]
+
+    it "prefers the ./-prefixed key when both spellings are keys" $ do
+      eCC <-
+        compileMapOnly $
+          M.fromList
+            [ ("./a.sol", "import {B} from \"b.sol\";\ncontract A is B {}"),
+              ("./b.sol", "contract B {}"),
+              ("b.sol", "contract Other {}")
+            ]
+      eCC `shouldDefine` ["A", "B", "Other"]
+
+    it "resolves imports to keys spelled with a/../ or //" $ do
+      eCC <-
+        compileMapOnly $
+          M.fromList
+            [ ("dir/Main.sol", "import {B} from \"sub/../b.sol\";\nimport {C} from \"c//C.sol\";\ncontract Main is B, C {}"),
+              ("dir/sub/../b.sol", "contract B {}"),
+              ("dir/c//C.sol", "contract C {}")
+            ]
+      eCC `shouldDefine` ["B", "C", "Main"]
