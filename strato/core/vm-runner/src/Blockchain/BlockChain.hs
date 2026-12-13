@@ -654,7 +654,7 @@ payFees b availableGas tAddr t proposer = do
       (Just DelegateCall)
   
   -- Any exception from the fee contract (e.g. the sender holds neither a fee
-  -- voucher nor the $0.01 USDST fee) is reported as TFInsufficientFunds with
+  -- voucher nor enough to pay the current fee) is reported as TFInsufficientFunds with
   -- fixed placeholder numbers: 1e16 and 0 are not the sender's real fee or
   -- balance, they only mean "the fee contract call failed". Clients match
   -- this text, so keep it as is.

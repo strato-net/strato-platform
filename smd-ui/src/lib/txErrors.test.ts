@@ -9,7 +9,9 @@ const FEE_REJECTION =
 test("a fee-payment rejection is explained and keeps the node's text", () => {
   const message = explainTxError(FEE_REJECTION);
   assert.ok(message.startsWith(FEE_UNPAID_HINT));
-  assert.match(message, /\$0\.01 USDST, or one voucher/);
+  assert.match(message, /network fee/);
+  assert.match(message, /voucher/);
+  assert.doesNotMatch(message, /\$0\.01/);
   assert.match(message, /unrelated to the call arguments/);
   assert.ok(message.endsWith(`Node message: ${FEE_REJECTION}`));
 });
