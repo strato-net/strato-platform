@@ -31,3 +31,16 @@ library:
   - strato-model
   - text
   - transformers
+
+tests:
+  solid-vm-compiler-spec:
+    source-dirs: tests/
+    main: Main.hs
+    dependencies:
+      - containers
+      - hspec
+      - monad-alter
+      - solid-vm-compiler
+      - solid-vm-model
+      - text
+      - transformers

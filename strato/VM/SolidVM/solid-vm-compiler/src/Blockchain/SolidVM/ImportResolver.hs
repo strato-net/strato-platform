@@ -250,24 +250,47 @@ doResolve f g fileName imp (seen, resolved) = case imp of
   Braced items path _ -> resolvePath fileName path >>= \p -> resolveFile f g p (seen, resolved) >>= \(_, r') -> (seen,) <$> foldrM (updateSingleItem fileName $ tShowExpr p) r' items
 
 resolvePath :: Monad m => Text -> EndoM (ExceptT (a, Text) m) (ExpressionF a)
-resolvePath fileName (StringLiteral a path') =
-  let path = T.pack path'
-      fileDir = case reverse $ T.splitOn "/" fileName of
-                  [] -> []
-                  (_:xs) -> xs
-      pathDir = T.splitOn "/" path
-   in maybe (pure $ StringLiteral a path') (pure . lit' a) $ resolvePath' fileDir pathDir
+resolvePath fileName (StringLiteral a path') = pure . lit' a $ resolvePath' fileName (T.pack path')
 resolvePath _ expr = pure expr
 
-resolvePath' :: [Text] -> [Text] -> Maybe Text
-resolvePath' fileDir pathDir = case pathDir of
-  ("" : _) -> Just $ T.intercalate "/" pathDir -- root directory
-  (".." : pathRest) -> case fileDir of
-    [] -> Nothing
-    (_ : fileRest) -> resolvePath' fileRest pathRest
-  ("." : pathRest) -> resolvePath' fileDir pathRest
-  [] -> Nothing
-  pathRest -> Just . T.intercalate "/" $ reverse fileDir ++ pathRest
+-- | A normalised path: whether it is absolute, and its components in
+-- reverse order (innermost first). A relative path may start with any
+-- number of @..@ components; no other component is @.@, @..@ or empty.
+data NormPath = NormPath Bool [Text]
+
+-- | Resolve an import path against the name of the importing file.
+--
+-- The result is relative to the same directory as the importing file's
+-- name (the CLI's working directory, or the root of a source map), so it
+-- matches the key of a file that was given explicitly under that name.
+-- @..@ that climbs above the top of a relative name is kept (@Lending/T.sol@
+-- importing @../../concrete/C.sol@ gives @../concrete/C.sol@); @..@ at the
+-- root of an absolute name is dropped. @.@ and empty components are removed.
+-- Absolute and empty import paths are returned unchanged.
+resolvePath' :: Text -> Text -> Text
+resolvePath' fileName path
+  | T.null path || "/" `T.isPrefixOf` path = path
+  | otherwise = renderPath . foldl' pushComponent fileDir $ T.splitOn "/" path
+  where
+    -- Every component of the importing file's name but the last one.
+    fileDir = case dropLast $ T.splitOn "/" fileName of
+      ("" : rest) -> foldl' pushComponent (NormPath True []) rest
+      dirParts -> foldl' pushComponent (NormPath False []) dirParts
+    dropLast = reverse . drop 1 . reverse
+
+pushComponent :: NormPath -> Text -> NormPath
+pushComponent np@(NormPath absolute stack) = \case
+  "" -> np
+  "." -> np
+  ".." -> case stack of
+    (c : rest) | c /= ".." -> NormPath absolute rest
+    _ | absolute -> np
+      | otherwise -> NormPath absolute (".." : stack)
+  c -> NormPath absolute (c : stack)
+
+renderPath :: NormPath -> Text
+renderPath (NormPath absolute stack) =
+  (if absolute then "/" else "") <> T.intercalate "/" (reverse stack)
 
 updateResolved :: (Monad m, Show a) => a -> Text -> Text -> Text -> EndoM (ExceptT (a, Text) m) (ImportMapF a)
 updateResolved x fileName path qualifier resolved = case M.lookup path resolved of
