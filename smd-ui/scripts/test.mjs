@@ -1,5 +1,5 @@
 import { build } from "esbuild";
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 
@@ -18,13 +18,20 @@ const raw = {
   },
 };
 
+// Every src/**/*.test.ts file, bundled one module per test file
+const entryPoints = (await readdir("src", { recursive: true }))
+  .filter((file) => file.endsWith(".test.ts"))
+  .map((file) => path.join("src", file))
+  .sort();
+
 await mkdir("node_modules/.cache", { recursive: true });
 const directory = await mkdtemp("node_modules/.cache/smd-tests-");
 try {
-  const outfile = path.resolve(directory, "dedicatedMultisig.test.mjs");
   await build({
-    entryPoints: ["src/services/dedicatedMultisig.test.ts"],
-    outfile,
+    entryPoints,
+    outdir: path.resolve(directory),
+    outbase: "src",
+    outExtension: { ".js": ".mjs" },
     bundle: true,
     platform: "node",
     format: "esm",
@@ -32,7 +39,10 @@ try {
     tsconfig: "tsconfig.app.json",
     plugins: [raw],
   });
-  const result = spawnSync(process.execPath, ["--test", outfile], { stdio: "inherit" });
+  const outfiles = entryPoints.map((entry) =>
+    path.resolve(directory, path.relative("src", entry).replace(/\.ts$/, ".mjs"))
+  );
+  const result = spawnSync(process.execPath, ["--test", ...outfiles], { stdio: "inherit" });
   process.exitCode = result.status ?? 1;
 } finally {
   await rm(directory, { recursive: true, force: true });

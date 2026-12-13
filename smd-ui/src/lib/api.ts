@@ -1,6 +1,7 @@
 import axios from "axios";
 import { toast } from "sonner";
 import { getCsrfToken } from "./csrf";
+import { explainTxError } from "./txErrors";
 
 // Callers that surface API errors themselves (e.g. the transaction modals) set
 // this to keep the global "Request failed" toast from doubling up.
@@ -52,7 +53,7 @@ api.interceptors.response.use(
     if (error.code === "ERR_CANCELED" || error.name === "CanceledError") {
       return Promise.reject(error);
     }
-    const message = extractErrorMessage(error);
+    const message = explainTxError(extractErrorMessage(error));
     // Put the body message where every `catch` looks for it; axios's own
     // message is just "Request failed with status code NNN".
     if (error instanceof Error && message) error.message = message;
