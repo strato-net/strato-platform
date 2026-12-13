@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { FEE_UNPAID_HINT, explainTxError } from "./txErrors";
+import { FEE_UNPAID_HINT, errorToastDescription, explainTxError } from "./txErrors";
 
 // The node's text when the fee contract call fails (strato-net/private#59).
 const FEE_REJECTION =
@@ -30,4 +30,18 @@ test("other errors pass through unchanged", () => {
   ]) {
     assert.equal(explainTxError(message), message);
   }
+});
+
+test("an explained fee error keeps the whole node rejection in the toast", () => {
+  const description = errorToastDescription(FEE_REJECTION);
+  assert.ok(description.length > 300);
+  assert.equal(description, explainTxError(FEE_REJECTION));
+  assert.ok(description.endsWith(`Node message: ${FEE_REJECTION}`));
+  assert.match(description, /\(expected: 10000000000000000, actual: 0\)/);
+});
+
+test("other long errors are still capped in the toast", () => {
+  const long = "x".repeat(400);
+  assert.equal(errorToastDescription(long), `${"x".repeat(300)}…`);
+  assert.equal(errorToastDescription("short"), "short");
 });

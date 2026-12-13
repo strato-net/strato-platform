@@ -24,3 +24,13 @@ export function explainTxError(message: string): string {
   if (!FEE_UNPAID.test(message) || message.includes(FEE_UNPAID_HINT)) return message;
   return `${FEE_UNPAID_HINT}\n\nNode message: ${message}`;
 }
+
+/**
+ * A toast description for an API error: the node's own message is capped at
+ * `limit` characters, and the fee explanation (when it applies) is added on
+ * top, so it never pushes the node's diagnostics out of the toast.
+ */
+export function errorToastDescription(raw: string, limit = 300): string {
+  const capped = raw.length > limit ? `${raw.slice(0, limit)}…` : raw;
+  return explainTxError(capped);
+}
