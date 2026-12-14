@@ -2,6 +2,7 @@ import type { WalletClient } from "viem";
 import { api } from "@/lib/api";
 import { parseArgText } from "@/lib/args";
 import { env, runtime } from "@/lib/env";
+import { explainTxError } from "@/lib/txErrors";
 import {
   ADMIN_REGISTRY_ADDRESS,
   deriveCanonicalUserAddress,
@@ -349,6 +350,6 @@ export async function signAndSubmitViaWallet(
 
   const results = await pollResults(hashes, userAddress);
   const failed = results.find((r: any) => r?.status === "Failure");
-  if (failed) throw new Error(failed.txResult?.message || failed.message || "Transaction failed");
+  if (failed) throw new Error(explainTxError(failed.txResult?.message || failed.message || "Transaction failed"));
   return results[0];
 }
