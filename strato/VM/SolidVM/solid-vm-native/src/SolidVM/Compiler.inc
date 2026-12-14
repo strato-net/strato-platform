@@ -1678,13 +1678,14 @@ compileCall sc callee args = case callee of
       _ -> typeErr (nm <> " takes one or two arguments")
 
     castTarget :: T.Text -> Maybe T.Text
-    castTarget n
-      | n `elem` ["address", "payable"] = Just "address"
-      | n `elem` ["bool", "string", "bytes", "decimal", "variadic"] = Just n
-      | "uint" `T.isPrefixOf` n = Just "uint"
-      | "int" `T.isPrefixOf` n = Just "int"
-      | "bytes" `T.isPrefixOf` n = Just "bytes"
-      | otherwise = Nothing
+    castTarget "payable" = Just "address"
+    castTarget "byte" = Nothing
+    castTarget n = case Types.builtin n of
+      Just (Ty.Int (Just False) _) -> Just "uint"
+      Just Ty.Int{} -> Just "int"
+      Just Ty.Bytes{} -> Just "bytes"
+      Just _ -> Just n
+      Nothing -> Nothing
 
     cast :: T.Text -> C (CE ls)
     cast "int" | [s, base] <- args = CE TInt <$> (functionBinary (EMIT_BEGIN Builtins.parseInteger EMIT_END) <$> compileAs sc TStr s <*> compileAs sc TInt base)
