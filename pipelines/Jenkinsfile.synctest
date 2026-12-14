@@ -25,7 +25,6 @@ pipeline {
     stage('Build') {
       steps {
         sh 'rm -rf .docker-work'
-        sh "git checkout BUILD_METADATA"
         sh 'make'
       }
     }
