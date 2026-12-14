@@ -129,11 +129,19 @@ lookupStruct c n = case T.splitOn "." n of
     owner <- M.lookup lib (cCC c ^. contracts)
     guard (owner ^. contractType == LibraryType)
     fields <- M.lookup name (owner ^. structs)
-    pure (mkCtx (cCC c) owner, n, fields)
-  _ | Just fields <- M.lookup n (cContract c ^. structs) ->
-        let name = if cContract c ^. contractType == LibraryType then cName c <> "." <> n else n
-         in Just (c, name, fields)
+    pure (resolve owner name fields)
+  _ | Just fields <- M.lookup n (cContract c ^. structs) -> Just (resolve (cContract c) n fields)
     | otherwise -> (c, n,) <$> M.lookup n (cCC c ^. flStructs)
+  where
+    -- Inheritance and using copy the fields, including their declaration locations.
+    -- Follow only that exact declaration so a local struct can shadow a library's.
+    resolve owner name fields = case
+      [ base | key <- owner ^. parents ++ map (^. usingContract) (owner ^. usings ++ cCC c ^. flUsings)
+             , Just base <- [M.lookup key (cCC c ^. contracts)]
+             , M.lookup name (base ^. structs) == Just fields ] of
+      base : _ -> resolve base name fields
+      [] | owner ^. contractType == LibraryType -> (mkCtx (cCC c) owner, owner ^. contractName <> "." <> name, fields)
+         | otherwise -> (c, name, fields)
 
 enumTy :: CCtx -> T.Text -> C SomeTy
 enumTy c n = maybe (unknown ("enum " <> n)) (pure . SomeTy . TEnum n) (lookupEnum c n)
