@@ -78,6 +78,26 @@ describe("DepositRouter", function () {
       "DepositRouted",
     ]);
     expect(standardEvents[0].args.depositId).to.equal(2);
-    expect(await router.version()).to.equal("3.0.0");
+    expect(await router.version()).to.equal("3.0.1");
+  });
+
+  it("disabling one route in a batch keeps the token's other routes, permit and minimum", async function () {
+    const { router, token, targetStratoToken, amount } = await deployFixture();
+    const tokenAddress = await token.getAddress();
+    const otherTarget = ethers.Wallet.createRandom().address;
+    const min = ethers.parseEther("5");
+
+    await router.batchUpdateTokens([tokenAddress], [min], [true], [otherTarget]);
+    expect((await router.tokenConfig(tokenAddress)).min).to.equal(min);
+    expect(await router.canDeposit(tokenAddress, amount, otherTarget)).to.equal(true);
+
+    await router.batchUpdateTokens([tokenAddress], [0], [false], [otherTarget]);
+
+    const config = await router.tokenConfig(tokenAddress);
+    expect(config.isPermitted).to.equal(true);
+    expect(config.min).to.equal(min);
+    expect(await router.routePermitted(tokenAddress, otherTarget)).to.equal(false);
+    expect(await router.canDeposit(tokenAddress, amount, otherTarget)).to.equal(false);
+    expect(await router.canDeposit(tokenAddress, amount, targetStratoToken)).to.equal(true);
   });
 });

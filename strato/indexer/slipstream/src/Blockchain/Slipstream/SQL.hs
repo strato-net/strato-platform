@@ -62,6 +62,10 @@ performSlipstreamQueries conn queries =
 
     handleIndividualError query e
       | crashOnSQLError || maybe False (const True) (stateKind query) || not (isRecoverableSqlState $ sqlState e) = throwIO e
+      -- One bad row (such as one event in a block's batch) must not drop the
+      -- rows inserted with it, so retry them one at a time.
+      | InsertTable name cols rows@(_ : _ : _) conflict <- query =
+          mapM_ (\row -> executeIndividually $ InsertTable name cols [row] conflict) rows
       | otherwise = $logErrorLS "performSlipstreamQueries/individual" e
 
 isRecoverableSqlState :: B.ByteString -> Bool

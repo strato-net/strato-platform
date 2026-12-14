@@ -20,7 +20,7 @@ import {
   getNativeDepositsByStatus,
   getSafeTxHashFromEvents,
 } from "../services/cirrusService";
-import { monitorSafeTransactionStatusBatch } from "../services/safeService";
+import { findWithdrawalPayouts, monitorSafeTransactionStatusBatch } from "../services/safeService";
 import { logInfo, logError } from "../utils/logger";
 import { safeToBigInt } from "../utils/utils";
 import { verifyDepositsBatch } from "../services/verificationService";
@@ -87,15 +87,22 @@ export const startDepositInitiatedPolling = (): void => {
       
       const results: ConfirmDepositArgs[] = deposits.map((deposit) => {
         const error = verificationResults.get(deposit.externalTxHash);
+        const base = {
+          externalChainId: deposit.externalChainId,
+          externalTxHash: deposit.externalTxHash,
+          stratoRecipient: deposit.stratoRecipient,
+          stratoToken: deposit.stratoToken,
+          stratoTokenAmount: deposit.stratoTokenAmount,
+        };
         if (error) {
           logError("StratoPolling", error, {
             operation: "verifyDepositTransferEvents",
             externalChainId: deposit.externalChainId,
             externalTxHash: deposit.externalTxHash,
           });
-          return { externalChainId: deposit.externalChainId, externalTxHash: deposit.externalTxHash, stratoRecipient: deposit.stratoRecipient, verified: false as const };
+          return { ...base, verified: false as const };
         }
-        return { externalChainId: deposit.externalChainId, externalTxHash: deposit.externalTxHash, stratoRecipient: deposit.stratoRecipient, verified: true as const };
+        return { ...base, verified: true as const };
       });
 
       const { verifiedDeposits, failedDeposits } = results.reduce(
@@ -160,6 +167,8 @@ export const startNativeDepositInitiatedPolling = (): void => {
         externalRedemptionId: deposit.externalRedemptionId,
         depositId: deposit.depositId,
         stratoRecipient: deposit.stratoRecipient,
+        stratoToken: deposit.stratoToken,
+        stratoTokenAmount: deposit.stratoTokenAmount,
         verified: verificationResults.get(deposit.depositId) === true,
       }));
 
@@ -248,11 +257,33 @@ export const processPendingWithdrawals = async (): Promise<void> => {
   for (const [chainId, withdrawals] of byChain) {
     const statuses = await monitorSafeTransactionStatusBatch(withdrawals as NonEmptyArray<PendingWithdrawal>, safeToBigInt(chainId));
     const neverProposed: PendingWithdrawal[] = [];
+    const rejectedCandidates: PendingWithdrawal[] = [];
     for (const withdrawal of withdrawals) {
       const st = statuses.get(withdrawal.id);
       if (st === "executed") toFinalize.push(withdrawal.id);
-      else if (st === "rejected") toReject.push(withdrawal.id);
+      else if (st === "rejected") rejectedCandidates.push(withdrawal);
       else if (st === "not_found") neverProposed.push(withdrawal);
+    }
+    if (rejectedCandidates.length) {
+      const existingPayouts = await findWithdrawalPayouts(Number(chainId), [
+        config.safe.address,
+        config.safe.hotWalletAddress,
+      ]);
+      for (const withdrawal of rejectedCandidates) {
+        const rejectedHash = withdrawal.safeTxHash.toLowerCase();
+        const matches = (existingPayouts.get(String(withdrawal.id)) ?? []).filter(
+          (p) => p.safeTxHash.toLowerCase() !== rejectedHash,
+        );
+        if (matches.length > 0) {
+          logInfo("StratoPolling", `Skipping auto-abort for withdrawal ${withdrawal.id}: replacement or executed payout exists in Safe`, {
+            chainId: Number(chainId),
+            withdrawalId: withdrawal.id,
+            matches: matches.length,
+          });
+          continue;
+        }
+        toReject.push(withdrawal.id);
+      }
     }
     if (neverProposed.length) {
       toReject.push(...(await proposeRecordedCustodyTxs(neverProposed, Number(chainId))));

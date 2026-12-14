@@ -57,7 +57,7 @@ contract Describe_YieldVaultPhantom {
 
     function it_a_setup_is_sane() public {
         require(IERC20(asset).balanceOf(address(vault)) == 1000e18, "vault should hold the deposit");
-        require(vault.balanceOf(address(honest)) == 1000e18, "honest user should hold shares");
+        require(vault.balanceOf(address(honest)) == 1000e18 - 1000, "honest user should hold shares");
         require(vault.balanceOf(address(attacker)) == 0, "attacker has no shares");
         require(IERC20(asset).balanceOf(address(attacker)) == 0, "attacker has no assets");
     }

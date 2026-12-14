@@ -33,10 +33,15 @@ module Blockchain.Forks
     caughtFailureForkBlock,
     isCaughtFailureForkActive,
     isMemoryReferenceForkActive,
+    isArgumentTypeForkActive,
     argReferenceForkBlock,
     isArgReferenceForkActive,
     codelessImportForkBlock,
     isCodelessImportForkActive,
+    storageCopyForkBlock,
+    variableTypeForkBlock,
+    isVariableTypeForkActive,
+    isStorageCopyForkActive,
     forkNotScheduled,
     heliumNetworkID,
     upquarkNetworkID
@@ -135,7 +140,7 @@ heliumFeeConsensusDeltaForkBlock :: Integer
 heliumFeeConsensusDeltaForkBlock = heliumConsensusFromStateForkBlock
 
 forktestFeeConsensusDeltaForkBlock :: Integer
-forktestFeeConsensusDeltaForkBlock = forkNotScheduled
+forktestFeeConsensusDeltaForkBlock = forktestForkBlock
 
 isFeeConsensusDeltaForkActive :: Integer -> Bool
 isFeeConsensusDeltaForkActive blockNum =
@@ -173,10 +178,10 @@ isFeeConsensusDeltaForkActive blockNum =
 heliumConsensusFromStateForkBlock :: Integer
 heliumConsensusFromStateForkBlock = 1200000
 
--- A placeholder for the rehearsal network: just past its idle tip, and the same
--- height as forktestProportionalSelectionBlock in strato-model.
+-- The rehearsal network's flag day, and the same height as
+-- forktestProportionalSelectionBlock in strato-model.
 forktestConsensusFromStateForkBlock :: Integer
-forktestConsensusFromStateForkBlock = 1500
+forktestConsensusFromStateForkBlock = forktestForkBlock
 
 isConsensusFromStateForkActive :: Integer -> Bool
 isConsensusFromStateForkActive blockNum =
@@ -222,13 +227,13 @@ forkNotScheduled = 2 ^ (62 :: Int)
 -- AST on every node at every height, so this needs a fork height on any network
 -- that already has blocks. The code-collection cache is keyed by the flag.
 heliumOperatorPrecedenceForkBlock :: Integer
-heliumOperatorPrecedenceForkBlock = forkNotScheduled
+heliumOperatorPrecedenceForkBlock = 1265000
 
 upquarkOperatorPrecedenceForkBlock :: Integer
-upquarkOperatorPrecedenceForkBlock = forkNotScheduled
+upquarkOperatorPrecedenceForkBlock = 1100000
 
 forktestOperatorPrecedenceForkBlock :: Integer
-forktestOperatorPrecedenceForkBlock = forkNotScheduled
+forktestOperatorPrecedenceForkBlock = forktestForkBlock
 
 isOperatorPrecedenceForkActive :: Integer -> Bool
 isOperatorPrecedenceForkActive blockNum =
@@ -294,18 +299,35 @@ isCaughtFailureForkActive blockNum =
 -- untouched. From it, both names refer to one array and a write goes into the
 -- element itself. Results differ for any contract that copies an array by
 -- assignment and then writes to it: Upquark block 191697 is a StablePool
--- one-coin withdrawal that does. Unscheduled until each network coordinates
--- activation.
+-- one-coin withdrawal that does.
 memoryReferenceForkBlock :: Integer -> Integer
 memoryReferenceForkBlock net
-  | net == heliumNetworkID = forkNotScheduled
-  | net == upquarkNetworkID = forkNotScheduled
+  | net == heliumNetworkID = 1265000
+  | net == upquarkNetworkID = 1100000
   | net == forktestNetworkID = forktestForkBlock
   | otherwise = 0
 
 isMemoryReferenceForkActive :: Integer -> Bool
 isMemoryReferenceForkActive blockNum =
   blockNum >= memoryReferenceForkBlock (Conf.networkID $ networkConfig ethConf)
+
+-- | An argument keeps its type. An address given for a number used to be read
+-- as the number its bytes spell, and the fields of a struct were taken as
+-- given. Upquark holds calls that rely on this: up to block 192442 from a
+-- client that quoted its numbers, which the argument parser then read as
+-- addresses, and up to block 830005 from Rewards admin calls that gave an enum
+-- inside a struct as a number. Helium holds the same two kinds, the last at
+-- block 855957.
+argumentTypeForkBlock :: Integer -> Integer
+argumentTypeForkBlock net
+  | net == heliumNetworkID = 860000
+  | net == upquarkNetworkID = 850000
+  | net == forktestNetworkID = forktestForkBlock
+  | otherwise = 0
+
+isArgumentTypeForkActive :: Integer -> Bool
+isArgumentTypeForkActive blockNum =
+  blockNum >= argumentTypeForkBlock (Conf.networkID $ networkConfig ethConf)
 
 -- | A storage reference handed to another contract is read from the caller's
 -- storage at the call. References nested in a variadic argument, and
@@ -339,6 +361,49 @@ codelessImportForkBlock net
 isCodelessImportForkActive :: Integer -> Bool
 isCodelessImportForkActive blockNum =
   blockNum >= codelessImportForkBlock (Conf.networkID $ networkConfig ethConf)
+
+-- | Block from which data is copied or shared by Solidity's rules, decided by
+-- the declared type and location of what is assigned.
+--
+-- Before it, the decision followed what a read happened to return. A place in
+-- storage that held nothing read as a reference to itself whatever its type,
+-- so an unset number could be copied as a reference; a struct assigned from
+-- storage to storage was not copied; a memory variable assigned from storage
+-- stayed tied to it; delete cleared one slot. From it: a value type is always
+-- copied as a value; storage to storage, storage to memory and memory to
+-- storage make an independent copy; memory to memory is shared; a storage
+-- local names its place; what passes between contracts is a copy; delete
+-- clears everything inside. It needs 'isMemoryReferenceForkActive' at the same
+-- height or earlier.
+storageCopyForkBlock :: Integer -> Integer
+storageCopyForkBlock net
+  | net == heliumNetworkID = 1265000
+  | net == upquarkNetworkID = 1100000
+  | net == forktestNetworkID = forktestForkBlock
+  | otherwise = 0
+
+isStorageCopyForkActive :: Integer -> Bool
+isStorageCopyForkActive blockNum =
+  blockNum >= storageCopyForkBlock (Conf.networkID $ networkConfig ethConf)
+
+-- | Block from which source is refused when it assigns one variable to
+-- another of a different type, or compares the two with @==@ or @!=@.
+--
+-- The typechecker found that mismatch and then lost it, so @owner = count@
+-- was accepted where @owner = count + 0@ was not. Source created from this
+-- block on is refused. Code already on the chain is not checked again: 236 of
+-- the 841 sources on Helium and Upquark hold such a statement, most through
+-- one line of StablePool that assigns an address to a PriceOracle.
+variableTypeForkBlock :: Integer -> Integer
+variableTypeForkBlock net
+  | net == heliumNetworkID = 1265000
+  | net == upquarkNetworkID = 1100000
+  | net == forktestNetworkID = forktestForkBlock
+  | otherwise = 0
+
+isVariableTypeForkActive :: Integer -> Bool
+isVariableTypeForkActive blockNum =
+  blockNum >= variableTypeForkBlock (Conf.networkID $ networkConfig ethConf)
 
 -- | Publish SolidVM runtime code only after construction succeeds.
 constructorPublicationForkBlock :: Integer -> Integer

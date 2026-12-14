@@ -27,6 +27,7 @@ module Blockchain.Slipstream.OutputData (
   dedupC,
   ProcessedCollectionRow(..),
   pipeInsertGlobalEventTable,
+  insertGlobalEventTableQuery,
   codeTableName,
   insertIndexTable,
   insertDelegatecall,
@@ -745,8 +746,8 @@ createCollectionTable (creator, n) c cc (collectionName, keyTypes, valueType) = 
     , ([Left $ "NOT jsonb_exists(s.\"key\", '" <> nextKeyName <> "')"], Just "", "")
     ]
     (Just $ ["s.address", "s.path", "x.creator", "c.contract_name"])
-  let addressFK = ForeignKeyInfo (tableNameToText $ indexTableName creator n) tableName (indexTableName creator n) False "address" SqlText
-  let o2mFK = ForeignKeyInfo (tableNameToText tableName) (indexTableName creator n) tableName True "address" SqlText
+  let addressFK = ForeignKeyInfo (tableNameToTextPostgres $ indexTableName creator n) tableName (indexTableName creator n) False "address" SqlText
+  let o2mFK = ForeignKeyInfo (tableNameToTextPostgres tableName) (indexTableName creator n) tableName True "address" SqlText
   pure $ addressFK : o2mFK : case getTableColumnAndType False cc [("value", valueType)] of
     [(x, _, Just f)] -> [ForeignKeyInfo (x <> "_fkey") tableName (indexTableName creator f) False x SqlJsonb]
     _ -> []
@@ -1076,8 +1077,8 @@ createEventTable (creator, n) evName ev cc = do
     ) <$> [False] -- , (True, tableNameToText tableName)]
   arrayFkeys <- forM arrayNamesAndTypes $
     createEventArrayTable (crtr, cname, evNameText) cc
-  let addressFK = ForeignKeyInfo (tableNameToText $ indexTableName creator n) eventTable (indexTableName creator n) False "address" SqlText
-  let o2mFK = ForeignKeyInfo (tableNameToText eventTable) (indexTableName creator n) eventTable True "address" SqlText
+  let addressFK = ForeignKeyInfo (tableNameToTextPostgres $ indexTableName creator n) eventTable (indexTableName creator n) False "address" SqlText
+  let o2mFK = ForeignKeyInfo (tableNameToTextPostgres eventTable) (indexTableName creator n) eventTable True "address" SqlText
   pure . ([addressFK, o2mFK] ++) $ fcols ++ catMaybes arrayFkeys
 
 -- Function to convert AggregateEvent to ProcessedCollectionRow
@@ -1147,7 +1148,7 @@ insertGlobalEventTableQuery aggregatedEvents =
 
     eventValues agEv@AggregateEvent {eventEvent = ev} =
       let attributesMap = ValueMapping $
-            Map.fromList [(ValueString name, SimpleValue . ValueString $ SVMValue.renderValue v) | (name, v) <- Action.evArgs ev]
+            Map.fromList [(ValueString name, SimpleValue . ValueString . nulSafe $ SVMValue.renderValue v) | (name, v) <- Action.evArgs ev]
        in Just <$>
             [ SimpleValue . ValueAddress $ Action.evContractAddress ev
             , SimpleValue . ValueString . T.pack . keccak256ToHex $ eventBlockHash agEv
@@ -1160,6 +1161,10 @@ insertGlobalEventTableQuery aggregatedEvents =
             , attributesMap
             , SimpleValue . ValueString $ Action.evContractName ev
             ]
+
+    -- jsonb rejects NUL, which a string argument can carry; such a value is
+    -- stored as the hex of its UTF-8 bytes, as a bytes value with NUL is.
+    nulSafe = decodeValueBytes . TE.encodeUtf8
 
 ------------------
 

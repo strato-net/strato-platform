@@ -18,6 +18,7 @@ import Blockchain.DB.SQLDB
 import Blockchain.Data.Block
 import Blockchain.Data.BlockHeader
 import Blockchain.Data.DataDefs
+import Blockchain.Data.RawTransaction (insertStorableRawTXs)
 import Blockchain.Data.TXOrigin
 import Blockchain.Data.Transaction (transactionHash, txAndTime2RawTX, txAndTime2RawTXWithSigner)
 import Blockchain.Strato.Model.Address
@@ -101,7 +102,10 @@ putBlocks signers blockList makeHashOne = sqlQuery $ putBlocksSql signers blockL
 -- | The body of 'putBlocks' as one 'SQL.SqlPersistT' action, so a caller can
 -- commit a batch's blocks together with its receipts, state diffs and
 -- progress marker in a single transaction. Idempotent: a block whose hash is
--- already present is skipped and its existing key returned.
+-- already present is skipped and its existing key returned. A transaction
+-- Postgres refuses for its data is skipped and logged, with its link to the
+-- block: the block's other rows still go in, but this node then serves that
+-- block's body to peers without it.
 putBlocksSql ::
   MonadUnliftIO m =>
   M.Map Keccak256 Address ->
@@ -136,8 +140,8 @@ putBlocksSql signers blockList makeHashOne = do
               (\signer -> txAndTime2RawTXWithSigner signer (BlockHash hash') tx (number bd) (timestamp bd))
               (M.lookup (transactionHash tx) signers))
         | (tx, hash', bd) <- txsWithBlock, M.notMember (transactionHash tx) known ]
-  newKeys <- SQL.insertMany newTxs
-  let txKey = M.union known $ M.fromList (zip (map rawTransactionTxHash newTxs) newKeys)
+  stored <- insertStorableRawTXs newTxs
+  let txKey = M.union known $ M.fromList stored
 
   -- A block can occur more than once in a batch: vm-runner emits the
   -- genesis block twice at startup (its own bootstrap, then the copy the
@@ -153,7 +157,7 @@ putBlocksSql signers blockList makeHashOne = do
       sigParts sig = ( bytesToWord256 . BSS.fromShort $ getCompactRecSigR sig
                      , bytesToWord256 . BSS.fromShort $ getCompactRecSigS sig
                      , getCompactRecSigV sig )
-  SQL.insertMany_ [ BlockTransaction k (txKey M.! transactionHash tx) | (k, (b, _, _)) <- withKeys, tx <- blockReceiptTransactions b ]
+  SQL.insertMany_ [ BlockTransaction k txk | (k, (b, _, _)) <- withKeys, tx <- blockReceiptTransactions b, Just txk <- [M.lookup (transactionHash tx) txKey] ]
   SQL.insertMany_ [ BlockValidatorRef k v | (k, (_, _, (_, vs, _, _, _, _, _))) <- withKeys, v <- vs ]
   SQL.insertMany_ $ [ ValidatorDeltaRef k v True | (k, (_, _, (_, _, va, _, _, _, _))) <- withKeys, v <- va ]
                  ++ [ ValidatorDeltaRef k v False | (k, (_, _, (_, _, _, vr, _, _, _))) <- withKeys, v <- vr ]

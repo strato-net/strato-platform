@@ -14,6 +14,10 @@
 -- sequencer where they converge) calls 'checkIntake' first, so the submitter
 -- is told at once and the rest of the node never sees it.
 --
+-- It also bounds the envelope's integers: each is a non-negative number of at
+-- most 256 bits, as every signer produces. One wider than the node's tables
+-- hold (@numeric(1000,0)@) is refused here instead of reaching the indexer.
+--
 -- Scope, deliberately narrow:
 --
 -- * It decides admission of loose transactions only. It is never applied to
@@ -91,6 +95,9 @@ data IntakeRejection
     MalformedArgument Int
   | -- | The argument at this position passes a constructor name to a call.
     NestedConstructorCall Int
+  | -- | An integer field (nonce, gas limit, gas price, value, priority fee or
+    -- signature) that is negative or wider than 256 bits.
+    IntegerOutOfRange
   | -- | The check itself failed. Treated as a rejection.
     IntakeCheckFailed
   deriving (Eq, Ord, Show, Generic, NFData)
@@ -107,6 +114,7 @@ intakeRejectionLabel = \case
   MalformedContractName -> "contract_name"
   MalformedArgument _ -> "argument"
   NestedConstructorCall _ -> "nested_constructor_call"
+  IntegerOutOfRange -> "integer_range"
   IntakeCheckFailed -> "check_failed"
 
 -- | A sentence for the submitter. Built only from fixed text and numbers.
@@ -121,12 +129,13 @@ describeIntakeRejection = \case
   MalformedContractName -> "the contract name must be an identifier"
   MalformedArgument i -> "argument " <> T.pack (show i) <> " is not a valid SolidVM literal"
   NestedConstructorCall i -> "argument " <> T.pack (show i) <> " names a constructor as a call target"
+  IntegerOutOfRange -> "the nonce, gas, value and signature fields must be non-negative integers of at most 256 bits"
   IntakeCheckFailed -> "the transaction could not be checked"
 
 -- | The pure check. Prefer 'checkIntake' on an intake path: it also contains
 -- any failure of the check itself.
 validateIntake :: IntakeRules -> Transaction -> Either IntakeRejection ()
-validateIntake rules tx = case tx of
+validateIntake rules tx = integers >> case tx of
   MessageTX {} -> do
     version [0, 1]
     optionalChain
@@ -146,6 +155,12 @@ validateIntake rules tx = case tx of
     when (txVersion tx /= 0 && chainId tx == Nothing) $ Left MissingChainId
     optionalChain
   where
+    integers =
+      unless (all word256 $ [nonce tx, gasLimit tx, r tx, s tx] ++ ethereumIntegers) $ Left IntegerOutOfRange
+    ethereumIntegers = case tx of
+      EthereumTX {} -> [gasPrice tx, value tx, maxPriorityFeePerGas tx]
+      _ -> []
+    word256 n = n >= 0 && n < 2 ^ (256 :: Int)
     version supported =
       unless (txVersion tx `elem` supported) $ Left (UnsupportedVersion (txVersion tx))
     optionalChain = case chainId tx of

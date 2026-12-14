@@ -329,7 +329,8 @@ export const verifyDepositsBatch = async (deposits: DepositInfo[]): Promise<Map<
         }
 
         // Early guard + context object
-        const rebaseFactor = rebaseFactorMap.get(deposit.stratoToken);
+        const normalizedStratoToken = deposit.stratoToken.toLowerCase().replace(/^0x/, "");
+        const rebaseFactor = rebaseFactorMap.get(normalizedStratoToken);
         const ctx = validateDeposit(deposit, chainId, safe, rebaseFactor);
         if (ctx instanceof Error) {
           results.set(deposit.externalTxHash, ctx);

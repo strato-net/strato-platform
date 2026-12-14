@@ -7,8 +7,11 @@
 
 import { activityFeedApi } from './activityFeed';
 
-/** Vouchers the bridge service mints per bridge-in (services/bridge config `voucher.mintCount`). */
-export const SPONSORED_TXNS_PER_BRIDGE_IN = 25;
+/** Vouchers a bridge-in tops the recipient up to (services/bridge config `voucher.mintCount`). */
+export const SPONSORED_TXNS_PER_BRIDGE_IN = 10;
+
+/** Smallest bridge-in, in USD, that earns vouchers (services/bridge config `voucher.minDepositUsd`). */
+export const MIN_BRIDGE_IN_USD = 5;
 
 /**
  * Has this account ever received a bridge deposit (the two events the bridge

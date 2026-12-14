@@ -179,6 +179,24 @@ spec = describe "Blockchain.Data.TransactionIntake" $ do
     it "requires a typed Ethereum transaction to name the chain" $
       rejects typedEthereum {chainId = Nothing} MissingChainId
 
+  describe "integer fields" $ do
+    let widest = 2 ^ (256 :: Int) - 1
+        tooWide = 2 ^ (256 :: Int)
+    it "admits every integer up to 256 bits" $ do
+      accepts call {nonce = widest, gasLimit = widest, r = widest, s = widest}
+      accepts creation {nonce = widest, gasLimit = widest}
+      accepts typedEthereum {gasPrice = widest, value = widest, maxPriorityFeePerGas = widest}
+
+    it "rejects one that is wider or negative, on every kind of transaction" $ do
+      forM_ [tooWide, 10 ^ (1000 :: Int), -1] $ \n -> do
+        rejects call {nonce = n} IntegerOutOfRange
+        rejects call {gasLimit = n} IntegerOutOfRange
+        rejects call {r = n} IntegerOutOfRange
+        rejects creation {s = n} IntegerOutOfRange
+        rejects legacyEthereum {gasPrice = n} IntegerOutOfRange
+        rejects legacyEthereum {value = n} IntegerOutOfRange
+        rejects typedEthereum {maxPriorityFeePerGas = n} IntegerOutOfRange
+
   describe "contract creation" $ do
     it "admits an identifier as the contract name" $
       forM_ ["Example", "Proxy", "_A", "Token2"] $ \name -> accepts (creationOf name [])

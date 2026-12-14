@@ -73,6 +73,7 @@ import Data.Word
 import GHC.Generics (Generic)
 import Numeric
 import Numeric.Natural (Natural)
+import Text.Read (readMaybe)
 import SolidVM.Model.CodeCollection (CodeCollection)
 import qualified SolidVM.Model.CodeCollection as CC
 import SolidVM.Model.SolidString
@@ -353,7 +354,7 @@ coerceFromInt ct cc (SEnumVal tipe _ _) n' =
     let n = fromIntegral n'
     -- Look up enum in contract first, then fall back to file-level enums
     enumDef <- fmap fst $ M.lookup tipe (CC._enums ct) <|> M.lookup tipe (cc ^. CC.flEnums)
-    when (n >= length enumDef) $ fail "enum val out of range"
+    when (n < 0 || n >= length enumDef) $ fail "enum val out of range"
     return $ SEnumVal tipe (enumDef !! n) $ fromIntegral n'
 coerceFromInt _ _ SNULL n = SInteger n
 coerceFromInt _ _ SReference{} n = SInteger n
@@ -367,7 +368,7 @@ coerceType ct cc xt = \case
   SString s -> case xt of
     SVMType.String {} -> SString s
     SVMType.Bytes {} -> SString s
-    SVMType.Decimal {} -> SDecimal (read s :: Decimal)
+    SVMType.Decimal {} -> maybe (throw (TypeError "string literal is not a decimal" s)) SDecimal (readMaybe s)
     _ -> throw (TypeError "string literal must be string or bytes" $ show xt ++ ": " ++ s)
   v -> v
 

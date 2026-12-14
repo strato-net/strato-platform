@@ -6,7 +6,6 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { useUser } from '@/context/UserContext';
 import Vaults from './Vaults';
-import BadDebtView from '../../BadDebtView';
 import LiquidationsView from '../../LiquidationsView';
 import { useCDP } from '@/context/CDPContext';
 import { useUserTokens } from '@/context/UserTokensContext';
@@ -15,7 +14,7 @@ import { useRewardsUserInfo } from '@/hooks/useRewardsUserInfo';
 const CDP = () => {
   const navigate = useNavigate();
   const { userName } = useUser();
-  const [activeTab, setActiveTab] = useState<'vaults' | 'bad-debt' | 'liquidations'>('vaults');
+  const [activeTab, setActiveTab] = useState<'vaults' | 'liquidations'>('vaults');
   const [refreshKey, setRefreshKey] = useState(0);
   const { refreshVaults } = useCDP();
   const { fetchTokens } = useUserTokens();
@@ -75,9 +74,8 @@ const CDP = () => {
       {/* Navigation Tabs and Main Content */}
       <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as typeof activeTab)}>
         <div className="border-b border-border px-6">
-          <TabsList className="grid w-full grid-cols-3">
+          <TabsList className="grid w-full grid-cols-2">
             <TabsTrigger value="vaults">Vaults</TabsTrigger>
-            <TabsTrigger value="bad-debt">Bad Debt</TabsTrigger>
             <TabsTrigger value="liquidations">Liquidations</TabsTrigger>
           </TabsList>
         </div>
@@ -89,10 +87,6 @@ const CDP = () => {
               onMintSuccess={handleMintSuccess}
               onVaultActionSuccess={handleVaultActionSuccess}
             />
-          </TabsContent>
-
-          <TabsContent value="bad-debt" className="mt-0">
-            <BadDebtView />
           </TabsContent>
 
           <TabsContent value="liquidations" className="mt-0">

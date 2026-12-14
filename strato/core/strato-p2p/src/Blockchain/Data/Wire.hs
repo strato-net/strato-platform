@@ -31,6 +31,7 @@ import Data.List
 import Data.Word
 import qualified Text.Colors as CL
 import Text.Format
+import Text.ShortDescription
 import Text.Tools
 
 data Capability
@@ -272,6 +273,11 @@ instance Format Message where
     CL.blue "MPNodes\n" ++ "received MP nodes: " ++ (intercalate "\n" (format <$> mpNodes))
 
 --format x = error $ "missing value in format for Wire Message: " ++ show x
+
+instance ShortDescription Message where
+  shortDescription (Transactions txs) =
+    "Transactions (" ++ show (length txs) ++ "): " ++ shortDescription (take 5 txs)
+  shortDescription msg = shorten 300 (format msg)
 
 -- Convert RLPObject and message code into corresponding Message
 obj2WireMessage :: Word8 -> RLPObject -> Message

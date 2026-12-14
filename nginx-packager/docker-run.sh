@@ -135,11 +135,14 @@ fi
 if [[ -n "${VAULT_PORT}" ]]; then
   VAULT_PORT=":${VAULT_PORT}"
 fi
+VAULT_SSL_VERIFY=on
 # In --localAuth mode vaultUrl points back at this nginx (its /vault/ location),
 # so loop back over 127.0.0.1: the resolver cannot look up the node's public
 # host name when it is only known from /etc/hosts.
 if [[ "${OAUTH_DISCOVERY_URL:-}" == *"local-auth"* ]]; then
   VAULT_HOSTNAME=127.0.0.1
+  # The node's certificate does not name 127.0.0.1
+  VAULT_SSL_VERIFY=off
 fi
 
 # If container is running for the first time - generate config:
@@ -294,6 +297,7 @@ if [ ! -f /usr/local/openresty/nginx/conf/nginx.conf ]; then
   sed -i "s|__VAULT_HOSTNAME__|$VAULT_HOSTNAME|g" /tmp/nginx.conf
   sed -i "s|__VAULT_PORT__|$VAULT_PORT|g" /tmp/nginx.conf
   sed -i "s|__VAULT_PATH__|$VAULT_PATH|g" /tmp/nginx.conf
+  sed -i "s|__VAULT_SSL_VERIFY__|$VAULT_SSL_VERIFY|g" /tmp/nginx.conf
   sed -i "s|__INTERNAL_VAULT_URL__|$INTERNAL_VAULT_URL|g" /tmp/nginx.conf
   sed -i "s|__HTTP_PORT__|$HTTP_PORT|g" /tmp/nginx.conf
   sed -i "s|__RPC_PORT__|$RPC_PORT|g" /tmp/nginx.conf
@@ -341,13 +345,9 @@ if [ ! -f /usr/local/openresty/nginx/conf/nginx.conf ]; then
   sed -i 's*<OAUTH_DISCOVERY_URL_PLACEHOLDER>*'"$OAUTH_DISCOVERY_URL"'*g' /tmp/vault-openid.lua
 
   if [ "$ssl" = true ] ; then
-    sed -i 's/<IS_SSL_PLACEHOLDER_YES_NO>/yes/g' /tmp/openid.lua
     sed -i "s/<REDIRECT_URI_SCHEME_PLACEHOLDER_HTTP_HTTPS>/${PUBLIC_SCHEME:-https}/g" /tmp/openid.lua
-    sed -i 's/<IS_SSL_PLACEHOLDER_YES_NO>/yes/g' /tmp/vault-openid.lua
   else
-    sed -i 's/<IS_SSL_PLACEHOLDER_YES_NO>/no/g' /tmp/openid.lua
     sed -i "s/<REDIRECT_URI_SCHEME_PLACEHOLDER_HTTP_HTTPS>/${PUBLIC_SCHEME:-http}/g" /tmp/openid.lua
-    sed -i 's/<IS_SSL_PLACEHOLDER_YES_NO>/no/g' /tmp/vault-openid.lua
   fi
 
   ########

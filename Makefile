@@ -215,7 +215,7 @@ bridge:
 bridge-nginx:
 	@if $(call image_missing,$(REPO_AWS_ECR_URL)bridge-nginx:$(VERSION)-$(HASH_BRIDGE_NGINX)); then \
 		echo "Building bridge-nginx ($(VERSION)-$(HASH_BRIDGE_NGINX))..."; \
-		docker build --add-host=openresty.org:3.125.51.27 -t $(REPO_AWS_ECR_URL)bridge-nginx:$(VERSION)-$(HASH_BRIDGE_NGINX) ./app/services/bridge/nginx; \
+		docker build -t $(REPO_AWS_ECR_URL)bridge-nginx:$(VERSION)-$(HASH_BRIDGE_NGINX) ./app/services/bridge/nginx; \
 	else \
 		echo "bridge-nginx up to date"; \
 	fi
@@ -333,7 +333,7 @@ bridge-force:
 
 bridge-nginx-force:
 	@echo Now building bridge-nginx...
-	docker build --add-host=openresty.org:3.125.51.27 -t ${REPO_AWS_ECR_URL}bridge-nginx:${VERSION}-${HASH_BRIDGE_NGINX} ./app/services/bridge/nginx
+	docker build -t ${REPO_AWS_ECR_URL}bridge-nginx:${VERSION}-${HASH_BRIDGE_NGINX} ./app/services/bridge/nginx
 
 bridge-eab-force:
 	@echo Now building bridge-eab...

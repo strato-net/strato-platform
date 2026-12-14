@@ -333,10 +333,12 @@ contract DepositRouter is
             address targetStratoToken = targetStratoTokens[i];
             if (targetStratoToken == address(0)) revert InvalidAddress();
             TokenConfig storage c = tokenConfig[t];
-            c.min = m;
-            c.isPermitted = p;
+            if (p) {
+                c.min = m;
+                c.isPermitted = true;
+                emit TokenConfigUpdated(t, m, true);
+            }
             routePermitted[t][targetStratoToken] = p;
-            emit TokenConfigUpdated(t, m, p);
             emit RoutePermittedUpdated(t, targetStratoToken, p);
             unchecked {
                 ++i;
@@ -376,7 +378,7 @@ contract DepositRouter is
     }
 
     function version() external pure virtual returns (string memory) {
-        return "3.0.0";
+        return "3.0.1";
     }
 
     function _authorizeUpgrade(

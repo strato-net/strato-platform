@@ -23,6 +23,7 @@ import {
   buildNativeMintRequest,
   executeNativeMint,
   getExistingNativeMintTxHash,
+  getNativeMintOnChainState,
   getNativeMintProposalExecution,
   proposeNativeMint,
 } from "./nativeMintService";
@@ -146,6 +147,36 @@ const syncManualNativeMintProposal = async (
   }
 
   if (result.status === "rejected") {
+    const sourceChainId = await getStratoNetworkId();
+    const request = await getNativeMintRequest(withdrawal, sourceChainId);
+    const mintState = await getNativeMintOnChainState(request);
+    if (mintState.processed) {
+      const existingTxHash = await getExistingNativeMintTxHash(request);
+      if (existingTxHash) {
+        await execute({
+          contractName: "StratoNativeBridge",
+          contractAddress: config.nativeBridge.address!,
+          method: "finalizeWithdrawal",
+          args: {
+            id: Number(withdrawal.withdrawalId),
+            externalTxHash: existingTxHash,
+            nativeMintProposalHash: proposalReference,
+          },
+        });
+        announcedManualNativeWithdrawals.delete(withdrawal.withdrawalId);
+      } else {
+        logError("BridgeService", new Error(`Native mint ${mintState.mintId} already processed on L1; refusing auto-abort`), {
+          operation: "syncManualNativeMintProposal",
+          withdrawalId: withdrawal.withdrawalId,
+        });
+      }
+      return true;
+    }
+    if (!mintState.cancelled && !mintState.expired) {
+      logInfo("BridgeService", `Holding native withdrawal ${withdrawal.withdrawalId} in PENDING_REVIEW: attestation ${mintState.mintId} is still valid on L1 (cancelMint or wait for expiry before aborting)`);
+      return true;
+    }
+
     await execute({
       contractName: "StratoNativeBridge",
       contractAddress: config.nativeBridge.address!,
@@ -241,7 +272,6 @@ export const recordNativeDepositBatch = async (
 export const confirmDepositBatch = async (deposits: NonEmptyArray<ConfirmDepositArgs>) => {
   const externalChainIds = deposits.map((deposit) => deposit.externalChainId);
   const externalTxHashes = deposits.map((deposit) => deposit.externalTxHash);
-  const stratoRecipients = deposits.map((deposit) => deposit.stratoRecipient);
 
   try {
     await executeGoverned({
@@ -259,7 +289,7 @@ export const confirmDepositBatch = async (deposits: NonEmptyArray<ConfirmDeposit
       `Successfully confirmed ${deposits.length} deposits`,
     );
 
-    await mintVouchersForDeposits(stratoRecipients);
+    await mintVouchersForDeposits(deposits);
   } catch (error) {
     const errorMessage = (error as Error).message;
     
@@ -285,7 +315,6 @@ export const confirmNativeDepositBatch = async (
   }
 
   const depositIds = deposits.map((deposit) => deposit.depositId);
-  const stratoRecipients = deposits.map((deposit) => deposit.stratoRecipient);
 
   try {
     await execute(
@@ -306,7 +335,7 @@ export const confirmNativeDepositBatch = async (
       `Successfully confirmed ${deposits.length} native deposits`,
     );
 
-    await mintVouchersForDeposits(stratoRecipients);
+    await mintVouchersForDeposits(deposits);
   } catch (error) {
     const errorMessage = (error as Error).message;
 

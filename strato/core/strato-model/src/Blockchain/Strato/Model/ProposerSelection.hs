@@ -41,12 +41,13 @@ heliumProportionalSelectionBlock :: Integer
 heliumProportionalSelectionBlock = 1200000
 
 -- | Forktest, the rehearsal network, also has blocks sealed under the first
--- rule, so it switches at a height too. A placeholder just past its idle tip
--- (block 1196 on 16 November 2026): the network only makes blocks when driven,
--- so it reaches the height when a rehearsal takes it there. Shared with
+-- rule, so it switches at a height too: its flag day with the other forks
+-- (forktestForkBlock in Blockchain.Forks), past its idle tip (block 1196 on 16
+-- November 2026). The network only makes blocks when driven, so it reaches the
+-- height when a rehearsal takes it there. Shared with
 -- forktestConsensusFromStateForkBlock in Blockchain.Forks (vm-tools).
 forktestProportionalSelectionBlock :: Integer
-forktestProportionalSelectionBlock = 1500
+forktestProportionalSelectionBlock = 10000
 
 -- | Is the proportional pick ('weightedPoint') in force for a block?
 --

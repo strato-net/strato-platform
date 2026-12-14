@@ -2,7 +2,7 @@ import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { ArrowRight, X } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { useTheme } from "next-themes";
-import { SPONSORED_TXNS_PER_BRIDGE_IN } from "@/lib/firstTimeUser";
+import { MIN_BRIDGE_IN_USD, SPONSORED_TXNS_PER_BRIDGE_IN } from "@/lib/firstTimeUser";
 import STRATOLOGO from "@/assets/strato.png";
 import STRATOLOGODARK from "@/assets/strato-dark.png";
 import STRATOMARK from "@/assets/icon.png";
@@ -26,8 +26,8 @@ const STEPS: Array<{ title: string; detail: string; route?: string }> = [
     route: FUND_ROUTE,
   },
   {
-    title: `Get ${SPONSORED_TXNS_PER_BRIDGE_IN} gas sponsored transactions`,
-    detail: "Added to your account automatically when your deposit arrives.",
+    title: `Get up to ${SPONSORED_TXNS_PER_BRIDGE_IN} gas sponsored transactions`,
+    detail: `Added to your account automatically when you deposit a minimum of ${MIN_BRIDGE_IN_USD} usdst of asset value or more.`,
   },
   {
     title: "Make your first trade",
@@ -111,8 +111,8 @@ const FirstTimeUserDialog = ({ open, onDismiss, onCta }: FirstTimeUserDialogProp
               </h2>
 
               <p className="mt-5 max-w-[34rem] text-lg text-muted-foreground">
-                Every bridge in adds {SPONSORED_TXNS_PER_BRIDGE_IN} gas sponsored transactions to
-                your account, so you can start trading without buying STRATO for fees.
+                Bridge in ${MIN_BRIDGE_IN_USD} or more and we top you up to {SPONSORED_TXNS_PER_BRIDGE_IN} gas
+                sponsored transactions, so you can start trading without buying STRATO for fees.
               </p>
 
               {/* Steps. Bridge in and trade are clickable rows; the sponsored
@@ -237,10 +237,10 @@ const FirstTimeUserDialog = ({ open, onDismiss, onCta }: FirstTimeUserDialogProp
 
               <div className="absolute left-[7%] top-[9%] -rotate-6 rounded-2xl bg-white px-4 py-3 shadow-2xl sm:px-6 sm:py-4">
                 <div className="text-[10px] font-bold tracking-[0.18em] text-gray-500">
-                  GAS SPONSORED
+                  GAS SPONSORED TOP UP
                 </div>
                 <div className="mt-1 text-2xl font-extrabold tracking-tight text-strato-blue sm:text-3xl">
-                  <span className="text-strato-lightblue">+{SPONSORED_TXNS_PER_BRIDGE_IN}</span> TXNS
+                  <span className="text-strato-lightblue">{SPONSORED_TXNS_PER_BRIDGE_IN}</span> TXNS
                 </div>
               </div>
             </div>

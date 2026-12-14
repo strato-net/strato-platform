@@ -23,10 +23,11 @@ local function is_blocked(method)
   return false
 end
 
-local function reject()
-  ngx.status = 403
+local function reject(status, code, message)
+  ngx.status = status or 403
   ngx.header.content_type = "application/json"
-  ngx.say('{"jsonrpc":"2.0","error":{"code":-32601,"message":"method not available on the public RPC endpoint"},"id":null}')
+  ngx.say('{"jsonrpc":"2.0","error":{"code":', code or -32601, ',"message":"',
+    message or "method not available on the public RPC endpoint", '"},"id":null}')
   return ngx.exit(ngx.HTTP_OK)
 end
 
@@ -44,15 +45,60 @@ if not body then
   end
 end
 
--- If we still can't read/parse the body, let the upstream return a proper
--- JSON-RPC parse error rather than guessing.
+-- No body to inspect: let the upstream answer.
 if not body then
   return
 end
 
+-- A body this guard cannot parse is refused, not passed on: the upstream
+-- parser accepts JSON that cjson does not (nesting deeper than 1000 levels),
+-- which would carry a blocked method past the check.
 local parsed = cjson.decode(body)
 if parsed == nil then
-  return
+  return reject(400, -32700, "Parse error")
+end
+-- Valid JSON that is neither a call nor a batch (null, a number, a string)
+if type(parsed) ~= "table" then
+  return reject(400, -32600, "Invalid Request")
+end
+
+-- cjson keeps the last value of a repeated key and the upstream parser the
+-- first, so a repeated "method" would hide a blocked method from the check
+-- below. A body with a repeated key, at any depth, is refused: it has more
+-- keys (one per colon outside its strings) than the parsed tree.
+local function count_colons(text)
+  local count, in_string, i = 0, false, 1
+  while i <= #text do
+    local char = text:byte(i)
+    if in_string then
+      if char == 92 then -- a backslash: the next character is escaped
+        i = i + 1
+      elseif char == 34 then
+        in_string = false
+      end
+    elseif char == 34 then -- a double quote
+      in_string = true
+    elseif char == 58 then -- a colon
+      count = count + 1
+    end
+    i = i + 1
+  end
+  return count
+end
+local function count_keys(value)
+  local count = 0
+  for key, item in pairs(value) do
+    if type(key) == "string" then
+      count = count + 1
+    end
+    if type(item) == "table" then
+      count = count + count_keys(item)
+    end
+  end
+  return count
+end
+if count_colons(body) ~= count_keys(parsed) then
+  return reject(400, -32600, "Invalid Request")
 end
 
 if parsed[1] ~= nil then

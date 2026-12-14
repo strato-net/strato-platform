@@ -34,12 +34,6 @@ contract Describe_BadDebt_Basic {
         uint totalScaledDebt;   // sum of normalized principal (scaledDebt) across vaults
     }
 
-    struct JuniorNote {
-        address owner;
-        uint256 capUSDST;     // remaining cap in wei (decreases on claims)
-        uint256 entryIndex;   // earning baseline (resets on claims)
-    }
-
     constructor() {
     }
 
@@ -275,91 +269,20 @@ contract Describe_BadDebt_Basic {
         // log("📊 Expected bad debt: ~14,000 USDST ($15,000 debt - $1,000 collateral)");
     }
 
-    function it_ak_can_test_junior_notes_system() public {
+    function it_ak_can_cover_bad_debt() public {
         CDPEngine engine = m.cdpEngine();
-        CDPReserve reserve = m.cdpReserve();
 
-        // Part 1: Configure junior premium (10% as in testJuniorNotes.js)
-        // log("🔧 Setting junior premium to 10%...");
-        m.adminRegistry().castVoteOnIssue(address(engine), "setJuniorPremium", 1000); // 10% in basis points
+        uint bad = engine.badDebtUSDST(ETHST);
+        require(bad > 2000e18, "Liquidation should have realized bad debt");
 
-        // Part 2: Open junior notes from multiple users
-        // log("📝 Opening junior notes...");
+        m.adminRegistry().castVoteOnIssue(USDST, "mint", address(user3), 2000e18);
+        uint supplyBefore = IERC20(USDST).totalSupply();
 
-        // Give users USDST for burning in junior notes (mint directly)
-        // Match exact amounts from testJuniorNotes.js constants
-        m.adminRegistry().castVoteOnIssue(USDST, "mint", address(user2), 5000e18); // 5,000 USDST to user2 (TRANSFER_TO_ACC2)
-        m.adminRegistry().castVoteOnIssue(USDST, "mint", address(user3), 2000e18); // 2,000 USDST to user3 (TRANSFER_TO_ACC3)
+        user3.do(address(engine), "coverBadDebt", ETHST, 2000e18);
 
-        // User1 opens note: 2,000 USDST burn → ~2,200 USDST cap (with 10% premium)
-        user1.do(USDST, "approve", address(engine), 10000e18); // 10,000 USDST approval (APPROVAL_AMOUNT)
-        user1.do(address(engine), "openJuniorNote", ETHST, 2000e18); // ACC1_BURN
-        // log("✅ User1 opened junior note: 2,000 USDST → ~2,200 USDST cap");
-
-        // User2 opens note: 1,500 USDST burn → ~1,650 USDST cap
-        user2.do(USDST, "approve", address(engine), 10000e18); // 10,000 USDST approval (APPROVAL_AMOUNT)
-        user2.do(address(engine), "openJuniorNote", ETHST, 1500e18); // ACC2_BURN
-        // log("✅ User2 opened junior note: 1,500 USDST → ~1,650 USDST cap");
-
-        // User3 opens note: 500 USDST burn → ~550 USDST cap
-        user3.do(USDST, "approve", address(engine), 10000e18); // 10,000 USDST approval (APPROVAL_AMOUNT)
-        user3.do(address(engine), "openJuniorNote", ETHST, 500e18); // ACC3_BURN
-        // log("✅ User3 opened junior note: 500 USDST → ~550 USDST cap");
-
-        // log("📊 Total notes outstanding: ~4,400 USDST cap from 4,000 USDST burned");
-
-        // Part 3: Simulate reserve inflows (as in testJuniorNotes.js)
-        // log("💰 Testing reserve inflows & pro-rata recovery...");
-
-        // Inflow #1: 1,000 USDST to reserve
-        m.adminRegistry().castVoteOnIssue(USDST, "mint", address(this), 1000e18);
-        IERC20(USDST).transfer(address(reserve), 1000e18);
-        // log("🌊 Inflow #1: Sent 1,000 USDST to reserve");
-
-        // Claims after inflow #1
-        user1.do(address(engine), "claimJunior");
-        user2.do(address(engine), "claimJunior");
-        user3.do(address(engine), "claimJunior");
-        // log("💸 All users claimed after inflow #1");
-
-        // Inflow #2: 700 USDST to reserve
-        m.adminRegistry().castVoteOnIssue(USDST, "mint", address(this), 700e18);
-        IERC20(USDST).transfer(address(reserve), 700e18);
-        // log("🌊 Inflow #2: Sent 700 USDST to reserve");
-
-        // Only user3 claims (others accumulate)
-        user3.do(address(engine), "claimJunior");
-        // log("💸 Only User3 claimed after inflow #2");
-
-        // Inflow #3: User2 top-up + 2,000 USDST to reserve
-        user2.do(USDST, "approve", address(engine), 1000e18);
-        user2.do(address(engine), "openJuniorNote", ETHST, 1000e18); // Top-up
-        // log("📝 User2 topped up with 1,000 USDST");
-
-        m.adminRegistry().castVoteOnIssue(USDST, "mint", address(this), 2000e18);
-        IERC20(USDST).transfer(address(reserve), 2000e18);
-        // log("🌊 Inflow #3: Sent 2,000 USDST to reserve");
-
-        // All users claim
-        user1.do(address(engine), "claimJunior");
-        user2.do(address(engine), "claimJunior");
-        user3.do(address(engine), "claimJunior");
-        // log("💸 All users claimed after inflow #3");
-
-        // Inflow #4: Final flush 300 USDST
-        m.adminRegistry().castVoteOnIssue(USDST, "mint", address(this), 300e18);
-        IERC20(USDST).transfer(address(reserve), 300e18);
-        // log("🌊 Inflow #4: Final flush 300 USDST");
-
-        // Final claims
-        user1.do(address(engine), "claimJunior");
-        user2.do(address(engine), "claimJunior");
-        user3.do(address(engine), "claimJunior");
-        // log("💸 Final claims completed");
-
-        // log("✅ Junior notes system tested successfully");
-        // log("📊 Total inflows: 4,000 USDST (1,000 + 700 + 2,000 + 300)");
-        // log("🎯 Pro-rata distribution and indexing tested across multiple users");
+        require(engine.badDebtUSDST(ETHST) == bad - 2000e18, "Bad debt should drop by the amount covered");
+        require(IERC20(USDST).balanceOf(address(user3)) == 0, "Coverer's USDST should be burned");
+        require(IERC20(USDST).totalSupply() == supplyBefore - 2000e18, "Covered USDST should leave supply");
     }
 
     // ========================================
@@ -395,10 +318,11 @@ contract Describe_BadDebt_Basic {
     function it_bb_can_handle_bad_debt_recovery_edge_cases() public {
         CDPEngine engine = m.cdpEngine();
 
-        // Test junior notes with minimal amounts
+        // Cover bad debt with minimal amounts
+        uint bad = engine.badDebtUSDST(ETHST);
         m.adminRegistry().castVoteOnIssue(USDST, "mint", address(user1), 1e18);
-        user1.do(USDST, "approve", address(engine), 1e18);
-        user1.do(address(engine), "openJuniorNote", ETHST, 1e18);
+        user1.do(address(engine), "coverBadDebt", ETHST, 1e18);
+        require(engine.badDebtUSDST(ETHST) == bad - 1e18, "Bad debt should drop by the amount covered");
 
         // log("✅ Bad debt recovery edge case with minimal amounts handled correctly");
     }
@@ -406,16 +330,33 @@ contract Describe_BadDebt_Basic {
     function it_bc_can_handle_bad_debt_max_values() public {
         CDPEngine engine = m.cdpEngine();
 
-        // Test bad debt creation with large amounts
+        // Covering more than remains burns only what remains
         uint maxAmount = 1000000e18; // 1 million USDST
         m.adminRegistry().castVoteOnIssue(USDST, "mint", address(user1), maxAmount);
-        user1.do(USDST, "approve", address(engine), maxAmount);
+        uint bad = engine.badDebtUSDST(ETHST);
+        uint balanceBefore = IERC20(USDST).balanceOf(address(user1));
 
-        try user1.do(address(engine), "openJuniorNote", ETHST, maxAmount) {
-            // log("✅ Large junior note amount handled correctly");
-        } catch {
-            // log("⚠️  Large junior note amount rejected (may be intended)");
-        }
+        user1.do(address(engine), "coverBadDebt", ETHST, maxAmount);
+
+        require(engine.badDebtUSDST(ETHST) == 0, "Bad debt should be fully covered");
+        require(IERC20(USDST).balanceOf(address(user1)) == balanceBefore - bad, "Only the remaining bad debt should be burned");
+    }
+
+    function it_bd_rejects_cover_without_bad_debt() public {
+        CDPEngine engine = m.cdpEngine();
+        require(engine.badDebtUSDST(ETHST) == 0, "Bad debt should already be covered");
+
+        bool reverted = false;
+        try user1.do(address(engine), "coverBadDebt", ETHST, 1e18) {
+            revert("expected revert with no bad debt");
+        } catch { reverted = true; }
+        require(reverted, "Cover should revert with no bad debt");
+
+        reverted = false;
+        try user1.do(address(engine), "coverBadDebt", address(0xDeaDbeef), 1e18) {
+            revert("expected revert on unsupported asset");
+        } catch { reverted = true; }
+        require(reverted, "Cover should revert on an unsupported asset");
     }
 
     function it_be_can_handle_bad_debt_precision() public {
@@ -510,10 +451,6 @@ contract Describe_BadDebt_Basic {
         uint badDebt = engine.badDebtUSDST(ETHST);
         require(badDebt >= 0, "Bad debt should be non-negative");
 
-        // Test junior note validation
-        (address a, uint capUSDST, uint b) = engine.juniorNotes(address(user1));
-        require(capUSDST >= 0, "Junior note cap should be non-negative");
-
         // log("✅ Bad debt validation handled correctly");
     }
 
@@ -524,17 +461,14 @@ contract Describe_BadDebt_Basic {
         // Final bad debt state verification
         uint finalBadDebt = engine.badDebtUSDST(ETHST);
         uint finalReserveBalance = IERC20(USDST).balanceOf(address(reserve));
-        uint finalJuniorIndex = engine.juniorIndex();
 
         // log("📊 Final Bad Debt Test State:");
         // log("   Bad Debt: " + string(finalBadDebt / 1e18) + " USDST");
         // log("   Reserve Balance: " + string(finalReserveBalance / 1e18) + " USDST");
-        // log("   Junior Index: " + string(finalJuniorIndex));
 
         // Verify bad debt system is in consistent state
         require(finalBadDebt >= 0, "Final bad debt should be non-negative");
         require(finalReserveBalance >= 0, "Final reserve balance should be non-negative");
-        require(finalJuniorIndex >= 0, "Final junior index should be non-negative");
 
         // log("✅ Bad debt test cleanup and verification completed");
     }
@@ -543,8 +477,7 @@ contract Describe_BadDebt_Basic {
         // log("🎯 CDP BAD DEBT TEST SUITE COMPLETED");
         // log("📋 Bad Debt Specific Test Coverage:");
         // log("   ✅ Bad Debt Creation (undercollateralized liquidation)");
-        // log("   ✅ Junior Notes System (bad debt recovery mechanism)");
-        // log("   ✅ Pro-Rata Distribution (fair recovery allocation)");
+        // log("   ✅ Cover Bad Debt (burn USDST against bad debt)");
         // log("   ✅ Bad Debt Edge Cases (minimal amounts, max values)");
         // log("   ✅ Bad Debt Security (malicious prevention)");
         // log("   ✅ Bad Debt Precision (calculation accuracy)");

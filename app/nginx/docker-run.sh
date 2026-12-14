@@ -112,10 +112,8 @@ if [ ! -f /usr/local/openresty/nginx/conf/nginx.conf ]; then
   # PUBLIC_SCHEME: the scheme browsers use to reach this nginx (https behind
   # CloudFront or a TLS-terminating load balancer); defaults follow ssl.
   if [ "$ssl" = true ] ; then
-    sed -i 's/<IS_SSL_PLACEHOLDER_YES_NO>/yes/g' /tmp/openid.lua
     sed -i "s/<REDIRECT_URI_SCHEME_PLACEHOLDER_HTTP_HTTPS>/${PUBLIC_SCHEME:-https}/g" /tmp/openid.lua
   else
-    sed -i 's/<IS_SSL_PLACEHOLDER_YES_NO>/no/g' /tmp/openid.lua
     sed -i "s/<REDIRECT_URI_SCHEME_PLACEHOLDER_HTTP_HTTPS>/${PUBLIC_SCHEME:-http}/g" /tmp/openid.lua
   fi
 

@@ -152,6 +152,10 @@ export const checkSafeTxStatus = async (
       logInfo("SafeService", `Safe transaction status: executed`, { safeTxHash });
       return "executed";
     }
+    if (tx.isExecuted && tx.isSuccessful === false) {
+      logInfo("SafeService", `Safe transaction status: rejected (executed on-chain and reverted)`, { safeTxHash });
+      return "rejected";
+    }
 
     const safeAddress = (tx as any).safe || config.safe.address!;
     const allTxs = await retry(

@@ -17,7 +17,7 @@ end
 
 local verify_opts = {
   discovery = discovery,
-  ssl_verify = "<IS_SSL_PLACEHOLDER_YES_NO>",
+  ssl_verify = "yes",
   accept_none_alg = false,
   accept_unsupported_alg = false
 }
