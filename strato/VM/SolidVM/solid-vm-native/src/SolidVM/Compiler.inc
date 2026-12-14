@@ -1518,6 +1518,7 @@ compileCall sc callee args = case callee of
     fromMaybe (unknown ("builtin abi." <> member)) (lookupBuiltinCall sc True ("abi." <> member) args)
   S.MemberAccess _ target "derive" -> deriveCall target
   S.Variable _ "derive" -> deriveCall (S.Variable (S.extractExpression callee) "this")
+  S.Variable _ "bytes" | [s, enc] <- args -> CE TBytes <$> (functionBinary (EMIT_BEGIN (\v e -> MeteredCasts.bytes (T.unpack v, T.unpack e)) EMIT_END) <$> compileAs sc TStr s <*> compileAs sc TStr enc)
   S.Variable _ n | Just k <- castTarget n -> cast k
   S.Variable _ n | Just call <- lookupBuiltinCall sc False n args -> call
   S.Variable _ n | Just names <- lookupEnum c n -> case args of
@@ -1686,6 +1687,7 @@ compileCall sc callee args = case callee of
       | otherwise = Nothing
 
     cast :: T.Text -> C (CE ls)
+    cast "int" | [s, base] <- args = CE TInt <$> (functionBinary (EMIT_BEGIN Builtins.parseInteger EMIT_END) <$> compileAs sc TStr s <*> compileAs sc TInt base)
     cast "uint" = do
       value <- cast "int"
       case value of
@@ -1724,6 +1726,8 @@ compileCall sc callee args = case callee of
           ("bytes", TInt) -> pure $ CE TBytes (functionUnary (typedUnary t TBytes (EMIT_BEGIN MeteredCasts.bytes32 EMIT_END)) raw)
           ("bytes", TStr) -> pure $ CE TBytes (functionUnary (typedUnary t TBytes (EMIT_BEGIN MeteredCasts.bytes EMIT_END)) raw)
           ("bytes", TBytes) -> pure $ CE TBytes (functionUnary (typedUnary t TBytes (EMIT_BEGIN MeteredCasts.bytes EMIT_END)) raw)
+          ("bytes", TAddr) -> pure $ CE TBytes (functionUnary (typedUnary t TBytes (EMIT_BEGIN MeteredCasts.bytes EMIT_END)) raw)
+          ("bool", TStr) -> pure $ CE TBool (functionUnary (typedUnary t TBool (EMIT_BEGIN (MeteredCasts.bool . T.unpack) EMIT_END)) raw)
           ("bool", TBool) -> pure $ CE TBool (functionUnary (typedUnary t TBool (EMIT_BEGIN MeteredCasts.bool EMIT_END)) raw)
           ("int", TUInt) -> pure $ CE TInt (functionUnary (typedUnary t TInt (EMIT_BEGIN (MeteredCasts.int . toInteger) EMIT_END)) raw)
           ("address", TUInt) -> pure $ CE TAddr (functionUnary (typedUnary t TAddr (EMIT_BEGIN (MeteredCasts.address . toInteger) EMIT_END)) raw)

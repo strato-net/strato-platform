@@ -14,6 +14,7 @@
         "ecrecover" -> Just recoverCall
         "addmod" -> Just (pure (SomeFunction (SigCons TInt (SigCons TInt (SigCons TInt (SigNil TInt)))) (EMIT_BEGIN Builtins.addmodValue EMIT_END)))
         "mulmod" -> Just (pure (SomeFunction (SigCons TInt (SigCons TInt (SigCons TInt (SigNil TInt)))) (EMIT_BEGIN Builtins.mulmodValue EMIT_END)))
+        "byte" -> Just (pure (SomeFunction (SigCons TInt (SigNil TInt)) (EMIT_BEGIN Metered.byte EMIT_END)))
         "string" -> Just stringCall
         "decimal" -> Just (conversion TDecimal decimalCast)
         "int" -> Just (conversion TInt integerCast)
