@@ -1519,7 +1519,7 @@ compileCall sc callee args = case callee of
   S.MemberAccess _ target "derive" -> deriveCall target
   S.Variable _ "derive" -> deriveCall (S.Variable (S.extractExpression callee) "this")
   S.Variable _ "bytes" | [s, enc] <- args -> CE TBytes <$> (functionBinary (EMIT_BEGIN (\v e -> MeteredCasts.bytes (T.unpack v, T.unpack e)) EMIT_END) <$> compileAs sc TStr s <*> compileAs sc TStr enc)
-  S.Variable _ n | Just k <- castTarget n -> cast k
+  S.Variable _ n | Just action <- builtinCast n -> action
   S.Variable _ n | Just call <- lookupBuiltinCall sc False n args -> call
   S.Variable _ n | Just names <- lookupEnum c n -> case args of
     [x] -> do f <- compileAs sc TInt x
@@ -1677,14 +1677,14 @@ compileCall sc callee args = case callee of
                      EMIT_END)
       _ -> typeErr (nm <> " takes one or two arguments")
 
-    castTarget :: T.Text -> Maybe T.Text
-    castTarget "payable" = Just "address"
-    castTarget "byte" = Nothing
-    castTarget n = case Types.builtin n of
-      Just (Ty.Int (Just False) _) -> Just "uint"
-      Just Ty.Int{} -> Just "int"
-      Just Ty.Bytes{} -> Just "bytes"
-      Just _ -> Just n
+    builtinCast :: T.Text -> Maybe (C (CE ls))
+    builtinCast "payable" = Just (cast "address")
+    builtinCast "byte" = Nothing
+    builtinCast n = case Types.builtin n of
+      Just (Ty.Int (Just False) _) -> Just (cast "uint")
+      Just Ty.Int{} -> Just (cast "int")
+      Just (Ty.Bytes _ size) -> Just (castValue "bytes" (fromIntegral <$> size))
+      Just _ -> Just (cast n)
       Nothing -> Nothing
 
     cast :: T.Text -> C (CE ls)
@@ -1709,7 +1709,10 @@ compileCall sc callee args = case callee of
     cast k | k `elem` ["string", "decimal"] = do
       SomeTy t <- castTy k
       builtinCall t k
-    cast k = case args of
+    cast k = castValue k Nothing
+
+    castValue :: T.Text -> Maybe Int -> C (CE ls)
+    castValue k size = case args of
       [x] -> do
         CE t raw <- compileE sc x
         case (k, t) of
@@ -1724,7 +1727,12 @@ compileCall sc callee args = case callee of
           ("int", TEnum _ _) -> pure $ CE TInt (functionUnary (typedUnary t TInt (EMIT_BEGIN (MeteredCasts.int . enumNumber) EMIT_END)) raw)
           ("int", TAddr) -> pure $ CE TInt (functionUnary (typedUnary t TInt (EMIT_BEGIN MeteredCasts.int EMIT_END)) raw)
           ("int", TBytes) -> pure $ CE TInt (functionUnary (typedUnary t TInt (EMIT_BEGIN MeteredCasts.int EMIT_END)) raw)
-          ("bytes", TInt) -> pure $ CE TBytes (functionUnary (typedUnary t TBytes (EMIT_BEGIN MeteredCasts.bytes32 EMIT_END)) raw)
+          ("bytes", TInt) | Just n <- size -> pure $ CE TBytes (functionUnary (typedUnary t TBytes (EMIT_BEGIN (\v -> MeteredCasts.bytes (n :: Int, v)) EMIT_END)) raw)
+          ("bytes", TUInt) | Just n <- size -> pure $ CE TBytes (functionUnary (typedUnary t TBytes (EMIT_BEGIN (\v -> MeteredCasts.bytes (n :: Int, toInteger v)) EMIT_END)) raw)
+          ("bytes", TStr) | Just n <- size -> pure $ CE TBytes (functionUnary (typedUnary t TBytes (EMIT_BEGIN (\v -> MeteredCasts.bytes (Just (n :: Int), T.unpack v)) EMIT_END)) raw)
+          ("bytes", TBytes) | Just n <- size -> pure $ CE TBytes (functionUnary (typedUnary t TBytes (EMIT_BEGIN (\v -> MeteredCasts.bytes (Just (n :: Int), v)) EMIT_END)) raw)
+          ("bytes", TInt) -> pure $ CE TBytes (functionUnary (typedUnary t TBytes (EMIT_BEGIN MeteredCasts.bytes EMIT_END)) raw)
+          ("bytes", TUInt) -> pure $ CE TBytes (functionUnary (typedUnary t TBytes (EMIT_BEGIN (MeteredCasts.bytes . toInteger) EMIT_END)) raw)
           ("bytes", TStr) -> pure $ CE TBytes (functionUnary (typedUnary t TBytes (EMIT_BEGIN MeteredCasts.bytes EMIT_END)) raw)
           ("bytes", TBytes) -> pure $ CE TBytes (functionUnary (typedUnary t TBytes (EMIT_BEGIN MeteredCasts.bytes EMIT_END)) raw)
           ("bytes", TAddr) -> pure $ CE TBytes (functionUnary (typedUnary t TBytes (EMIT_BEGIN MeteredCasts.bytes EMIT_END)) raw)
@@ -1732,7 +1740,6 @@ compileCall sc callee args = case callee of
           ("bool", TBool) -> pure $ CE TBool (functionUnary (typedUnary t TBool (EMIT_BEGIN MeteredCasts.bool EMIT_END)) raw)
           ("int", TUInt) -> pure $ CE TInt (functionUnary (typedUnary t TInt (EMIT_BEGIN (MeteredCasts.int . toInteger) EMIT_END)) raw)
           ("address", TUInt) -> pure $ CE TAddr (functionUnary (typedUnary t TAddr (EMIT_BEGIN (MeteredCasts.address . toInteger) EMIT_END)) raw)
-          ("bytes", TUInt) -> pure $ CE TBytes (functionUnary (typedUnary t TBytes (EMIT_BEGIN (MeteredCasts.bytes32 . toInteger) EMIT_END)) raw)
           -- explicit conversion out of the dynamic world: checked once at runtime
           (_, TVariadic) -> do
             SomeTy target <- castTy k
