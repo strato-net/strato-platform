@@ -149,12 +149,15 @@ resolveImports ::
     Ord a,
     Default a
   ) =>
+  -- Resolve relative imports with resolvePath' rather than legacyResolvePath
+  -- (see parseRelativeImports).
+  Bool ->
   (Keccak256 -> m (CodeCollectionF a)) ->
   (T.Text -> T.Text -> Maybe (UnresolvedFileUnitsF a)) ->
   Map Text (UnresolvedFileUnitsF a) ->
   ExceptT (a, Text) m (CodeCollectionF a)
-resolveImports getCCFromHash getNamedSUnits m = do
-  m' <- fmap snd . foldrM (resolveFile getCCFromHash getNamedSUnits) (S.empty, Left <$> m) . map lit $ M.keys m
+resolveImports relative getCCFromHash getNamedSUnits m = do
+  m' <- fmap snd . foldrM (resolveFile relative getCCFromHash getNamedSUnits) (S.empty, Left <$> m) . map lit $ M.keys m
   m'' <- flip M.traverseWithKey m' $ \k v -> case v of
     Left _ -> throwE (def, "Failed to resolve imports for file: " <> k)
     Right r -> pure r
@@ -167,11 +170,12 @@ resolveFile ::
     Ord a,
     Default a
   ) =>
+  Bool ->
   (Keccak256 -> m (CodeCollectionF a)) ->
   (T.Text -> T.Text -> Maybe (UnresolvedFileUnitsF a)) ->
   ExpressionF a ->
   EndoM (ExceptT (a, Text) m) (S.Set Text, ImportMapF a)
-resolveFile getCCFromHash getNamedSUnits expr (seen, resolved) =
+resolveFile relative getCCFromHash getNamedSUnits expr (seen, resolved) =
   if tShowExpr expr `S.member` seen
     then pure (seen, resolved)
     else case expr of
@@ -196,13 +200,13 @@ resolveFile getCCFromHash getNamedSUnits expr (seen, resolved) =
                   Nothing -> throwE (x, "Could not resolve source units of imported file: " <> fileName)
                   Just l ->
                     let resolved' = M.insert fileName (Left l) resolved
-                        eResolved' = snd <$> foldrM (doResolve getCCFromHash getNamedSUnits fileName) (S.insert fileName seen, resolved') (l ^. ufuImports)
+                        eResolved' = snd <$> foldrM (doResolve relative getCCFromHash getNamedSUnits fileName) (S.insert fileName seen, resolved') (l ^. ufuImports)
                      in fmap (seen,) . flip fmap eResolved' . flip M.adjust fileName $ \case
                           Left u -> Right . FileUnits (u ^. ufuPragmas) $ M.singleton Nothing (u ^. ufuUnits)
                           Right r -> Right . FileUnits (r ^. fuPragmas) $ M.singleton Nothing (l ^. ufuUnits) <> (r ^. fuUnits)
               Just (Right _) -> pure (seen, resolved)
               Just (Left l) ->
-                let eResolved' = snd <$> foldrM (doResolve getCCFromHash getNamedSUnits fileName) (S.insert fileName seen, resolved) (l ^. ufuImports)
+                let eResolved' = snd <$> foldrM (doResolve relative getCCFromHash getNamedSUnits fileName) (S.insert fileName seen, resolved) (l ^. ufuImports)
                  in fmap (seen,) . flip fmap eResolved' . flip M.adjust fileName $ \case
                       Left u -> Right . FileUnits (u ^. ufuPragmas) $ M.singleton Nothing (u ^. ufuUnits)
                       Right r -> Right . FileUnits (r ^. fuPragmas) $ M.singleton Nothing (l ^. ufuUnits) <> (r ^. fuUnits)
@@ -239,21 +243,48 @@ doResolve ::
     Ord a,
     Default a
   ) =>
+  Bool ->
   (Keccak256 -> m (CodeCollectionF a)) ->
   (T.Text -> T.Text -> Maybe (UnresolvedFileUnitsF a)) ->
   Text ->
   FileImportF a ->
   EndoM (ExceptT (a, Text) m) (S.Set Text, ImportMapF a)
-doResolve f g fileName imp (seen, resolved) = case imp of
-  Simple path x -> resolveFile f g (p path) (seen, resolved) >>= \(_, r') -> (seen,) <$> updateResolved x fileName (tShowExpr $ p path) "" r'
-  Qualified path alias x -> resolveFile f g (p path) (seen, resolved) >>= \(_, r') -> (seen,) <$> updateResolved x fileName (tShowExpr $ p path) alias r'
-  Braced items path _ -> resolveFile f g (p path) (seen, resolved) >>= \(_, r') -> (seen,) <$> foldrM (updateSingleItem fileName . tShowExpr $ p path) r' items
+doResolve relative f g fileName imp (seen, resolved) = case imp of
+  Simple path x -> resolveFile relative f g (p path) (seen, resolved) >>= \(_, r') -> (seen,) <$> updateResolved x fileName (tShowExpr $ p path) "" r'
+  Qualified path alias x -> resolveFile relative f g (p path) (seen, resolved) >>= \(_, r') -> (seen,) <$> updateResolved x fileName (tShowExpr $ p path) alias r'
+  Braced items path _ -> resolveFile relative f g (p path) (seen, resolved) >>= \(_, r') -> (seen,) <$> foldrM (updateSingleItem fileName . tShowExpr $ p path) r' items
   where
-    p = resolvePath fileName resolved
+    p = resolvePath relative fileName resolved
 
-resolvePath :: Text -> ImportMapF a -> ExpressionF a -> ExpressionF a
-resolvePath fileName resolved (StringLiteral a path') = lit' a . existingKey resolved $ resolvePath' fileName (T.pack path')
-resolvePath _ _ expr = expr
+resolvePath :: Bool -> Text -> ImportMapF a -> ExpressionF a -> ExpressionF a
+resolvePath True fileName resolved (StringLiteral a path') = lit' a . existingKey resolved $ resolvePath' fileName (T.pack path')
+resolvePath False fileName _ expr = legacyResolvePath fileName expr
+resolvePath _ _ _ expr = expr
+
+-- | How the node resolves imports, kept exactly so that stored and replayed
+-- code compiles as it always has. An import whose @..@ climbs above the
+-- directory of the importing file's name falls back to the import text
+-- unchanged, and @..@ pops any component of that directory, @.@ and @..@
+-- included.
+legacyResolvePath :: Text -> ExpressionF a -> ExpressionF a
+legacyResolvePath fileName (StringLiteral a path') =
+  let path = T.pack path'
+      fileDir = case reverse $ T.splitOn "/" fileName of
+                  [] -> []
+                  (_:xs) -> xs
+      pathDir = T.splitOn "/" path
+   in maybe (StringLiteral a path') (lit' a) $ legacyResolvePath' fileDir pathDir
+legacyResolvePath _ expr = expr
+
+legacyResolvePath' :: [Text] -> [Text] -> Maybe Text
+legacyResolvePath' fileDir pathDir = case pathDir of
+  ("" : _) -> Just $ T.intercalate "/" pathDir -- root directory
+  (".." : pathRest) -> case fileDir of
+    [] -> Nothing
+    (_ : fileRest) -> legacyResolvePath' fileRest pathRest
+  ("." : pathRest) -> legacyResolvePath' fileDir pathRest
+  [] -> Nothing
+  pathRest -> Just . T.intercalate "/" $ reverse fileDir ++ pathRest
 
 -- | The key under which the file an import names is already loaded: the
 -- resolved path itself, or else the first key that names the same file

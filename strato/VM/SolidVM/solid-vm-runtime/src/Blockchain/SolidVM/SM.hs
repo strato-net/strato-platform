@@ -1256,14 +1256,17 @@ getContractNameAndHash address' = do
     _ -> throw (MissingCodeCollection ("contract call to address 0x" ++ formatAddressWithoutColor address' ++ " failed") ("no contract deployed at this address" :: String))
 
 -- | How source must be parsed for the block being executed. Consensus-visible:
--- see 'isOperatorPrecedenceForkActive'.
+-- see 'isOperatorPrecedenceForkActive'. 'parseRelativeImports' is not: it is
+-- on only under 'Env.runningTests' (solid-vm-cli and tests), never on a node.
 parseOptionsForCurrentBlock :: MonadSM m => m ParseOptions
 parseOptionsForCurrentBlock = do
-  blockNum <- blockHeaderBlockNumber . Env.blockHeader <$> getEnv
+  env <- getEnv
+  let blockNum = blockHeaderBlockNumber $ Env.blockHeader env
   pure defaultParseOptions
     { parseLegacyOperatorPrecedence = not (isOperatorPrecedenceForkActive blockNum),
       parseCheckImportTargets = isCodelessImportForkActive blockNum,
-      parseVariablesKeepTypes = isVariableTypeForkActive blockNum
+      parseVariablesKeepTypes = isVariableTypeForkActive blockNum,
+      parseRelativeImports = Env.runningTests env
     }
 
 -- | Values as 'rlpEncodeValue' should see them at the current block: before

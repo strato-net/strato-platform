@@ -26,6 +26,7 @@ module Blockchain.SolidVM.CodeCollectionDB
     codelessImports,
     codeCollectionFromHashWith,
     compileSourceWithAnnotations,
+    compileSourceWithAnnotationsWith,
     compileSourceWithAnnotationsWithoutImports,
     codeCollectionFromSource,
     codeCollectionFromHash,
@@ -119,7 +120,7 @@ maxCacheSize :: Integer
 maxCacheSize = 128
 
 {-# NOINLINE unsafeCodeCacheIORef #-}
-unsafeCodeCacheIORef :: IORef (LRU.LRU (Keccak256, Bool, Bool) ([(Address, Maybe CodePtr)], Compact CodeCollection))
+unsafeCodeCacheIORef :: IORef (LRU.LRU (Keccak256, Bool, Bool, Bool) ([(Address, Maybe CodePtr)], Compact CodeCollection))
 unsafeCodeCacheIORef = unsafePerformIO $ newIORef $ LRU.newLRU (Just maxCacheSize)
 
 codeCacheLookup :: (MonadIO m, A.Selectable Address AddressState m) => ParseOptions -> Keccak256 -> m (Maybe CodeCollection)
@@ -144,8 +145,8 @@ codeCacheInsert opts hsh cc = do
     c <- compact cc
     modifyIORef' unsafeCodeCacheIORef (LRU.insert (cacheKey opts hsh) (targets, c))
 
-cacheKey :: ParseOptions -> Keccak256 -> (Keccak256, Bool, Bool)
-cacheKey opts hsh = (hsh, parseLegacyOperatorPrecedence opts, parseVariablesKeepTypes opts)
+cacheKey :: ParseOptions -> Keccak256 -> (Keccak256, Bool, Bool, Bool)
+cacheKey opts hsh = (hsh, parseLegacyOperatorPrecedence opts, parseVariablesKeepTypes opts, parseRelativeImports opts)
 
 codeAt :: A.Selectable Address AddressState m => Address -> m (Maybe CodePtr)
 codeAt = fmap (fmap addressStateCodeHash) . A.select (A.Proxy :: A.Proxy AddressState)
@@ -173,12 +174,19 @@ data ParseOptions = ParseOptions
     parseCheckImportTargets :: Bool,
     -- | Refuse source that assigns or compares two variables of different
     -- types. It applies to source being created: see 'forStoredCode'.
-    parseVariablesKeepTypes :: Bool
+    parseVariablesKeepTypes :: Bool,
+    -- | Resolve @..@ imports relative to the importing file's name even
+    -- above its directory, and normalise import paths. For solid-vm-cli and
+    -- tests only (on in the VM only while 'runningTests'); the node keeps the
+    -- legacy resolution so stored and replayed code compiles as before.
+    -- 'forStoredCode' keeps it as it is, so code reloads the way it was
+    -- created.
+    parseRelativeImports :: Bool
   }
   deriving (Eq, Show)
 
 defaultParseOptions :: ParseOptions
-defaultParseOptions = ParseOptions {parseLegacyOperatorPrecedence = False, parseCheckImportTargets = True, parseVariablesKeepTypes = True}
+defaultParseOptions = ParseOptions {parseLegacyOperatorPrecedence = False, parseCheckImportTargets = True, parseVariablesKeepTypes = True, parseRelativeImports = False}
 
 -- | The options for code a chain already holds. It was accepted by the rules
 -- of its time and stays loadable, so the checks added since are left out.
@@ -254,7 +262,7 @@ compileSourceNoInheritanceWith opts isRunningTests typeCheck initCodeMap = runEx
         Import _ i -> pure . Just $ def & ufuImports .~ [i]
         _ -> pure Nothing
   ufuMap <- except . fmap M.fromList . traverse (\(n, s) -> (n,) <$> getNamedSUnits n s) $ M.toList initCodeMap
-  theCC <- withExceptT (\(x,t) -> IEx $ t <$ x) $ resolveImports (codeCollectionFromHashNoCacheWith opts isRunningTests False typeCheck) (\f -> either (const Nothing) Just . getNamedSUnits f) ufuMap
+  theCC <- withExceptT (\(x,t) -> IEx $ t <$ x) $ resolveImports (parseRelativeImports opts) (codeCollectionFromHashNoCacheWith opts isRunningTests False typeCheck) (\f -> either (const Nothing) Just . getNamedSUnits f) ufuMap
   pure $ force theCC
 
 --- Don't typecheck in Slipstream!!!
@@ -311,8 +319,19 @@ compileSourceWithAnnotations ::
   Bool ->
   Map T.Text T.Text ->
   m (Either [SourceAnnotation T.Text] CodeCollection)
-compileSourceWithAnnotations isRunningTests typeCheck =
-  withAnnotations (compileSource isRunningTests typeCheck)
+compileSourceWithAnnotations = compileSourceWithAnnotationsWith defaultParseOptions
+
+compileSourceWithAnnotationsWith ::
+  ( HasCodeDB m,
+    A.Selectable Address AddressState m
+  ) =>
+  ParseOptions ->
+  Bool ->
+  Bool ->
+  Map T.Text T.Text ->
+  m (Either [SourceAnnotation T.Text] CodeCollection)
+compileSourceWithAnnotationsWith opts isRunningTests typeCheck =
+  withAnnotations (compileSourceWith opts isRunningTests typeCheck)
 
 compileSourceWithAnnotationsWithoutImports ::
   Bool -> Bool -> Map T.Text T.Text -> Either [SourceAnnotation T.Text] CodeCollection

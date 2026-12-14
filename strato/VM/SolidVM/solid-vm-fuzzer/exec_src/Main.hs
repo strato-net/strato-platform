@@ -49,6 +49,12 @@ instance {-# OVERLAPPING #-} A.Selectable FilePath (Either String String) Cli wh
   select _ filePath =
     Just <$> catch (Right <$> liftIO (readFile filePath)) (\(_ :: SomeException) -> pure . Left $ "Could not find file by name of " <> filePath)
 
+-- | Imports are files on disk here, so resolve them relative to the
+-- importing file. The VM does the same for the contracts that 'fuzz'
+-- creates, since it runs them with 'runningTests' set.
+cliParseOptions :: ParseOptions
+cliParseOptions = defaultParseOptions {parseRelativeImports = True}
+
 putStrLn' :: BL.ByteString -> IO ()
 putStrLn' payload = do
   BL.hPut stdout payload
@@ -159,7 +165,7 @@ main = do
               . traverse (uncurry parseSourceWithAnnotations)
               . unSourceMap
         compile = runMemCompilerT
-                . compileSourceWithAnnotations True True
+                . compileSourceWithAnnotationsWith cliParseOptions True True
                 . M.fromList
                 . unSourceMap
         analyze src = compile src >>= \eCC -> pure $ runDetectors parse (const eCC) id src

@@ -4,13 +4,14 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeSynonymInstances #-}
 
--- | Import paths resolve relative to the importing file, as solid-vm-cli
--- sees them: files named on the command line are in the source map under
--- the names typed, and every other import is read from disk relative to
--- the working directory.
+-- | With 'parseRelativeImports' (solid-vm-cli), import paths resolve
+-- relative to the importing file as solid-vm-cli sees them: files named on
+-- the command line are in the source map under the names typed, and every
+-- other import is read from disk relative to the working directory.
+-- Without it (the node), imports resolve exactly as they always have.
 module ImportPathSpec where
 
-import Blockchain.SolidVM.CodeCollectionDB (CompilationError, compileSource, runMemCompilerT)
+import Blockchain.SolidVM.CodeCollectionDB (CompilationError, ParseOptions (..), compileSourceWith, defaultParseOptions, runMemCompilerT)
 import qualified Control.Monad.Change.Alter as A
 import Control.Monad.Trans.Class (lift)
 import Control.Monad.Trans.Reader (Reader, ask, runReader)
@@ -37,15 +38,29 @@ instance A.Selectable FilePath (Either String String) Disk where
       Nothing -> Left $ "Could not find file by name of " <> fp
       Just contents -> Right $ T.unpack contents
 
-compileOnDisk :: Map FilePath Text -> Map Text Text -> (Either CompilationError CodeCollection, [FilePath])
-compileOnDisk disk srcs =
-  let Disk m = runMemCompilerT $ compileSource True True srcs
+relativeImports :: ParseOptions
+relativeImports = defaultParseOptions {parseRelativeImports = True}
+
+compileOnDiskWith :: ParseOptions -> Map FilePath Text -> Map Text Text -> (Either CompilationError CodeCollection, [FilePath])
+compileOnDiskWith opts disk srcs =
+  let Disk m = runMemCompilerT $ compileSourceWith opts True True srcs
    in runReader (runStateT m []) disk
+
+compileOnDisk :: Map FilePath Text -> Map Text Text -> (Either CompilationError CodeCollection, [FilePath])
+compileOnDisk = compileOnDiskWith relativeImports
 
 -- | Compile a source map alone, as the node does: imports that are not in
 -- the map are never read from anywhere.
+compileMapOnlyWith :: ParseOptions -> Map Text Text -> IO (Either CompilationError CodeCollection)
+compileMapOnlyWith opts = runMemCompilerT . compileSourceWith opts True True
+
 compileMapOnly :: Map Text Text -> IO (Either CompilationError CodeCollection)
-compileMapOnly = runMemCompilerT . compileSource True True
+compileMapOnly = compileMapOnlyWith relativeImports
+
+shouldNotCompile :: Either CompilationError CodeCollection -> Expectation
+shouldNotCompile eCC = case eCC of
+  Left _ -> pure ()
+  Right cc -> expectationFailure $ "compiled, defining " ++ show (M.keys (_contracts cc))
 
 shouldDefine :: Either CompilationError CodeCollection -> [Text] -> Expectation
 shouldDefine eCC names = case eCC of
@@ -58,11 +73,11 @@ shouldRead reads' expected = L.sort reads' `shouldBe` L.sort expected
 spec :: Spec
 spec = describe "SolidVM import paths" $ do
   describe "relative to the importing file, climbing above its directory" $ do
-    it "resolves ../../ from a file one directory deep (solid-vm-cli test Lending/T.sol)" $ do
+    it "resolves ../../ from a file one directory deep (solid-vm-cli test Lending/T.test.sol)" $ do
       let (eCC, reads') =
             compileOnDisk
               (M.fromList [("../concrete/C.sol", "contract C {}")])
-              (M.fromList [("Lending/T.sol", "import \"../../concrete/C.sol\";\ncontract T is C {}")])
+              (M.fromList [("Lending/T.test.sol", "import \"../../concrete/C.sol\";\ncontract T is C {}")])
       eCC `shouldDefine` ["C", "T"]
       reads' `shouldRead` ["../concrete/C.sol"]
 
@@ -206,7 +221,7 @@ spec = describe "SolidVM import paths" $ do
 
   -- Braced imports, because a Simple import that does not resolve is
   -- skipped silently here, while a braced one fails.
-  describe "source map only (as on the node)" $ do
+  describe "source map only" $ do
     it "resolves an import that climbs above the top to a key in the map" $ do
       eCC <-
         compileMapOnly $
@@ -255,3 +270,51 @@ spec = describe "SolidVM import paths" $ do
               ("dir/c//C.sol", "contract C {}")
             ]
       eCC `shouldDefine` ["B", "C", "Main"]
+
+  -- parseRelativeImports off: the resolution the node has always used, so
+  -- stored and replayed code compiles as before.
+  describe "legacy resolution (as on the node)" $ do
+    it "pops the . of ./x.sol, resolving ../y.sol to y.sol" $ do
+      eCC <-
+        compileMapOnlyWith defaultParseOptions $
+          M.fromList
+            [ ("./x.sol", "import {Y} from \"../y.sol\";\ncontract X is Y {}"),
+              ("y.sol", "contract Y {}")
+            ]
+      eCC `shouldDefine` ["X", "Y"]
+
+    it "falls back to the import text when .. climbs above the importing file's directory" $ do
+      eCC <-
+        compileMapOnlyWith defaultParseOptions $
+          M.fromList
+            [ ("a/x.sol", "import {Y} from \"../../y.sol\";\ncontract X is Y {}"),
+              ("../../y.sol", "contract Y {}")
+            ]
+      eCC `shouldDefine` ["X", "Y"]
+
+    it "pops a leading .. of the importing file's name" $ do
+      eCC <-
+        compileMapOnlyWith defaultParseOptions $
+          M.fromList
+            [ ("../L/P.sol", "import {O} from \"../../a/O.sol\";\ncontract P is O {}"),
+              ("a/O.sol", "contract O {}")
+            ]
+      eCC `shouldDefine` ["O", "P"]
+
+    it "reads the import text unresolved for solid-vm-cli test Lending/T.test.sol" $ do
+      let (eCC, reads') =
+            compileOnDiskWith
+              defaultParseOptions
+              (M.fromList [("../concrete/C.sol", "contract C {}")])
+              (M.fromList [("Lending/T.test.sol", "import \"../../concrete/C.sol\";\ncontract T is C {}")])
+      shouldNotCompile eCC
+      reads' `shouldRead` ["../../concrete/C.sol"]
+
+    it "keeps ./ and does not normalise a/../b" $ do
+      let (eCC, reads') =
+            compileOnDiskWith
+              defaultParseOptions
+              (M.fromList [("./b.sol", "contract B {}"), ("./a/../c.sol", "contract C {}")])
+              (M.fromList [("./x.sol", "import \"b.sol\";\nimport \"a/../c.sol\";\ncontract X is B, C {}")])
+      eCC `shouldDefine` ["B", "C", "X"]
+      reads' `shouldRead` ["./b.sol", "./a/../c.sol"]
