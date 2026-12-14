@@ -52,6 +52,9 @@ lookupBuiltinFunction sc name args = select name
     select =
 #include "BuiltinActions.inc"
 
+    bytesUnary operation = Just (pure (SomeFunction (SigCons TBytes (SigNil TBytes)) operation))
+    point = TTuple (FCons "" TUInt (FCons "" TUInt FNil))
+
     argumentTypes = forM args $ \expression -> do
       CE t _ <- compileE sc expression
       pure (SomeTy t)

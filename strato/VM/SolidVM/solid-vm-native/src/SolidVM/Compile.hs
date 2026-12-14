@@ -39,6 +39,7 @@ import qualified SolidVM.Builtins as Builtins
 import qualified Blockchain.SolidVM.Builtins.Operations.Metered as Operations
 import qualified Blockchain.SolidVM.Builtins.Size as SharedSize
 import qualified Blockchain.SolidVM.Builtins.Casts.Metered as MeteredCasts
+import qualified Blockchain.SolidVM.Builtins.Crypto.Metered as Crypto
 import qualified Blockchain.SolidVM.Builtins.Functions.Metered as Metered
 import qualified Blockchain.SolidVM.Builtins.Operators.Metered as Operators
 

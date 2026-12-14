@@ -13,11 +13,14 @@ import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as BC
 import Data.Decimal
 import Data.Foldable (toList)
+import Data.Sequence (Seq)
+import Numeric.Natural (Natural)
 import qualified Data.Text as T
 import {-# SOURCE #-} qualified SolidVM.Runtime as Runtime
 import {-# SOURCE #-} qualified SolidVM.Blockchain as Blockchain
 import SolidVM.Core
 import qualified Blockchain.SolidVM.Builtins.Casts as Casts
+import qualified Blockchain.SolidVM.Builtins.Crypto.Metered as Crypto
 import qualified Blockchain.SolidVM.Builtins.Functions.Metered as Metered
 import qualified Blockchain.SolidVM.Builtins.Casts.Metered as MeteredCasts
 import qualified Blockchain.SolidVM.Builtins.Operations.Metered as Operations
@@ -110,6 +113,12 @@ recover ds = case flatten ds of
 
 keccak :: [Dyn] -> SM Dyn
 keccak ds = Runtime.hashInput (flatten ds) >>= either (fmap (Dyn TBytes) . Metered.keccak256) (fmap (Dyn TStr) . keccakValue)
+
+ecPoint :: (Natural, Natural) -> HL '[Natural, Natural]
+ecPoint (x, y) = x :* y :* HNil
+
+ecPairing :: Seq Natural -> SM Bool
+ecPairing = Crypto.ecPairing . map toInteger . toList
 
 addmodValue, mulmodValue :: Integer -> Integer -> Integer -> SM Integer
 addmodValue = Metered.addmod
