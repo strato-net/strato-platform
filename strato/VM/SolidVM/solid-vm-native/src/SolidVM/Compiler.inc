@@ -2911,9 +2911,7 @@ data CompiledContract = CompiledContract
   { ccName :: T.Text
   , ccStorage :: M.Map T.Text (C SType)
   , ccFuns :: M.Map T.Text (C Fun)        -- "name/arity"
-  , ccConstructor :: Maybe (C Fun)
-  , ccInitializers :: C Fun
-  , ccParentArguments :: M.Map T.Text (C Fun)
+  , ccConstructor :: C Fun
   }
 
 newtype CompiledCollection = CompiledCollection { colContracts :: M.Map T.Text CompiledContract }
@@ -2982,64 +2980,66 @@ getterEntry c n st = FunEntry (fst <$> g) (snd <$> g)
     scalarField SMap{} = False
     scalarField _ = True
 
+hasDuplicateArities :: Contract -> Bool
+hasDuplicateArities c = any duplicateArities (M.elems (c ^. functions))
+  where
+    duplicateArities f =
+      let arities = map (length . (^. funcArgs)) (f : f ^. funcOverload)
+       in length arities /= M.size (M.fromList [(a, ()) | a <- arities])
+
 compileContract :: CodeCollection -> Contract -> CompiledContract
-compileContract cc c = CompiledContract (c ^. contractName) storageE funsE ctorE initE parentE
+compileContract cc c = CompiledContract (c ^. contractName) storageE funsE constructorE
   where
     ctx = mkCtx cc c
     storageE = M.map (storageTy ctx . (^. varType)) (c ^. storageDefs)
     funsE = M.map (\(FunEntry _ ef) -> ef) (cFuns ctx)
-    ctorE = (\f -> compileFunction ctx "constructor" (f & funcModifiers .~ filter ((`notElem` (c ^. parents)) . fst) (f ^. funcModifiers))) <$> (c ^. constructor)
-    initE = compileConstructorStage ctx "<initializers>" TUnit $ \sc -> do
-      actions <- forM [(n, e) | (n, vd) <- M.toList (c ^. storageDefs), Just e <- [vd ^. varInitialVal]] $ \(n, e) -> do
-        CE _ action <- compileExpression sc False (S.Binary (S.extractExpression e) "=" (S.Variable (S.extractExpression e) n) e)
-        pure (functionMap (constantFunction unitCode) action)
-      pure $ if null actions then Nothing else Just (sequenceActions actions)
-    parentE = M.mapWithKey (\n expressions -> compileConstructorStage ctx ("<parent:" <> n <> ">") TVariadic $ \sc -> do
-      parent <- maybe (unknown ("parent contract " <> n)) pure (M.lookup n (cc ^. contracts))
-      case parent ^. constructor of
-        Nothing -> if null expressions then pure Nothing else Just <$> compileDynArgs sc expressions
-        Just ctor -> do
-          SomeSig sig <- funSig (mkCtx cc parent) ctor
-          arguments <- compileTypedArgs sc sig expressions
-          pure $ if sigArity sig == 0 then Nothing else Just arguments) $
-      maybe M.empty (^. funcConstructorCalls) (c ^. constructor)
+    constructorE = do
+      SomeFunction sig action <- compileConstructor ctx
+      pure $ makeFun "constructor" sig $ namedCode (cName ctx <> ".constructor/" <> T.pack (show (sigArity sig))) action
 
--- Constructor stages share the parameter scope while STRATO controls the order
--- of initializers, parent construction, and the constructor body.
-compileConstructorStage :: CCtx -> T.Text -> Ty a -> (forall ls. Scope ls a -> C (Maybe (Code (Env ls -> SM a)))) -> C Fun
-compileConstructorStage ctx name result compile = inFun (cName ctx <> "." <> name) $ do
-  SomeSig original <- maybe (pure (SomeSig (SigNil TUnit))) (funSig ctx) (cContract ctx ^. constructor)
-  let sig = replaceReturn original result
-      names = maybe [] (map (fromMaybe "" . fst) . (^. funcArgs)) (cContract ctx ^. constructor)
-      sc = paramScope ctx sig names
-      outputSig = replaceReturn original TRaw
-  body <- compile sc
-  let updatedArguments = compileSnapshot sig
-      value = valueCode result (defaultOf result)
-      stageAction = case (sig, body) of
-        (SigNil _, Nothing) -> (CAPTURE value $ \compiled_0 ->
-          pureAction (EMIT_BEGIN ([Dyn TVariadic [], Dyn result compiled_0])
-          EMIT_END))
-        (SigNil _, Just action) -> mapAction
-          (staticFunction
-            (EMIT_BEGIN (\returned -> [Dyn TVariadic [], Dyn result returned])
-              EMIT_END) $ \returned ->
-                (CAPTURE returned $ \compiled_returned -> EMIT_BEGIN ([Dyn TVariadic [], Dyn result compiled_returned])
-                  EMIT_END)) (applyCode action emptyEnvironment)
-        (SigCons{}, Nothing) -> (CAPTURE2 updatedArguments value $ \compiled_0 compiled_1 ->
-          EMIT_BEGIN (mkFn outputSig $ (\env_2 -> do {updated_3 <- compiled_0 env_2;
-          pure [Dyn TVariadic updated_3, Dyn result compiled_1]}))
-          EMIT_END)
-        (SigCons{}, Just action) -> (CAPTURE2 action updatedArguments $ \compiled_0 compiled_1 ->
-          EMIT_BEGIN (mkFn outputSig $ (\env_2 -> do {returned_3 <- compiled_0 env_2;
-          updated_4 <- compiled_1 env_2;
-          pure [Dyn TVariadic updated_4, Dyn result returned_3]}))
-          EMIT_END)
-  pure $ makeFun name outputSig $ namedCode (cName ctx <> "." <> name <> "/" <> T.pack (show (sigArity outputSig))) stageAction
-  where
-    replaceReturn :: Sig args r -> Ty a -> Sig args a
-    replaceReturn (SigNil _) r = SigNil r
-    replaceReturn (SigCons t rest) r = SigCons t (replaceReturn rest r)
+-- Each base is compiled in its declaring scope and linked into the child's constructor.
+compileConstructor :: CCtx -> C SomeFunction
+compileConstructor ctx = inFun (cName ctx <> ".constructor") $ do
+  let c = cContract ctx
+      cc = cCC ctx
+      ctor = c ^. constructor
+      names = maybe [] (map (fromMaybe "" . fst) . (^. funcArgs)) ctor
+  SomeSig sig <- maybe (pure (SomeSig (SigNil TUnit))) (funSig ctx) ctor
+  let sc = paramScope ctx sig names
+  initializers <- forM [(n, e) | (n, vd) <- M.toList (c ^. storageDefs), Just e <- [vd ^. varInitialVal]] $ \(n, e) -> do
+    CE _ action <- compileExpression sc False (S.Binary (S.extractExpression e) "=" (S.Variable (S.extractExpression e) n) e)
+    pure (functionMap (constantFunction unitCode) action)
+  bases <- forM (reverse $ c ^. parents) $ \name -> do
+    base <- maybe (unknown ("parent contract " <> name)) pure (M.lookup name (cc ^. contracts))
+    -- Get explicit constructor args if present, otherwise use empty args for parameterless constructors
+    let args = M.lookup name . (^. funcConstructorCalls) =<< ctor
+    -- Only call parent constructor with empty args if it has no parameters
+    -- (If parent constructor requires args and child doesn't provide them,
+    -- the child is using an initializer pattern - don't auto-call)
+    if isNothing args && maybe False (not . null . (^. funcArgs)) (base ^. constructor)
+      then pure Nothing
+      else do
+        let baseCtx = mkCtx cc base
+        -- Keep the admission checks previously performed when loading a concrete base.
+        when (base ^. contractType /= AbstractType) $ do
+          when (hasDuplicateArities base) $ typeErr "overloads with the same arity"
+          mapM_ (storageTy baseCtx . (^. varType)) (base ^. storageDefs)
+          mapM_ (\(FunEntry _ code) -> code) (cFuns baseCtx)
+        SomeFunction baseSig action <- compileConstructor baseCtx
+        let target = CAPTURE2 (constructorScope base) action $ \compiled_scope compiled_action ->
+              EMIT_BEGIN (Blockchain.constructorFrame compiled_scope baseSig compiled_action)
+              EMIT_END
+        CE _ call <- applyCall sc baseSig (constantFunction (pureAction target)) (fromMaybe [] args)
+        pure $ Just (functionMap (constantFunction unitCode) call)
+  body <- case ctor of
+    Nothing -> pure $ constantFunction (pureAction (valueCode (sigRet sig) (defaultOf (sigRet sig))))
+    Just f -> do
+      statements <- maybe (unsupported "function without a body") pure (f ^. funcContents)
+      let mods = filter ((`notElem` (c ^. parents)) . fst) (f ^. funcModifiers)
+      finishBlock ReturnValue (sigRet sig) <$> withModifiers sc mods statements
+  let defaults = constantFunction (EMIT_BEGIN Blockchain.initializeDefaults EMIT_END)
+      setup = sequenceActions (initializers ++ [defaults] ++ catMaybes bases)
+  pure $ SomeFunction sig $ compileArguments sig (functionThen setup body)
 
 -- Residual actions are assembled once. Execution never traverses the compiler's
 -- action list or dispatches on the statically known parameter signature.
@@ -3050,18 +3050,8 @@ sequenceActions (action : actions) =
   let remaining = sequenceActions actions
    in remaining `seq` (functionThen action remaining)
 
-compileSnapshot :: Sig args r -> Code (Env (RefTypes args) -> SM [Dyn])
-compileSnapshot sig@(SigNil _) = typedSnapshot sig (constantFunction (pureAction (primitiveCode EmptyListPrimitive)))
-compileSnapshot sig@(SigCons t rest) = typedSnapshot sig $
-  let remaining = compileSnapshot rest
-   in remaining `seq` (CAPTURE remaining $ \compiled_0 ->
-     EMIT_BEGIN (\(slot_1 :& env_2) -> do {value_3 <- liftIO (readIORef slot_1);
-     values_4 <- compiled_0 env_2;
-     pure (Dyn t value_3 : values_4)})
-     EMIT_END)
-
 compileCollection :: CodeCollection -> CompiledCollection
-compileCollection cc = CompiledCollection (M.map (compileContract cc) (cc ^. contracts))
+compileCollection cc = CompiledCollection (M.map (compileContract cc) (M.filter ((/= AbstractType) . (^. contractType)) (cc ^. contracts)))
 
 compileContractChecked :: CodeCollection -> Contract -> Either [(T.Text, Err)] CompiledContract
 compileContractChecked cc c =
@@ -3075,7 +3065,5 @@ collectionErrors :: CompiledCollection -> [(T.Text, Err)]
 collectionErrors (CompiledCollection cs) = concat
   [ [(ccName c <> "." <> k, e) | (k, Left e) <- M.toList (ccStorage c)]
     ++ [(ccName c <> "." <> k, e) | (k, Left e) <- M.toList (ccFuns c)]
-    ++ [(ccName c <> ".constructor", e) | Just (Left e) <- [ccConstructor c]]
-    ++ [(ccName c <> ".initializers", e) | Left e <- [ccInitializers c]]
-    ++ [(ccName c <> ".parent:" <> n, e) | (n, Left e) <- M.toList (ccParentArguments c)]
+    ++ [(ccName c <> ".constructor", e) | Left e <- [ccConstructor c]]
   | c <- M.elems cs ]

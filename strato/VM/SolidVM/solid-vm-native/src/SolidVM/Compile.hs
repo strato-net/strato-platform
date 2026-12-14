@@ -8,7 +8,7 @@ module SolidVM.Compile where
 
 import Blockchain.SolidVM.SM (SM)
 import Control.Exception (throwIO)
-import Control.Lens ((^.), (&), (.~))
+import Control.Lens ((^.))
 import Control.Monad
 import Control.Monad.Reader
 import Data.Bifunctor (first)
@@ -33,6 +33,7 @@ import SolidVM.Model.Storable (BasicValue (BDefault), StoragePath (..), StorageP
 import qualified SolidVM.Model.Type as Ty
 import qualified SolidVM.Solidity.Parse.Fast.Types as Types
 import SolidVM.Solidity.StaticAnalysis.Typechecker (expressionType, isIntegerLiteral)
+import {-# SOURCE #-} qualified SolidVM.Blockchain as Blockchain
 import {-# SOURCE #-} qualified SolidVM.Runtime as Runtime
 import SolidVM.Core
 import SolidVM.Code
@@ -91,9 +92,8 @@ typedCall _ a = a
 typedGetter :: Sig args r -> a -> a
 typedGetter _ a = a
 {-# INLINE typedGetter #-}
-typedSnapshot :: Sig args r -> a -> a
-typedSnapshot _ a = a
-{-# INLINE typedSnapshot #-}
+constructorScope :: Contract -> Code (SM Contract)
+constructorScope = plainCode . pure
 
 typedDestructure :: [EnvTy] -> Fields ts -> Ty r -> a -> a
 typedDestructure _ _ _ a = a

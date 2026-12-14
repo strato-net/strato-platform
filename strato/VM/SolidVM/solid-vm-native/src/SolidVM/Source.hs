@@ -9,9 +9,10 @@
 -- Contract-to-address is a selected compatibility exception (see README.md).
 module SolidVM.Source where
 
-import Blockchain.SolidVM.SM (SM)
+import Blockchain.SolidVM.SM (SM, getCurrentCodeCollection)
+import qualified SolidVM.Blockchain as Blockchain
 import Control.Exception (throwIO)
-import Control.Lens ((^.), (&), (.~))
+import Control.Lens ((^.))
 import Control.Monad
 import Control.Monad.Reader
 import Data.Bifunctor (first)
@@ -60,6 +61,14 @@ import System.Mem.StableName
 import Control.Exception (evaluate)
 
 
+-- Printed modules recover the scope that the executable captures at compile time.
+constructorScope :: Contract -> Code (SM Contract)
+constructorScope c =
+  let name = c ^. contractName
+   in $(SourceTemplate.describe [| do
+          (_, collection) <- getCurrentCodeCollection
+          pure ((collection ^. contracts) M.! name) |])
+
 #define EMIT_BEGIN $(SourceTemplate.describe [|
 #define EMIT_END |])
 #define CAPTURE captureCode
@@ -93,13 +102,12 @@ renderSelected selection cc = let collection = compileCollection cc in case coll
 renderAccepted :: Maybe T.Text -> CodeCollection -> CompiledCollection -> IO T.Text
 renderAccepted selection cc collection = do
   let contracts' = M.elems (colContracts collection)
-      entries = [f | c <- contracts', Right f <- M.elems (ccFuns c)]
-        ++ [f | c <- contracts', Just (Right f) <- [ccConstructor c]]
-        ++ [f | c <- contracts', Right f <- [ccInitializers c]]
-        ++ [f | c <- contracts', Right f <- M.elems (ccParentArguments c)]
+      entries = [f | c <- contracts', Right f <- ccConstructor c : M.elems (ccFuns c)]
       extra = [f | contract <- M.elems (cc ^. contracts),
         (n, declaration) <- M.toList (cc ^. flFuncs),
         Right f <- [compileFunction (mkCtx cc contract) n declaration]]
+        ++ [f | base <- M.elems (getTopLevelAbstracts cc),
+          FunEntry _ (Right f) <- M.elems (cFuns (mkCtx cc base))]
         ++ [f | contract <- M.elems (cc ^. contracts),
           (n, declaration) <- M.toList (contract ^. functions),
           variant <- declaration : (declaration ^. funcOverload),

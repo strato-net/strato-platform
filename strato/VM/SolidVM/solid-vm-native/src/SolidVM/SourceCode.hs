@@ -531,9 +531,6 @@ signatureEnvironment = environmentType . types
     types (SigNil _) = []
     types (SigCons t rest) = RefSlot t : types rest
 
-typedSnapshot :: Sig args r -> Code (Env (RefTypes args) -> SM [Dyn]) -> Code (Env (RefTypes args) -> SM [Dyn])
-typedSnapshot sig = annotate (arrow (signatureEnvironment sig) (monadType (AppT ListT (ConT ''Dyn))))
-
 typedDestructure :: [EnvTy] -> Fields ts -> Ty r -> Code (Env ls -> HL ts -> SM (Flow r)) -> Code (Env ls -> HL ts -> SM (Flow r))
 typedDestructure env fs r = annotate (arrow (environmentType env)
   (arrow (haskellType (TTuple fs)) (monadType (AppT (ConT ''Flow) (haskellType r)))))

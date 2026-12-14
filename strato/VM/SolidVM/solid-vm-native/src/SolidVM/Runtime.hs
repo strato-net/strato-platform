@@ -5,7 +5,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
-module SolidVM.Runtime (compiledContract, compiledFunction, constructorStage, runAction, getCodeAndCollection, internalFrame, messageSignature, messageArguments, callContract, encodeArguments, hashInput, createCode, derive, createContract, copyStorage, emitContractEvent, previousBlock, proposer) where
+module SolidVM.Runtime (compiledContract, compiledFunction, compiledConstructor, withCallArguments, runAction, getCodeAndCollection, internalFrame, messageSignature, messageArguments, callContract, encodeArguments, hashInput, createCode, derive, createContract, copyStorage, emitContractEvent, previousBlock, proposer) where
 
 import SolidVM.Model.Storable (StoragePath)
 import Blockchain.Data.RLP (RLPObject)
@@ -53,9 +53,6 @@ compiledContract :: Keccak256 -> CC.CodeCollection -> CC.Contract -> SM N.Compil
 compiledContract hsh cc contract = do
   opts <- parseOptionsForCurrentBlock
   let key = (hsh, parseLegacyOperatorPrecedence opts, contract ^. CC.contractName)
-      duplicateArities f =
-        let arities = map (length . CC._funcArgs) (f : CC._funcOverload f)
-         in length arities /= M.size (M.fromList [(a, ()) | a <- arities])
       context = T.unpack $ contract ^. CC.contractName
       compilationFailure errors =
         let details = T.unpack $ T.intercalate "; " $ map (N.showErr . snd) errors
@@ -67,7 +64,7 @@ compiledContract hsh cc contract = do
   result <- case cached of
     Just (compiledFrom, value) | compiledFrom == collection -> pure value
     _ -> do
-      let value = if any duplicateArities (M.elems (contract ^. CC.functions))
+      let value = if N.hasDuplicateArities contract
             then Left $ InvalidArguments context "overloads with the same arity"
             else either (Left . compilationFailure) Right (N.compileContractChecked cc contract)
       liftIO $ atomicModifyIORef' compilationCache $ \cache -> (LRU.insert key (collection, value) cache, ())
@@ -83,16 +80,12 @@ compiledFunction hsh cc contract name selected = do
     Just (Right fun) -> pure fun
     _ -> throwIO $ InternalError ("compiled function unavailable: " ++ T.unpack key)
 
-constructorStage :: Keccak256 -> CC.CodeCollection -> CC.Contract -> T.Text -> SM N.Fun
-constructorStage hsh cc contract stage = do
+compiledConstructor :: Keccak256 -> CC.CodeCollection -> CC.Contract -> SM N.Fun
+compiledConstructor hsh cc contract = do
   compiled <- compiledContract hsh cc contract
-  let selected = case stage of
-        "<initializers>" -> Just (N.ccInitializers compiled)
-        "<constructor>" -> N.ccConstructor compiled
-        parent -> M.lookup parent (N.ccParentArguments compiled)
-  case selected of
-    Just (Right fun) -> pure fun
-    _ -> throwIO $ InternalError ("compiled constructor stage unavailable: " ++ T.unpack stage)
+  case N.ccConstructor compiled of
+    Right fun -> pure fun
+    Left _ -> throwIO $ InternalError "compiled constructor unavailable"
 
 runAction ::
   CC.CodeCollection -> CC.Contract -> T.Text -> N.Fun -> ValList -> SM (Maybe Value)
