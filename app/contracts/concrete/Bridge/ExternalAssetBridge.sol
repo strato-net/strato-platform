@@ -517,8 +517,8 @@ contract record ExternalAssetBridge is Ownable {
         if (required) {
             require(priceOracle != address(0), "EAB: oracle not set");
             require(
-                PriceOracle(priceOracle).rebaseFactors(stratoToken) > 0,
-                "EAB: rebase factor not set"
+                PriceOracle(priceOracle).rebaseFactors(stratoToken) >= 1e18,
+                "EAB: rebase factor below 1e18"
             );
         }
         routeRebaseRequired[externalToken][externalChainId][
@@ -1009,6 +1009,8 @@ contract record ExternalAssetBridge is Ownable {
                 Status.PENDING_REVIEW,
             "EAB: bad state"
         );
+        depositInfo.status = Status.COMPLETED;
+        depositInfo.timestamp = block.timestamp;
 
         DepositActionIntent intent = depositActions[
             externalChainId
@@ -1074,8 +1076,6 @@ contract record ExternalAssetBridge is Ownable {
             depositRouter,
             depositId
         );
-        depositInfo.status = Status.COMPLETED;
-        depositInfo.timestamp = block.timestamp;
         emit DepositCompleted(
             externalChainId,
             depositInfo.externalSender,
@@ -1248,7 +1248,7 @@ contract record ExternalAssetBridge is Ownable {
         if (requiresRebase) {
             require(priceOracle != address(0), "EAB: oracle not set");
             rebaseFactor = PriceOracle(priceOracle).rebaseFactors(stratoToken);
-            require(rebaseFactor > 0, "EAB: rebase factor not set");
+            require(rebaseFactor >= 1e18, "EAB: rebase factor below 1e18");
         }
         uint256 externalTokenAmount;
         uint256 escrowAmount;
@@ -1460,14 +1460,14 @@ contract record ExternalAssetBridge is Ownable {
                 withdrawal.requiresManualReview,
             "EAB: bad state"
         );
+        delete withdrawalManualReviews[withdrawalId];
+        withdrawal.status = Status.ABORTED;
+        withdrawal.timestamp = block.timestamp;
         _refundFunds(
             withdrawal.stratoToken,
             withdrawal.stratoSender,
             withdrawal.stratoTokenAmount
         );
-        delete withdrawalManualReviews[withdrawalId];
-        withdrawal.status = Status.ABORTED;
-        withdrawal.timestamp = block.timestamp;
         emit WithdrawalReviewRejected(withdrawalId);
     }
 
@@ -1537,10 +1537,10 @@ contract record ExternalAssetBridge is Ownable {
             )
         );
 
-        _burnFunds(withdrawal.stratoToken, withdrawal.stratoTokenAmount);
         withdrawal.status = Status.COMPLETED;
         withdrawal.externalTxHash = normalizedExternalTxHash;
         withdrawal.timestamp = block.timestamp;
+        _burnFunds(withdrawal.stratoToken, withdrawal.stratoTokenAmount);
 
         emit WithdrawalCompleted(
             withdrawalId,
@@ -1639,13 +1639,13 @@ contract record ExternalAssetBridge is Ownable {
         );
         _requireSettlementAttestations(getWithdrawalRefundDigest(withdrawalId));
 
+        withdrawal.status = Status.REFUNDED;
+        withdrawal.timestamp = block.timestamp;
         _refundFunds(
             withdrawal.stratoToken,
             withdrawal.stratoSender,
             withdrawal.stratoTokenAmount
         );
-        withdrawal.status = Status.REFUNDED;
-        withdrawal.timestamp = block.timestamp;
         emit WithdrawalRefunded(withdrawalId);
     }
 
@@ -1685,13 +1685,13 @@ contract record ExternalAssetBridge is Ownable {
             );
         }
 
+        withdrawal.status = Status.ABORTED;
+        withdrawal.timestamp = block.timestamp;
         _refundFunds(
             withdrawal.stratoToken,
             withdrawal.stratoSender,
             withdrawal.stratoTokenAmount
         );
-        withdrawal.status = Status.ABORTED;
-        withdrawal.timestamp = block.timestamp;
         emit WithdrawalAborted(withdrawalId);
     }
 
@@ -1857,7 +1857,7 @@ contract record ExternalAssetBridge is Ownable {
             uint256 rebaseFactor = PriceOracle(priceOracle).rebaseFactors(
                 stratoToken
             );
-            require(rebaseFactor > 0, "EAB: rebase factor not set");
+            require(rebaseFactor >= 1e18, "EAB: rebase factor below 1e18");
             stratoTokenAmount =
                 (externalTokenAmount * scale * 1e18) /
                 rebaseFactor;

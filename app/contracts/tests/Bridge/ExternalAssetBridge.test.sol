@@ -2033,6 +2033,85 @@ contract Describe_ExternalAssetBridge {
         );
     }
 
+    function it_rejects_a_rebase_factor_below_1e18() {
+        address[] assets = [address(stratoToken)];
+        uint256[] factors = [1e18 - 1];
+        oracle.setRebaseFactors(assets, factors);
+        bool reverted = false;
+        try adminRegistry.castVoteOnIssue(address(bridge), "setRouteRebaseRequired",
+            externalToken,
+            externalChainId,
+            address(stratoToken),
+            true
+        ) {
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "A factor below 1e18 must not enable a rebase route");
+
+        factors[0] = 1e18;
+        oracle.setRebaseFactors(assets, factors);
+        adminRegistry.castVoteOnIssue(address(bridge), "setRouteRebaseRequired",
+            externalToken,
+            externalChainId,
+            address(stratoToken),
+            true
+        );
+        factors[0] = 1e18 - 1;
+        oracle.setRebaseFactors(assets, factors);
+
+        adminRegistry.castVoteOnIssue(address(stratoToken), "mint", address(user), 50e18);
+        user.do(address(stratoToken), "approve", address(bridge), 50e18);
+        reverted = false;
+        try user.do(
+            address(bridge),
+            "requestWithdrawal",
+            externalChainId,
+            externalRecipient,
+            externalToken,
+            address(stratoToken),
+            50e18
+        ) {
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "A factor below 1e18 must reject a withdrawal");
+
+        _attestDeposit(
+            depositRouter,
+            1,
+            address(0x1111),
+            externalToken,
+            10e18,
+            "0xaaaa",
+            address(user),
+            address(stratoToken),
+            uint256(DepositAction.NONE),
+            address(0),
+            0
+        );
+        reverted = false;
+        try bridge.settleDeposit(
+            externalChainId,
+            depositRouter,
+            1,
+            address(0x1111),
+            externalToken,
+            10e18,
+            "0xaaaa",
+            address(user),
+            address(stratoToken),
+            uint256(DepositAction.NONE),
+            address(0),
+            0
+        ) {
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "A factor below 1e18 must reject a deposit");
+        require(stratoToken.balanceOf(address(user)) == 50e18, "No deposit may mint under a factor below 1e18");
+    }
+
     function it_records_and_rejects_large_withdrawal_review() {
         adminRegistry.castVoteOnIssue(address(stratoToken), "mint", address(user), 200e18);
         user.do(address(stratoToken), "approve", address(bridge), 200e18);
