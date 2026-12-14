@@ -262,6 +262,7 @@ contract record ExternalAssetBridge is Ownable {
     mapping(uint256 => mapping(address => mapping(uint256 => bytes32))) public record depositDeliveryApprovals;
     mapping(uint256 => mapping(address => mapping(uint256 => bool))) public record depositDeliveryAuthorized;
     mapping(uint256 => mapping(address => mapping(uint256 => string))) public record depositRefundProposals;
+    bool public reentrancyLocked;
     event DepositRejectedNoFunds(uint256 externalChainId, address depositRouter, uint256 depositId);
     event DepositRefundRequested(uint256 externalChainId, address depositRouter, uint256 depositId, address vault);
     event DepositRefundProposalRecorded(uint256 externalChainId, address depositRouter, uint256 depositId, string proposalHash);
@@ -284,6 +285,13 @@ contract record ExternalAssetBridge is Ownable {
                 ? 0 : policy.consumed - elapsed * policy.refillRate;
         }
         policy.lastRefillAt = block.timestamp;
+    }
+
+    modifier nonReentrant() {
+        require(!reentrancyLocked, "EAB: reentrant");
+        reentrancyLocked = true;
+        _;
+        reentrancyLocked = false;
     }
 
     modifier onlyBridgeOperator() {
@@ -765,7 +773,7 @@ contract record ExternalAssetBridge is Ownable {
         uint256 action,
         address actionToken,
         uint256 minFinalOut
-    ) external whenDepositsOpen {
+    ) external whenDepositsOpen nonReentrant {
         bool fallbackOnly = _requireDepositSettlementAttestations(
             getDepositSettlementDigest(
                 externalChainId,
@@ -824,7 +832,7 @@ contract record ExternalAssetBridge is Ownable {
         address expectedTokenOut,
         uint256 minFinalOut,
         RouteStep[] steps
-    ) external onlyBridgeOperator whenDepositsOpen {
+    ) external onlyBridgeOperator whenDepositsOpen nonReentrant {
         _requireSettlementAttestations(
             getDepositSettlementDigest(
                 externalChainId,
@@ -954,7 +962,7 @@ contract record ExternalAssetBridge is Ownable {
         uint256 externalChainId,
         address depositRouter,
         uint256 depositId
-    ) external whenDepositsOpen {
+    ) external whenDepositsOpen nonReentrant {
         DepositActionIntent intent = depositActions[
             externalChainId
         ][depositRouter][depositId];
@@ -978,7 +986,7 @@ contract record ExternalAssetBridge is Ownable {
         address depositRouter,
         uint256 depositId,
         RouteStep[] steps
-    ) external onlyBridgeOperator whenDepositsOpen {
+    ) external onlyBridgeOperator whenDepositsOpen nonReentrant {
         _requireReviewedDepositAttestations(externalChainId, depositRouter, depositId, false);
         _recordDepositRoute(
             externalChainId,
@@ -1226,7 +1234,7 @@ contract record ExternalAssetBridge is Ownable {
         address externalToken,
         address stratoToken,
         uint256 stratoTokenAmount
-    ) external whenWithdrawalsOpen returns (uint256 withdrawalId) {
+    ) external whenWithdrawalsOpen nonReentrant returns (uint256 withdrawalId) {
         require(externalRecipient != address(0), "EAB: zero recipient");
         require(stratoTokenAmount > 0, "EAB: zero amount");
         require(chains[externalChainId].enabled, "EAB: chain disabled");
@@ -1453,7 +1461,7 @@ contract record ExternalAssetBridge is Ownable {
 
     function rejectWithdrawalReview(
         uint256 withdrawalId
-    ) external onlyBridgeOperator {
+    ) external onlyBridgeOperator nonReentrant {
         WithdrawalInfo withdrawal = withdrawals[withdrawalId];
         require(
             withdrawal.status == Status.PENDING_REVIEW &&
@@ -1513,7 +1521,7 @@ contract record ExternalAssetBridge is Ownable {
         uint256 withdrawalId,
         string reservationId,
         string externalTxHash
-    ) public {
+    ) public nonReentrant {
         WithdrawalInfo withdrawal = withdrawals[
             withdrawalId
         ];
@@ -1621,7 +1629,7 @@ contract record ExternalAssetBridge is Ownable {
         ));
     }
 
-    function refundWithdrawal(uint256 withdrawalId) external onlyOwner {
+    function refundWithdrawal(uint256 withdrawalId) external onlyOwner nonReentrant {
         WithdrawalInfo withdrawal = withdrawals[
             withdrawalId
         ];
@@ -1649,7 +1657,7 @@ contract record ExternalAssetBridge is Ownable {
         emit WithdrawalRefunded(withdrawalId);
     }
 
-    function cancelWithdrawal(uint256 withdrawalId) external {
+    function cancelWithdrawal(uint256 withdrawalId) external nonReentrant {
         WithdrawalInfo withdrawal = withdrawals[withdrawalId];
         require(msg.sender == withdrawal.stratoSender, "EAB: not sender");
         require(block.timestamp >= withdrawal.requestedAt + WITHDRAWAL_ABORT_DELAY, "EAB: withdrawal abort delay not elapsed");
@@ -1659,10 +1667,14 @@ contract record ExternalAssetBridge is Ownable {
             withdrawal.status = Status.INITIATED;
             emit WithdrawalReviewExpired(withdrawalId);
         }
-        abortWithdrawal(withdrawalId);
+        _abortWithdrawal(withdrawalId);
     }
 
-    function abortWithdrawal(uint256 withdrawalId) public {
+    function abortWithdrawal(uint256 withdrawalId) public nonReentrant {
+        _abortWithdrawal(withdrawalId);
+    }
+
+    function _abortWithdrawal(uint256 withdrawalId) internal {
         WithdrawalInfo withdrawal = withdrawals[
             withdrawalId
         ];

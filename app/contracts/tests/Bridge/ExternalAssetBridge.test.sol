@@ -47,6 +47,21 @@ contract RefundTestBridge is ExternalAssetBridge {
         withdrawalAuthorizations[1].deadline = 1;
         withdrawalAuthorizations[1].destinationVault = destinationVault;
     }
+
+    function seedAbortable(address token, address sender) public {
+        withdrawals[2].status = Status.INITIATED;
+        withdrawals[2].stratoToken = token;
+        withdrawals[2].stratoSender = sender;
+        withdrawals[2].stratoTokenAmount = 100;
+    }
+
+    function abortFromSelf(uint256 withdrawalId) public {
+        RefundTestBridge(address(this)).abortWithdrawal(withdrawalId);
+    }
+
+    function abortFromSelfWhileLocked(uint256 withdrawalId) public nonReentrant {
+        RefundTestBridge(address(this)).abortWithdrawal(withdrawalId);
+    }
 }
 
 contract Describe_ExternalAssetBridge {
@@ -1925,6 +1940,20 @@ contract Describe_ExternalAssetBridge {
             refundReverted,
             "Completed withdrawal should never be refundable"
         );
+    }
+
+    function it_refuses_a_guarded_call_while_another_is_running() {
+        RefundTestBridge lockedBridge = new RefundTestBridge(address(this));
+        lockedBridge.seedAbortable(address(stratoToken), address(user));
+        lockedBridge.setBridgeOperator(address(lockedBridge));
+        adminRegistry.castVoteOnIssue(address(stratoToken), "mint", address(lockedBridge), 100);
+        uint256 beforeBalance = stratoToken.balanceOf(address(user));
+        bool rejected = false;
+        try { lockedBridge.abortFromSelfWhileLocked(2); } catch { rejected = true; }
+        require(rejected, "A guarded call must not run inside another");
+        require(stratoToken.balanceOf(address(user)) == beforeBalance, "Refused call must not move funds");
+        lockedBridge.abortFromSelf(2);
+        require(stratoToken.balanceOf(address(user)) == beforeBalance + 100, "The same call must succeed outside the lock");
     }
 
     function it_requires_refund_attestations_even_after_operator_cancellation() {
