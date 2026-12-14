@@ -123,8 +123,17 @@ resolveName c n
 lookupEnum :: CCtx -> T.Text -> Maybe [T.Text]
 lookupEnum c n = (fst <$> M.lookup n (cContract c ^. enums)) `mplus` (fst <$> M.lookup n (cCC c ^. flEnums))
 
-lookupStruct :: CCtx -> T.Text -> Maybe [(T.Text, FieldType, SA.SourceAnnotation ())]
-lookupStruct c n = M.lookup n (cContract c ^. structs) `mplus` M.lookup n (cCC c ^. flStructs)
+lookupStruct :: CCtx -> T.Text -> Maybe (CCtx, T.Text, [(T.Text, FieldType, SA.SourceAnnotation ())])
+lookupStruct c n = case T.splitOn "." n of
+  [lib, name] -> do
+    owner <- M.lookup lib (cCC c ^. contracts)
+    guard (owner ^. contractType == LibraryType)
+    fields <- M.lookup name (owner ^. structs)
+    pure (mkCtx (cCC c) owner, n, fields)
+  _ | Just fields <- M.lookup n (cContract c ^. structs) ->
+        let name = if cContract c ^. contractType == LibraryType then cName c <> "." <> n else n
+         in Just (c, name, fields)
+    | otherwise -> (c, n,) <$> M.lookup n (cCC c ^. flStructs)
 
 enumTy :: CCtx -> T.Text -> C SomeTy
 enumTy c n = maybe (unknown ("enum " <> n)) (pure . SomeTy . TEnum n) (lookupEnum c n)
@@ -139,7 +148,7 @@ storageTy c = \case
   where
     structTy n = case lookupStruct c n of
       Nothing -> unknown ("struct " <> n)
-      Just fs -> SStruct n <$> mapM (\(f, ft, _) -> (f,) <$> storageTy c (fieldTypeType ft)) fs
+      Just (owner, name, fs) -> SStruct name <$> mapM (\(f, ft, _) -> (f,) <$> storageTy owner (fieldTypeType ft)) fs
 
 -- ---------------------------------------------------------------- expressions
 
