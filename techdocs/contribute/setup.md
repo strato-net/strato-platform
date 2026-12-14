@@ -121,7 +121,7 @@ NIX=true make
 
 The default target does the following:
 
-1. Writes `BUILD_METADATA`: the version plus a content hash for each image.
+1. Writes `BUILD_METADATA`: the version plus a content hash for each image. The file is generated and git-ignored, so don't commit it.
 2. Runs `stack install` in `strato/`. This installs every Haskell executable to `~/.local/bin`, including `strato-setup`, `convoke`, the node processes and `solid-vm-cli`.
 3. Installs the `bin/` scripts to `~/.local/bin`: `strato-login`, `strato-up`, `strato-down`, `strato-ps`, `strato-patch-app`, `strato-user-add`, `strato-snapshot` and `strato-logrotate`.
 4. Builds these Docker images: apex, nginx, postgrest, prometheus, smd, app-backend, app-ui, bridge, bridge-nginx, tracking, tracking-nginx, tracking-ui and local-auth.
