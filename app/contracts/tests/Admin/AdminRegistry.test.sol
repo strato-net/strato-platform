@@ -7,6 +7,8 @@ import "../../abstract/ERC20/ERC20.sol";
 import "../../abstract/ERC20/access/Ownable.sol";
 
 contract TestERC20 is ERC20, Ownable {
+    uint256 public pingCount;
+
     constructor(string _name, string _symbol, address _owner) ERC20(_name, _symbol) Ownable(_owner) {
     }
 
@@ -14,8 +16,67 @@ contract TestERC20 is ERC20, Ownable {
         _mint(to, amount);
     }
 
+    function ping(uint256 n) external onlyOwner {
+        pingCount += n;
+    }
+
     function decimals() public view virtual override returns (uint8) {
         return 18;
+    }
+}
+
+// Mirrors base 3d9d4d5f01 AdminRegistry storage (no epoch or pauseWhitelist mappings) for in-place proxy upgrade rehearsal
+contract record LegacyAdminRegistryV0 is Ownable {
+    struct Timelock {
+        uint queuedAt;
+        uint executableAt;
+        uint expiresAt;
+    }
+
+    address[] public record admins;
+    mapping (address => uint) public record adminMap;
+    mapping (string => address[]) public record votes;
+    mapping (string => mapping (address => uint)) public record votesMap;
+    mapping (string => bool) public record currentIssues;
+    mapping (string => uint) public record issueConfigVersions;
+    mapping (string => Timelock) public record timelocks;
+    mapping (address => mapping (string => mapping (address => bool))) public record whitelist;
+    mapping (address => mapping (string => bool)) public record instantFunctions;
+    mapping (address => mapping (string => uint)) public record votingThresholds;
+    uint public defaultVotingThresholdBps = 6000;
+    uint public timelockDelay;
+    uint public configVersion;
+    bool public initialized = false;
+
+    constructor() Ownable(this) {}
+
+    function seedLegacyState(
+        address[] _initialAdmins,
+        address _token,
+        address _operator,
+        address _adminWithRow
+    ) external onlyOwner {
+        defaultVotingThresholdBps = 6000;
+        configVersion = 1;
+        initialized = true;
+        for (uint i = 0; i < _initialAdmins.length; i++) {
+            admins.push(_initialAdmins[i]);
+            adminMap[_initialAdmins[i]] = admins.length;
+        }
+        // Legacy rows written with zero epoch slots (unset in storage)
+        whitelist[_token]["mint"][_operator] = true;
+        whitelist[_token]["transfer"][_operator] = true;
+        whitelist[_token]["abortWithdrawal"][_adminWithRow] = true;
+    }
+
+    function upgradeViaOwner(address _newLogic) external onlyOwner {
+        address(this).call("setLogicContract", _newLogic);
+    }
+}
+
+contract record AdminRegistryV2Marker is AdminRegistry {
+    function v2Version() external pure returns (uint) {
+        return 2;
     }
 }
 
@@ -668,17 +729,15 @@ contract Describe_AdminRegistry {
         }
         require(renounceReverted, "Renouncing the registry's ownership should be rejected");
 
-        // A whitelist entry is no shortcut
+        // Whitelisting transferOwnership or setLogicContract on the registry is refused outright
         registry.castVoteOnIssue(address(registry), "addWhitelist", address(registry), "transferOwnership", address(user3));
-        user1.do(address(registry), "castVoteOnIssue", address(registry), "addWhitelist", address(registry), "transferOwnership", address(user3));
-        require(registry.whitelist(address(registry), "transferOwnership", address(user3)), "user3 should be whitelisted");
-        bool whitelistReverted = false;
-        try {
-            user3.do(address(registry), "castVoteOnIssue", address(registry), "transferOwnership", address(user3));
+        bool addWlReverted = false;
+        try user1.do(address(registry), "castVoteOnIssue", address(registry), "addWhitelist", address(registry), "transferOwnership", address(user3)) {
         } catch {
-            whitelistReverted = true;
+            addWlReverted = true;
         }
-        require(whitelistReverted, "A whitelisted account should not transfer the registry's ownership");
+        require(addWlReverted, "Should reject whitelisting transferOwnership on AdminRegistry");
+        require(!registry.whitelist(address(registry), "transferOwnership", address(user3)), "user3 must not be whitelisted");
 
         // Two of three admins pass the default threshold, but a transfer needs all three
         registry.castVoteOnIssue(address(registry), "transferOwnership", admin3);
@@ -1074,16 +1133,18 @@ contract Describe_AdminRegistry {
         voteToQueue(address(adminRegistry), "setVotingThreshold", address(token), "mint", 10000);
         executeQueued(address(adminRegistry), "setVotingThreshold", address(token), "mint", 10000);
 
-        bool reverted = false;
+        // Hardened H2: stale queued issue cannot execute after configVersion/threshold changed
+        bool execReverted = false;
         try {
-            user2.do(address(adminRegistry), "castVoteOnIssue", address(token), "mint", admin3, 1000e18);
+            adminRegistry.executeIssue(address(token), "mint", admin3, 1000e18);
         } catch {
-            reverted = true;
+            execReverted = true;
         }
-        require(reverted && issueExecutableAt(issueId) != 0, "A vote after the config change should not reset the queued issue");
+        require(execReverted && ERC20(token).balanceOf(admin3) == 0, "Stale queued issue must not execute after config change");
 
-        adminRegistry.executeIssue(address(token), "mint", admin3, 1000e18);
-        require(ERC20(token).balanceOf(admin3) == 1000e18, "Queued issue should execute without a quorum re-check");
+        // Hardened M1/M2: voting on the stale queued issue auto-clears it instead of wedging for 37 days
+        user2.do(address(adminRegistry), "castVoteOnIssue", address(token), "mint", admin3, 1000e18);
+        require(issueExecutableAt(issueId) == 0, "Stale queued issue should auto-clear on fresh vote");
     }
 
     function it_admin_registry_new_admins_can_cancel_a_queued_issue_before_its_delay_ends() {
@@ -1147,32 +1208,32 @@ contract Describe_AdminRegistry {
 
     function it_admin_registry_executes_instant_function_without_vote_or_queue() {
         enableTimelock();
-        voteToQueue(address(adminRegistry), "setInstantFunction", address(token), "mint", true);
-        executeQueued(address(adminRegistry), "setInstantFunction", address(token), "mint", true);
-        require(adminRegistry.instantFunctions(address(token), "mint"), "Instant function should be enabled");
+        voteToQueue(address(adminRegistry), "setInstantFunction", address(token), "ping", true);
+        executeQueued(address(adminRegistry), "setInstantFunction", address(token), "ping", true);
+        require(adminRegistry.instantFunctions(address(token), "ping"), "Instant function should be enabled");
 
-        string memory issueId = adminRegistry.getIssueId(address(token), "mint", admin3, 1000e18);
-        (bool executed, variadic result) = adminRegistry.castVoteOnIssue(address(token), "mint", admin3, 1000e18);
+        string memory issueId = adminRegistry.getIssueId(address(token), "ping", 7);
+        (bool executed, variadic result) = adminRegistry.castVoteOnIssue(address(token), "ping", 7);
 
         require(executed, "Instant function should execute immediately");
-        require(ERC20(token).balanceOf(admin3) == 1000e18, "Token should be minted immediately");
+        require(token.pingCount() == 7, "Instant operational function should execute immediately");
         require(!adminRegistry.currentIssues(issueId), "Instant function should not leave an active issue");
         require(adminRegistry.votesMap(issueId, admin1) == 0, "Instant function should not record a vote");
         assertTimelock(issueId, 0, 0, 0);
     }
 
     function it_admin_registry_instant_functions_are_admin_only() {
-        adminRegistry.castVoteOnIssue(address(adminRegistry), "setInstantFunction", address(token), "mint", true);
-        user1.do(address(adminRegistry), "castVoteOnIssue", address(adminRegistry), "setInstantFunction", address(token), "mint", true);
+        adminRegistry.castVoteOnIssue(address(adminRegistry), "setInstantFunction", address(token), "ping", true);
+        user1.do(address(adminRegistry), "castVoteOnIssue", address(adminRegistry), "setInstantFunction", address(token), "ping", true);
 
         bool reverted = false;
         try {
-            user3.do(address(adminRegistry), "castVoteOnIssue", address(token), "mint", admin3, 1000e18);
+            user3.do(address(adminRegistry), "castVoteOnIssue", address(token), "ping", 7);
         } catch {
             reverted = true;
         }
         require(reverted, "A non-admin should not run an instant function");
-        require(ERC20(token).balanceOf(admin3) == 0, "Token should not be minted");
+        require(token.pingCount() == 0, "Instant function should not run for non-admin");
     }
 
     function it_admin_registry_rejects_instant_governance_functions() {
@@ -1185,6 +1246,167 @@ contract Describe_AdminRegistry {
         }
         require(reverted, "Should reject instant governance functions");
         require(!adminRegistry.instantFunctions(address(adminRegistry), "setVotingThreshold"), "Governance function should not become instant");
+    }
+
+    function whitelistForMint(address _user) internal {
+        adminRegistry.castVoteOnIssue(address(adminRegistry), "addWhitelist", address(token), "mint", _user);
+        user1.do(address(adminRegistry), "castVoteOnIssue", address(adminRegistry), "addWhitelist", address(token), "mint", _user);
+    }
+
+    function it_admin_registry_revokes_all_whitelists_of_an_account() {
+        whitelistForMint(address(user2));
+        user2.do(address(adminRegistry), "castVoteOnIssue", address(token), "mint", admin3, 1e18);
+        require(ERC20(token).balanceOf(admin3) == 1e18, "Whitelisted account should mint");
+
+        adminRegistry.castVoteOnIssue(address(adminRegistry), "addPauseWhitelist", address(token), "transfer", address(user2));
+        user1.do(address(adminRegistry), "castVoteOnIssue", address(adminRegistry), "addPauseWhitelist", address(token), "transfer", address(user2));
+        require(adminRegistry.isPauseWhitelisted(address(token), "transfer", address(user2)), "Pause whitelist entry should be live");
+
+        adminRegistry.castVoteOnIssue(address(adminRegistry), "revokeAllWhitelists", address(user2));
+        user1.do(address(adminRegistry), "castVoteOnIssue", address(adminRegistry), "revokeAllWhitelists", address(user2));
+        require(!adminRegistry.isWhitelisted(address(token), "mint", address(user2)), "Entry should be revoked");
+        require(!adminRegistry.isPauseWhitelisted(address(token), "transfer", address(user2)), "Pause whitelist entry should be revoked");
+
+        bool reverted = false;
+        try {
+            user2.do(address(adminRegistry), "castVoteOnIssue", address(token), "mint", admin3, 1e18);
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "A revoked account should not mint");
+        require(ERC20(token).balanceOf(admin3) == 1e18, "Nothing should be minted after revocation");
+
+        // A fresh grant works again
+        whitelistForMint(address(user2));
+        user2.do(address(adminRegistry), "castVoteOnIssue", address(token), "mint", admin3, 1e18);
+        require(ERC20(token).balanceOf(admin3) == 2e18, "A new grant should be honoured");
+    }
+
+    function it_admin_registry_revoke_all_is_owner_only() {
+        bool reverted = false;
+        try {
+            user3.do(address(adminRegistry), "revokeAllWhitelists", address(user2));
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "Only the registry itself should revoke");
+    }
+
+    function it_admin_registry_whitelist_revocation_bypasses_timelock() {
+        whitelistForMint(address(user2));
+        enableTimelock();
+
+        adminRegistry.castVoteOnIssue(address(adminRegistry), "revokeAllWhitelists", address(user2));
+        (bool executed, ) = user1.do(address(adminRegistry), "castVoteOnIssue", address(adminRegistry), "revokeAllWhitelists", address(user2));
+        require(executed, "revokeAllWhitelists should bypass timelock once quorum passes");
+        require(!adminRegistry.isWhitelisted(address(token), "mint", address(user2)), "Revoked key must stop immediately under timelock");
+    }
+
+    function it_admin_registry_expires_whitelists_when_admin_status_changes() {
+        whitelistForMint(address(user3));
+        require(adminRegistry.isWhitelisted(address(token), "mint", address(user3)), "Entry should be live");
+
+        // user3 becomes an admin, then is swapped out for user2
+        adminRegistry.addAdmin(address(user3));
+        user1.do(address(adminRegistry), "addAdmin", address(user3));
+        require(!adminRegistry.isWhitelisted(address(token), "mint", address(user3)), "An active admin holds no whitelist entry");
+
+        adminRegistry.swapAdmin(address(user3), address(user2));
+        user1.do(address(adminRegistry), "swapAdmin", address(user3), address(user2));
+        require(adminRegistry.adminMap(address(user3)) == 0, "user3 should no longer be an admin");
+        require(!adminRegistry.isWhitelisted(address(token), "mint", address(user3)), "Entry should not come back for a former admin");
+
+        bool reverted = false;
+        try {
+            user3.do(address(adminRegistry), "castVoteOnIssue", address(token), "mint", admin3, 1e18);
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "A former admin should not use an old whitelist entry");
+    }
+
+    function it_admin_registry_blocks_cc1_transfer_via_whitelist_and_cc2b_signature_names() {
+        // Seed tokens owned directly by AdminRegistry
+        adminRegistry.castVoteOnIssue(address(token), "mint", address(adminRegistry), 500e18);
+        user1.do(address(adminRegistry), "castVoteOnIssue", address(token), "mint", address(adminRegistry), 500e18);
+
+        // Legacy pause exemption row on transfer must NEVER let user3 execute castVoteOnIssue(token, "transfer", ...)
+        adminRegistry.castVoteOnIssue(address(adminRegistry), "addWhitelist", address(token), "transfer", address(user3));
+        user1.do(address(adminRegistry), "castVoteOnIssue", address(adminRegistry), "addWhitelist", address(token), "transfer", address(user3));
+        require(adminRegistry.isPauseWhitelisted(address(token), "transfer", address(user3)), "Legacy pause read stays compatible");
+
+        bool transferBlocked = false;
+        try user3.do(address(adminRegistry), "castVoteOnIssue", address(token), "transfer", address(user3), 500e18) {
+        } catch {
+            transferBlocked = true;
+        }
+        require(transferBlocked, "CC-1: transfer via whitelist must revert");
+        require(ERC20(token).balanceOf(address(adminRegistry)) == 500e18, "AdminRegistry token balance must stay intact");
+
+        // CC-2b: signature-style names must be rejected on castVoteOnIssue
+        bool sigBlocked = false;
+        try adminRegistry.castVoteOnIssue(address(adminRegistry), "transferOwnership(address)", address(user3)) {
+        } catch {
+            sigBlocked = true;
+        }
+        require(sigBlocked, "CC-2b: signature-style function name must revert");
+
+        // Instant mint/burn refusal
+        adminRegistry.castVoteOnIssue(address(adminRegistry), "setInstantFunction", address(token), "mint", true);
+        bool instantMintBlocked = false;
+        try user1.do(address(adminRegistry), "castVoteOnIssue", address(adminRegistry), "setInstantFunction", address(token), "mint", true) {
+        } catch {
+            instantMintBlocked = true;
+        }
+        require(instantMintBlocked, "mint must not be allowed as an instant function");
+    }
+
+    function it_admin_registry_in_place_proxy_upgrade_preserves_legacy_rows_and_supermajority_upgrade() {
+        // 1. Deploy legacy 3d9d4d5f01-shaped logic behind a Proxy with 3 admins and pre-upgrade rows
+        Proxy liveProxy = new Proxy(address(new LegacyAdminRegistryV0()), address(this));
+        TestERC20 prodToken = new TestERC20("Prod", "PRD", address(liveProxy));
+        LegacyAdminRegistryV0(address(liveProxy)).seedLegacyState(
+            [address(this), address(user1), address(user2)],
+            address(prodToken),
+            address(user3),
+            address(user1)
+        );
+        // 2. Upgrade proxy in place to the new AdminRegistry logic (simulating live 0x100c upgrade)
+        AdminRegistry newLogic1 = new AdminRegistry();
+        Proxy(address(liveProxy)).setLogicContract(address(newLogic1));
+        Ownable(address(liveProxy)).transferOwnership(address(liveProxy));
+
+        AdminRegistry upgraded = AdminRegistry(address(liveProxy));
+
+        // 3. Legacy non-admin operator row works immediately with ZERO migration (unset epoch == unset epoch)
+        require(upgraded.isWhitelisted(address(prodToken), "mint", address(user3)), "Legacy operator row must remain active");
+        user3.do(address(upgraded), "castVoteOnIssue", address(prodToken), "mint", address(liveProxy), 100e18);
+        require(ERC20(prodToken).balanceOf(address(liveProxy)) == 100e18, "Legacy operator should mint without migration");
+
+        // 4. Legacy transfer pause row remains readable by isPauseWhitelisted, but CC-1 blocks castVoteOnIssue
+        require(upgraded.isPauseWhitelisted(address(prodToken), "transfer", address(user3)), "Legacy pause row stays readable");
+        bool cc1Blocked = false;
+        try user3.do(address(upgraded), "castVoteOnIssue", address(prodToken), "transfer", address(user3), 100e18) {
+        } catch {
+            cc1Blocked = true;
+        }
+        require(cc1Blocked, "CC-1 must block legacy transfer row immediately after upgrade");
+
+        // 5. Legacy admin-held whitelist row immediately returns false under isWhitelisted
+        require(!upgraded.isWhitelisted(address(prodToken), "abortWithdrawal", address(user1)), "Admin-held legacy row must lapse");
+
+        // 6. Configurable threshold controls setLogicContract (e.g. 75% -> 3 of 3), and a second upgrade succeeds
+        upgraded.castVoteOnIssue(address(upgraded), "setVotingThreshold", address(upgraded), "setLogicContract", 7500);
+        user1.do(address(upgraded), "castVoteOnIssue", address(upgraded), "setVotingThreshold", address(upgraded), "setLogicContract", 7500);
+
+        AdminRegistryV2Marker newLogic2 = new AdminRegistryV2Marker();
+        upgraded.castVoteOnIssue(address(upgraded), "setLogicContract", address(newLogic2));
+        (bool exec2, ) = user1.do(address(upgraded), "castVoteOnIssue", address(upgraded), "setLogicContract", address(newLogic2));
+        require(!exec2, "2 of 3 must not pass 75% threshold");
+
+        (bool exec3, ) = user2.do(address(upgraded), "castVoteOnIssue", address(upgraded), "setLogicContract", address(newLogic2));
+        require(exec3, "3 of 3 must complete second upgrade cleanly");
+        require(AdminRegistryV2Marker(address(liveProxy)).v2Version() == 2, "Proxy must dispatch to upgraded V2 logic");
     }
 
 }

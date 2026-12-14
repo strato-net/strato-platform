@@ -304,6 +304,10 @@ contract record MercataBridge is Ownable {
     /// @dev Key: (externalToken, externalChainId, targetStratoToken) -> action flags
     mapping(address => mapping(uint256 => mapping(address => DepositActionConfig))) public record depositActionConfigs;
 
+    /// @notice Tracks base tx hashes that were recorded via suffixed "<txHash>#<depositId>" window keys
+    /// @dev Appended at end of state variables for proxy upgrade safety; prevents cross-entrypoint aliasing
+    mapping(uint256 => mapping(string => bool)) public record suffixedDepositTxHashes;
+
 
     /* ===================================================================== */
     /*                            MODIFIERS                                  */
@@ -717,7 +721,8 @@ contract record MercataBridge is Ownable {
         address targetStratoToken
     ) internal view returns (bool) {
         AssetInfo a = assets[externalToken][externalChainId];
-        bool isDefaultRoute = targetStratoToken == a.stratoToken && a.enabled;
+        if (!a.enabled) return false;
+        bool isDefaultRoute = targetStratoToken == a.stratoToken;
         bool isExplicitRoute = assetRouteEnabled[externalToken][externalChainId][targetStratoToken];
         return isDefaultRoute || isExplicitRoute;
     }
@@ -838,6 +843,7 @@ contract record MercataBridge is Ownable {
             uint256 shares = SaveUSDSTVault(saveUsdstVault).deposit(usdstOut, d.stratoRecipient);
             uint256 actualShares = IERC20(saveUsdstVault).balanceOf(d.stratoRecipient) - sharesBefore;
             require(actualShares > 0 && actualShares == shares, "MB: autosave failed");
+            require(actualShares >= intent.minFinalOut, "MB: autosave slippage");
 
             emit AutoSavedUSDST(
                 externalChainId,
@@ -853,6 +859,8 @@ contract record MercataBridge is Ownable {
             require(action == DepositAction.AUTO_FORGE, "MB: invalid action");
             require(metalForge != address(0), "MB: metal forge not set");
             require(intent.actionToken != address(0), "MB: invalid metal token");
+            (bool metalEnabled,,) = MetalForge(metalForge).metalConfigs(intent.actionToken);
+            require(metalEnabled, "MB: metal disabled");
             IERC20(USDST_ADDRESS).approve(metalForge, usdstOut);
             uint256 metalBefore = IERC20(intent.actionToken).balanceOf(address(this));
             MetalForge(metalForge).mintMetal(intent.actionToken, USDST_ADDRESS, usdstOut, intent.minFinalOut);
@@ -953,6 +961,7 @@ contract record MercataBridge is Ownable {
         // This is because SolidVm does not support bytes32
         normalizedTxHash = externalTxHash.normalizeHex();
         require(deposits[externalChainId][normalizedTxHash].bridgeStatus == BridgeStatus.NONE, "MB: duplicate deposit");
+        require(!suffixedDepositTxHashes[externalChainId][normalizedTxHash], "MB: tx already recorded via window");
 
         AssetInfo a = assets[externalToken][externalChainId];
         _requireRouteEnabled(externalToken, externalChainId, targetStratoToken);
@@ -1176,7 +1185,10 @@ contract record MercataBridge is Ownable {
     ) internal {
         require(depositId > 0, "MB: invalid deposit id");
         require(externalTxHash.length > 0, "MB: invalid external tx hash");
-        string key = _depositKey(externalTxHash, depositId);
+        (string hashPart, bool hasId, uint256 parsedId) = _splitDepositKey(externalTxHash);
+        require(!hasId || parsedId == depositId, "MB: deposit key id mismatch");
+        string baseHash = hashPart.normalizeHex();
+        string key = _joinDepositKey(hashPart, hasId, parsedId);
         string keyForId = depositKeysById[externalChainId][depositRouter][depositId];
 
         if (deposits[externalChainId][key].bridgeStatus != BridgeStatus.NONE) {
@@ -1192,6 +1204,12 @@ contract record MercataBridge is Ownable {
             return;
         }
         require(bytes(keyForId).length == 0, "MB: deposit id reused");
+        if (hasId) {
+            require(deposits[externalChainId][baseHash].bridgeStatus == BridgeStatus.NONE, "MB: base tx already recorded");
+            suffixedDepositTxHashes[externalChainId][baseHash] = true;
+        } else {
+            require(!suffixedDepositTxHashes[externalChainId][baseHash], "MB: tx already recorded with deposit id");
+        }
 
         depositKeysById[externalChainId][depositRouter][depositId] = key;
         depositIdsByKey[externalChainId][key] = depositId;
@@ -1444,6 +1462,7 @@ contract record MercataBridge is Ownable {
         d.bridgeStatus = BridgeStatus.INITIATED;
         d.timestamp = block.timestamp;
         depositQuarantineReasons[externalChainId][key] = "";
+        _deleteDepositAction(externalChainId, key);
     }
 
     // ───────────── Withdrawal flow functions ─────────────
@@ -1496,7 +1515,7 @@ contract record MercataBridge is Ownable {
         id = ++withdrawalCounter;
 
         uint256 hotThreshold = hotWithdrawalThresholds[externalChainId][externalToken];
-        bool useHotWallet = externalTokenAmount <= hotThreshold && chains[externalChainId].hotWallet != address(0);
+        bool useHotWallet = stratoTokenAmount <= hotThreshold && chains[externalChainId].hotWallet != address(0);
 
         withdrawals[id] = WithdrawalInfo(
             BridgeStatus.INITIATED, "", externalChainId, externalRecipient, externalToken, externalTokenAmount, block.timestamp, msg.sender, stratoToken, stratoTokenAmount, block.timestamp, useHotWallet
@@ -1609,13 +1628,22 @@ contract record MercataBridge is Ownable {
 
         WithdrawalInfo w = withdrawals[id];
         uint256 currentTimestamp = block.timestamp;
+        address caller = msg.sender;
 
-        AdminRegistry admin = AdminRegistry(owner());
-        if (admin.whitelist(address(this), "abortWithdrawal", msg.sender)) {
+        bool isAuthorizedAbort = caller == owner();
+        if (!isAuthorizedAbort) {
+            try {
+                isAuthorizedAbort = AdminRegistry(owner()).isWhitelisted(address(this), "abortWithdrawal", caller);
+            } catch {
+                isAuthorizedAbort = false;
+            }
+        }
+        if (isAuthorizedAbort) {
             require(w.bridgeStatus == BridgeStatus.INITIATED || w.bridgeStatus == BridgeStatus.PENDING_REVIEW, "MB: not abortable");
         }
         else {
-            require(msg.sender == w.stratoSender, "MB: not sender");
+            require(!withdrawalsPaused, "MB: withdrawals paused");
+            require(caller == w.stratoSender, "MB: not sender");
             require(w.bridgeStatus == BridgeStatus.INITIATED, "MB: not abortable");
             require(currentTimestamp >= w.requestedAt + WITHDRAWAL_ABORT_DELAY, "MB: wait 48h");
         }
