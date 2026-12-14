@@ -45,6 +45,9 @@ contract record AdminRegistry is Ownable {
 
     event WhitelistGranted(address indexed target, string func, address indexed user);
     event WhitelistRevoked(address indexed target, string func, address indexed user);
+    event PauseWhitelistGranted(address indexed target, string func, address indexed user);
+    event PauseWhitelistRevoked(address indexed target, string func, address indexed user);
+    event AllWhitelistsRevoked(address indexed user);
     event VotingThresholdSet(address indexed target, string func, uint votingThresholdBps);
     event DefaultVotingThresholdSet(uint votingThresholdBps);
     event InstantFunctionSet(address indexed target, string func, bool enabled);
@@ -52,6 +55,12 @@ contract record AdminRegistry is Ownable {
     event ContractCreated(address indexed contractAddress, string contractName);
 
     bool public initialized = false;
+    // Bumped on every admin add/remove/swap so pre-admin or dormant admin whitelists never activate
+    mapping (address => uint) public record whitelistRevocationEpoch;
+    mapping (address => mapping (string => mapping (address => uint))) public record whitelistGrantedEpoch;
+    // Dedicated pause-exemption registry (never accepted by castVoteOnIssue)
+    mapping (address => mapping (string => mapping (address => bool))) public record pauseWhitelist;
+    mapping (address => mapping (string => mapping (address => uint))) public record pauseWhitelistGrantedEpoch;
 
     modifier onlyOnce() {
         require(!initialized, "AdminRegistry is already initialized");
@@ -92,7 +101,26 @@ contract record AdminRegistry is Ownable {
         return adminMap[_admin] > 0;
     }
 
+    function isWhitelisted(address _target, string _func, address _user) public view returns (bool) {
+        return adminMap[_user] == 0 &&
+            whitelist[_target][_func][_user] &&
+            whitelistGrantedEpoch[_target][_func][_user] == whitelistRevocationEpoch[_user];
+    }
+
+    function isPauseWhitelisted(address _target, string _func, address _user) public view returns (bool) {
+        if (adminMap[_user] != 0) return false;
+        if (
+            pauseWhitelist[_target][_func][_user] &&
+            pauseWhitelistGrantedEpoch[_target][_func][_user] == whitelistRevocationEpoch[_user]
+        ) {
+            return true;
+        }
+        // Backwards-compatible read of legacy pause exemptions already deployed on mainnet
+        return isWhitelisted(_target, _func, _user);
+    }
+
     function dismissIssue(string _issueId) external {
+        require(adminMap[msg.sender] != 0, "Only an active admin can dismiss an issue");
         require(currentIssues[_issueId], "Issue does not exist or is not active");
         require(timelocks[_issueId].executableAt == 0, "Cannot dismiss queued issue");
         require(votes[_issueId].length == 1, "Only issues with a single vote can be dismissed");
@@ -101,25 +129,77 @@ contract record AdminRegistry is Ownable {
         emit IssueDismissed(msg.sender, _issueId);
     }
 
+    function _requireCanonicalFuncName(string _func) internal pure {
+        bytes b = bytes(_func);
+        require(b.length > 0, "Function name cannot be empty");
+        require(
+            (b[0] >= 0x41 && b[0] <= 0x5a) ||
+            (b[0] >= 0x61 && b[0] <= 0x7a) ||
+            b[0] == 0x5f,
+            "Function name must be a bare identifier"
+        );
+        for (uint i = 1; i < b.length; i++) {
+            require(
+                (b[i] >= 0x41 && b[i] <= 0x5a) ||
+                (b[i] >= 0x61 && b[i] <= 0x7a) ||
+                (b[i] >= 0x30 && b[i] <= 0x39) ||
+                b[i] == 0x5f,
+                "Function name must be a bare identifier"
+            );
+        }
+    }
+
+    function _isForbiddenWhitelistGrant(address _target, string _func) internal view returns (bool) {
+        return _target == address(this) ||
+            _func == "setLogicContract" ||
+            _func == "transferOwnership" ||
+            _func == "renounceOwnership";
+    }
+
+    function _isTokenCustodyTransferFunc(string _func) internal pure returns (bool) {
+        return _func == "transfer" ||
+            _func == "transferFrom" ||
+            _func == "safeTransferFrom" ||
+            _func == "approve" ||
+            _func == "setApprovalForAll";
+    }
+
+    function _isForbiddenInstantFunction(address _target, string _func) internal view returns (bool) {
+        return _isForbiddenWhitelistGrant(_target, _func) ||
+            _isTokenCustodyTransferFunc(_func) ||
+            _func == "mint" ||
+            _func == "burn";
+    }
+
     function castVoteOnIssue(address _target, string _func, variadic _args) public returns (bool, variadic) {
+        _requireCanonicalFuncName(_func);
         // Ownership lives on the registry's Proxy, so its only route to owner-only calls on itself is through here
         if (_target == address(this)) {
             require(_func != "renounceOwnership", "AdminRegistry cannot renounce its ownership");
-            require(_func != "transferOwnership" || adminMap[msg.sender] != 0, "Only admins can vote to transfer AdminRegistry ownership");
+            require(
+                (_func != "transferOwnership" && _func != "setLogicContract") || adminMap[msg.sender] != 0,
+                "Only admins can vote on AdminRegistry ownership or upgrade"
+            );
         }
         string issueId = _getIssueId(_target, _func, _args);
         if (adminMap[msg.sender] != 0) {
-            // Instant functions skip the vote and the timelock
-            if (instantFunctions[_target][_func]) {
+            // Instant functions skip the vote and the timelock (defense-in-depth blocks privileged grants)
+            if (instantFunctions[_target][_func] && !_isForbiddenInstantFunction(_target, _func)) {
                 variadic ret = _executeIssue(issueId, _target, _func, _args);
                 return (true, ret);
             }
-            // A queued issue already passed, so a later config change doesn't reset it
-            require(timelocks[issueId].executableAt == 0, "Cannot vote on queued issue");
             // A registry upgraded from logic without config versions starts at version 0, so
             // its older issues are stale
             if (configVersion == 0) configVersion = 1;
-            if (issueConfigVersions[issueId] != configVersion) {
+            if (timelocks[issueId].executableAt != 0) {
+                bool isExpired = block.timestamp > timelocks[issueId].expiresAt;
+                bool isStaleConfig = issueConfigVersions[issueId] != configVersion;
+                bool lostQuorum = !_shouldExecute(issueId, _target, _func, _args);
+                // Auto-clear expired, stale-configVersion, or quorum-lost queued issues so issueId never wedges
+                require(isExpired || isStaleConfig || lostQuorum, "Cannot vote on queued issue");
+                _clearIssue(issueId);
+                issueConfigVersions[issueId] = configVersion;
+            } else if (issueConfigVersions[issueId] != configVersion) {
                 _clearIssue(issueId);
                 issueConfigVersions[issueId] = configVersion;
             }
@@ -134,8 +214,14 @@ contract record AdminRegistry is Ownable {
             }
 
             if (_shouldExecute(issueId, _target, _func, _args)) {
-                // Cancelling a queued issue has to beat its timelock
-                if (timelockDelay == 0 || (_target == address(this) && _func == "cancelIssue")) {
+                // Cancelling a queued issue or revoking whitelists must beat the timelock once quorum passes
+                bool bypassesTimelock = _target == address(this) && (
+                    _func == "cancelIssue" ||
+                    _func == "revokeAllWhitelists" ||
+                    _func == "removeWhitelist" ||
+                    _func == "removePauseWhitelist"
+                );
+                if (timelockDelay == 0 || bypassesTimelock) {
                     variadic ret = _executeIssue(issueId, _target, _func, _args);
                     return (true, ret);
                 }
@@ -143,29 +229,35 @@ contract record AdminRegistry is Ownable {
             }
             return (false, issueId);
         } else {
-            // Non-admin path: only execute if whitelisted
-            require(whitelist[_target][_func][msg.sender], "Only an admin or a whitelisted account can call castVoteOnIssue");
+            // Non-admin path: only execute if whitelisted in the user's current revocation epoch and not privileged
+            require(
+                isWhitelisted(_target, _func, msg.sender),
+                "Only an admin or a whitelisted account can call castVoteOnIssue"
+            );
+            require(!_isForbiddenWhitelistGrant(_target, _func), "Cannot execute privileged function via whitelist");
+            require(!_isTokenCustodyTransferFunc(_func), "Pause-exemption token transfer functions cannot execute via whitelist");
             variadic ret = _executeIssue(issueId, _target, _func, _args);
             return (true, ret);
         }
     }
 
     function _shouldExecute(string _issueId, address _target, string _func, variadic _args) internal returns (bool) {
-        // Handing the registry's ownership away takes every current admin
-        if (_target == address(this) && _func == "transferOwnership") {
-            uint currentAdminVotes = 0;
-            for (uint i = 0; i < votes[_issueId].length; i++) {
-                if (adminMap[votes[_issueId][i]] != 0) currentAdminVotes++;
-            }
-            return currentAdminVotes == admins.length;
+        // Count only live current admins across all actions so removed ex-admins never hold phantom quorum
+        uint currentAdminVotes = 0;
+        for (uint i = 0; i < votes[_issueId].length; i++) {
+            if (adminMap[votes[_issueId][i]] != 0) currentAdminVotes++;
         }
 
-        uint issueVotes = votes[_issueId].length;
+        // Handing the registry's ownership away takes every current admin;
+        // setLogicContract uses votingThresholds[address(this)]["setLogicContract"] (or default)
+        if (_target == address(this) && _func == "transferOwnership") {
+            return admins.length > 0 && currentAdminVotes == admins.length;
+        }
 
         uint votingThresholdBps = votingThresholds[_target][_func];
         if (votingThresholdBps == 0) votingThresholdBps = defaultVotingThresholdBps;
 
-        return 10000 * issueVotes >= votingThresholdBps * admins.length;
+        return admins.length > 0 && 10000 * currentAdminVotes >= votingThresholdBps * admins.length;
     }
 
     function _createIssue(string _issueId, address _target, string _func, variadic _args) internal {
@@ -176,15 +268,20 @@ contract record AdminRegistry is Ownable {
     }
 
     function executeIssue(address _target, string _func, variadic _args) external returns (variadic) {
+        _requireCanonicalFuncName(_func);
         string issueId = _getIssueId(_target, _func, _args);
         Timelock storage timelock = timelocks[issueId];
         require(timelock.executableAt != 0, "Issue is not queued");
         require(block.timestamp >= timelock.executableAt, "Timelock delay has not elapsed");
         require(block.timestamp <= timelock.expiresAt, "Queued issue has expired");
+        require(issueConfigVersions[issueId] == configVersion, "Queued issue config version is stale");
+        require(_shouldExecute(issueId, _target, _func, _args), "Queued issue no longer meets live quorum");
         return _executeIssue(issueId, _target, _func, _args);
     }
 
     function withdrawVote(address _target, string _func, variadic _args) external {
+        require(adminMap[msg.sender] != 0, "Only an active admin can withdraw a vote");
+        _requireCanonicalFuncName(_func);
         string issueId = _getIssueId(_target, _func, _args);
         require(currentIssues[issueId], "Issue does not exist or is not active");
         require(votesMap[issueId][msg.sender] != 0, "Caller has not voted on this issue");
@@ -259,6 +356,7 @@ contract record AdminRegistry is Ownable {
         require(adminMap[_admin] == 0, "Account is already an admin");
         admins.push(_admin);
         adminMap[_admin] = admins.length;
+        whitelistRevocationEpoch[_admin]++;
         configVersion++;
         emit AdminAdded(_admin);
     }
@@ -273,6 +371,7 @@ contract record AdminRegistry is Ownable {
         adminMap[_admin] = 0;
         admins[admins.length - 1] = address(0);
         admins.length -= 1;
+        whitelistRevocationEpoch[_admin]++;
         configVersion++;
         emit AdminRemoved(_admin);
     }
@@ -287,38 +386,20 @@ contract record AdminRegistry is Ownable {
         admins[index - 1] = _admin;
         adminMap[_admin] = index;
         adminMap[_adminToReplace] = 0;
+        whitelistRevocationEpoch[_adminToReplace]++;
+        whitelistRevocationEpoch[_admin]++;
         configVersion++;
         emit AdminSwapped(_adminToReplace, _admin);
     }
 
     function addWhitelist(address _target, string _func, address _user) external onlyOwner {
-        if (_target == address(this)) {
-            require(
-                _func != "addWhitelist" &&
-                _func != "removeWhitelist" &&
-                _func != "_addAdmin" &&
-                _func != "_clearIssue" &&
-                _func != "_clearTimelock" &&
-                _func != "_createIssue" &&
-                _func != "_executeIssue" &&
-                _func != "_queueIssue" &&
-                _func != "_removeAdmin" &&
-                _func != "_removeVote" &&
-                _func != "_shouldExecute" &&
-                _func != "_swapAdmin" &&
-                _func != "cancelIssue" &&
-                _func != "executeIssue" &&
-                _func != "setInstantFunction" &&
-                _func != "setTimelockDelay" &&
-                _func != "setVotingThreshold" &&
-                _func != "setDefaultVotingThresholdBps" &&
-                _func != "withdrawVote" &&
-                _func != "createContract" &&
-                _func != "createSaltedContract",
-                "Cannot whitelist internal governance functions"
-            );
-        }
+        _requireCanonicalFuncName(_func);
+        require(_target != address(0), "Invalid target address");
+        require(_user != address(0), "Invalid user address");
+        require(adminMap[_user] == 0, "Cannot whitelist an active admin");
+        require(!_isForbiddenWhitelistGrant(_target, _func), "Cannot whitelist internal governance or privileged functions");
         whitelist[_target][_func][_user] = true;
+        whitelistGrantedEpoch[_target][_func][_user] = whitelistRevocationEpoch[_user] + 0;
         emit WhitelistGranted(_target, _func, _user);
     }
 
@@ -328,7 +409,31 @@ contract record AdminRegistry is Ownable {
         emit WhitelistRevoked(_target, _func, _user);
     }
 
+    // Revokes every whitelist and pause-whitelist entry of an account at once, e.g. a rotated operator key
+    function revokeAllWhitelists(address _user) external onlyOwner {
+        require(_user != address(0), "Invalid user address");
+        whitelistRevocationEpoch[_user]++;
+        emit AllWhitelistsRevoked(_user);
+    }
+
+    function addPauseWhitelist(address _target, string _func, address _user) external onlyOwner {
+        _requireCanonicalFuncName(_func);
+        require(_target != address(0), "Invalid target address");
+        require(_user != address(0), "Invalid user address");
+        require(adminMap[_user] == 0, "Cannot whitelist an active admin");
+        pauseWhitelist[_target][_func][_user] = true;
+        pauseWhitelistGrantedEpoch[_target][_func][_user] = whitelistRevocationEpoch[_user] + 0;
+        emit PauseWhitelistGranted(_target, _func, _user);
+    }
+
+    function removePauseWhitelist(address _target, string _func, address _user) external onlyOwner {
+        require(pauseWhitelist[_target][_func][_user], "Pause whitelist entry does not exist");
+        pauseWhitelist[_target][_func][_user] = false;
+        emit PauseWhitelistRevoked(_target, _func, _user);
+    }
+
     function setVotingThreshold(address _target, string _func, uint _votingThresholdBps) external onlyOwner {
+        _requireCanonicalFuncName(_func);
         require(_votingThresholdBps > 0, "Voting threshold must be greater than 0");
         require(_votingThresholdBps <= 10000, "Voting threshold must be less than 100%");
         votingThresholds[_target][_func] = _votingThresholdBps;
@@ -345,7 +450,10 @@ contract record AdminRegistry is Ownable {
     }
 
     function setInstantFunction(address _target, string _func, bool _enabled) external onlyOwner {
-        require(_target != address(this), "Cannot add governance functions for instant execution");
+        if (_enabled) {
+            _requireCanonicalFuncName(_func);
+            require(!_isForbiddenInstantFunction(_target, _func), "Cannot add governance or privileged functions for instant execution");
+        }
         instantFunctions[_target][_func] = _enabled;
         emit InstantFunctionSet(_target, _func, _enabled);
     }

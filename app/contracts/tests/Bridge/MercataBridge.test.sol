@@ -47,6 +47,14 @@ contract TestUSDST is ERC20, Ownable {
     }
 }
 
+contract GasLoopToken {
+    function balanceOf(address) external pure returns (uint256) {
+        uint256 x = 0;
+        while (true) { x += 1; }
+        return x;
+    }
+}
+
 contract User {
     function do(address a, string f, variadic args) public returns (variadic) {
         variadic result = address(a).call(f, args);
@@ -1978,6 +1986,34 @@ contract Describe_MercataBridge {
         require(IERC20(address(usdstToken)).allowance(address(bridge), address(metalForge)) == allowanceBefore, "Fallback should restore allowance");
     }
 
+    function it_bridge_autoforge_unknown_action_token_falls_back() {
+        uint256 amount = 1000e18;
+        address recipient = address(new User());
+        string memory txHash = keccak256("autoforge gas loop transaction hash");
+
+        relayer.do(
+            address(adminRegistry),
+            "castVoteOnIssue",
+            address(bridge),
+            "depositWithAction",
+            externalChainId,
+            externalSender,
+            address(0x6666),
+            amount,
+            txHash,
+            recipient,
+            address(usdstToken),
+            uint(2),
+            address(new GasLoopToken()),
+            uint(0)
+        );
+        relayer.do(address(adminRegistry), "castVoteOnIssue", address(bridge), "confirmDeposit", externalChainId, txHash);
+
+        (BridgeStatus status,,,,,,,) = bridge.deposits(externalChainId, txHash.normalizeHex());
+        require(status == BridgeStatus.COMPLETED, "Deposit should be completed");
+        require(IERC20(address(usdstToken)).balanceOf(recipient) == amount, "Recipient should have received USDST as fallback");
+    }
+
     function it_bridge_autoforge_slippage_falls_back() {
         uint256 amount = 1000e18;
         address recipient = address(new User());
@@ -2329,6 +2365,84 @@ contract Describe_MercataBridge {
             senders[i] = externalSender;
         }
         relayer.do(address(adminRegistry), "castVoteOnIssue", address(bridge), "recordDepositWindow", externalChainId, lastBlock, ids, senders, tokens, amounts, hashes, recipients, targets, actions, actionTokens, minFinalOuts);
+    }
+
+    // ============ Security-fix regressions ============
+
+    function it_bridge_hot_wallet_threshold_compares_strato_amounts() {
+        // A 6-decimal external token with a hot threshold of 100 tokens (18-decimal units)
+        adminRegistry.castVoteOnIssue(address(bridge), "setAsset", true, externalChainId, 6, "External USDC", "EUSDC", address(0x7777), 1000000e18, address(usdstToken));
+        adminRegistry.castVoteOnIssue(address(bridge), "setHotWithdrawalThreshold", externalChainId, address(0x7777), 100e18);
+
+        adminRegistry.castVoteOnIssue(address(usdstToken), "mint", address(user1), 550e18);
+        user1.do(address(usdstToken), "approve", address(bridge), 550e18);
+        uint256 smallId = user1.do(address(bridge), "requestWithdrawal", externalChainId, externalRecipient, address(0x7777), address(usdstToken), 50e18);
+        uint256 largeId = user1.do(address(bridge), "requestWithdrawal", externalChainId, externalRecipient, address(0x7777), address(usdstToken), 500e18);
+
+        (,,,,,,,,,,, bool smallHot) = bridge.withdrawals(smallId);
+        (,,,,,,,,,,, bool largeHot) = bridge.withdrawals(largeId);
+        require(smallHot, "A withdrawal under the threshold should use the hot wallet");
+        require(!largeHot, "A withdrawal over the threshold should go to the main custody");
+    }
+
+    function it_bridge_rejects_one_source_tx_under_two_deposit_keys() {
+        // Legacy record first, then the window path with a deposit-id suffix
+        relayer.do(address(adminRegistry), "castVoteOnIssue", address(bridge), "deposit", externalChainId, externalSender, address(0x5555), 1e18, "0xd0b1e001", address(0x1111), address(testToken));
+        require(windowReverts(1100, 7, address(0x5555), 1e18, "0xd0b1e001#7", address(0x1111), address(testToken)), "suffixed key for a recorded tx should revert");
+        require(depositStatus("0xd0b1e001#7") == BridgeStatus.NONE, "second key must not be recorded");
+
+        // Window path with a suffix first, then the legacy record
+        recordOne(1100, 8, address(0x5555), 1e18, "0xd0b1e002#8", address(0x1111), address(testToken));
+        bool reverted = false;
+        try {
+            relayer.do(address(adminRegistry), "castVoteOnIssue", address(bridge), "deposit", externalChainId, externalSender, address(0x5555), 1e18, "0xd0b1e002", address(0x1111), address(testToken));
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "legacy record of a tx already recorded with an id should revert");
+        require(depositStatus("0xd0b1e002") == BridgeStatus.NONE, "second key must not be recorded");
+    }
+
+    function it_bridge_disabled_asset_closes_explicit_routes() {
+        adminRegistry.castVoteOnIssue(address(bridge), "setAssetRoute", address(0x5555), externalChainId, address(usdstToken), true);
+        relayer.do(address(adminRegistry), "castVoteOnIssue", address(bridge), "deposit", externalChainId, externalSender, address(0x5555), 1e18, "0xd15ab1ed01", address(0x1111), address(usdstToken));
+        require(depositStatus("0xd15ab1ed01") == BridgeStatus.INITIATED, "explicit route should accept deposits while the asset is enabled");
+
+        adminRegistry.castVoteOnIssue(address(bridge), "toggleAsset", address(0x5555), externalChainId, false);
+        bool reverted = false;
+        try {
+            relayer.do(address(adminRegistry), "castVoteOnIssue", address(bridge), "deposit", externalChainId, externalSender, address(0x5555), 1e18, "0xd15ab1ed02", address(0x1111), address(usdstToken));
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "explicit route of a disabled asset should reject deposits");
+    }
+
+    function it_bridge_paused_withdrawals_block_user_abort_but_not_relayer_or_owner() {
+        uint256 amount = 100e18;
+        adminRegistry.castVoteOnIssue(address(testToken), "mint", address(user1), 2 * amount);
+        user1.do(address(testToken), "approve", address(bridge), 2 * amount);
+        uint256 first = user1.do(address(bridge), "requestWithdrawal", externalChainId, externalRecipient, address(0x5555), address(testToken), amount);
+        uint256 second = user1.do(address(bridge), "requestWithdrawal", externalChainId, externalRecipient, address(0x5555), address(testToken), amount);
+
+        fastForward(172801);
+        adminRegistry.castVoteOnIssue(address(bridge), "setPause", false, true);
+
+        bool reverted = false;
+        try {
+            user1.do(address(bridge), "abortWithdrawal", first);
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "A user should not self-refund while withdrawals are paused");
+
+        relayer.do(address(bridge), "abortWithdrawal", first);
+        adminRegistry.castVoteOnIssue(address(bridge), "abortWithdrawal", second);
+        (BridgeStatus firstStatus,,,,,,,,,,,) = bridge.withdrawals(first);
+        (BridgeStatus secondStatus,,,,,,,,,,,) = bridge.withdrawals(second);
+        require(firstStatus == BridgeStatus.ABORTED, "Relayer should abort while paused");
+        require(secondStatus == BridgeStatus.ABORTED, "Owner should abort while paused");
+        require(IERC20(address(testToken)).balanceOf(address(user1)) == 2 * amount, "Both withdrawals should be refunded");
     }
 
     function recordOne(uint256 lastBlock, uint256 id, address token, uint256 amount, string hash, address recipient, address target) internal {
