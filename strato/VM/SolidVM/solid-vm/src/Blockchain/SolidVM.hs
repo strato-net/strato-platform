@@ -595,14 +595,35 @@ call' from to' fnCalltype functionName valList = do
                 _ -> pure ()
               checkIndices _ [] = pure ()
           checkIndices _varType valList
-          let args' = fromMaybe [] $ case (_varType, valList) of
+          forked <- storageCopyForkActive
+          let invalidIndex v = throw (TypeError "invalid index" $ T.unpack (renderValueShallow v))
+              -- Each argument names an entry, encoded as the same index
+              -- written in the contract would be: an array takes an
+              -- integer, a mapping any key 'indexPathPiece' accepts. An
+              -- argument that cannot index is an error, never a read of the
+              -- whole array or mapping.
+              entryPath typ (v : vs) = case (typ, v) of
+                (SVMType.Array inner _, SIntegral n) -> (MS.Index (BC.pack $ show n) :) <$> entryPath inner vs
+                (SVMType.Array _ _, _) -> invalidIndex v
+                (SVMType.Mapping _ _ inner _ _, _) -> maybe (invalidIndex v) (\piece -> (piece :) <$> entryPath inner vs) $ indexPathPiece v
+                _ -> maybe (invalidIndex v) (\piece -> (piece :) <$> entryPath typ vs) $ indexPathPiece v
+              entryPath _ [] = pure []
+          args' <-
+            if forked
+              then case _varType of
+                SVMType.Array _ _ -> entryPath _varType valList
+                SVMType.Mapping _ _ _ _ _ -> entryPath _varType valList
+                _ -> pure []
+              -- Before the fork a bytes32 key, like any argument that could
+              -- not index, was dropped and the whole variable read.
+              else pure . fromMaybe [] $ case (_varType, valList) of
                 ((SVMType.Array _ _), oa) -> for oa $ \case
                   SIntegral n -> Just . MS.Index . BC.pack $ show n
                   _ -> Nothing
                 ((SVMType.Mapping _ _ _ _ _), oa) ->
-                  traverse convertValueToStoragePathPiece oa
+                  traverse legacyGetterIndex oa
                 _ -> Nothing
-              returnType = \case
+          let returnType = \case
                 SVMType.Array t _ -> returnType t
                 SVMType.Mapping _ _ t _ _ -> returnType t
                 t -> t
@@ -651,14 +672,23 @@ call' from to' fnCalltype functionName valList = do
     addDelegatecall storageAddress hsh (labelToText $ contract ^. CC.contractName)
   logFunctionCall valList storageAddress contract functionName f
   where
-    convertValueToStoragePathPiece :: Value -> Maybe MS.StoragePathPiece
-    convertValueToStoragePathPiece v =
-      case v of
-        SIntegral i -> Just $ MS.Index $ BC.pack $ show i
-        SString s -> Just $ MS.Index $ DT.encodeUtf8 $ T.pack s
-        SAddress a _ -> Just $ MS.Index $ BC.pack $ show a
-        SBool b -> Just $ MS.Index $ bool "false" "true" b
-        _ -> Nothing
+    -- The getter's keys before 'storageCopyForkActive': no bytes32.
+    legacyGetterIndex :: Value -> Maybe MS.StoragePathPiece
+    legacyGetterIndex = \case
+      SBytes _ -> Nothing
+      v -> indexPathPiece v
+
+-- | The storage path piece that a value names as an array index or mapping
+-- key, both inside the contract ('expToPath') and as an argument of a public
+-- getter; 'Nothing' for a value that cannot index.
+indexPathPiece :: Value -> Maybe MS.StoragePathPiece
+indexPathPiece = \case
+  SAddress a _ -> Just . MS.Index . BC.pack $ show a
+  SIntegral i -> Just . MS.Index . BC.pack $ show i
+  SBool b -> Just . MS.Index $ bool "false" "true" b
+  SString s -> Just . MS.Index . DT.encodeUtf8 $ T.pack s
+  SBytes bs -> Just $ MS.Index bs -- bytes32 keys in mappings
+  _ -> Nothing
 
 callWithResult :: MonadSM m => Address -> Address -> CC.FunctionCallType -> SolidString -> ValList -> m (Maybe Value)
 callWithResult from to fnCalltype functionName valList = call' from to fnCalltype functionName valList
@@ -1174,13 +1204,9 @@ expToPath x@(CC.IndexAccess _ parent mIndex) = do
   -- Helium network ID = 114784819836269
   -- Blocks before 25000 on helium have TXs that relied on the buggy behavior, so preserve it there
   let isHeliumPreFork = Conf.networkID (networkConfig ethConf) == 114784819836269 && currentBlockNum < 25000
-  pure . MS.snoc parPath $ case idx of
-    SAddress a _ -> MS.Index . BC.pack $ show a
-    SIntegral i -> MS.Index . BC.pack $ show i
-    SBool b -> MS.Index $ bool "false" "true" b
-    SString s -> MS.Index . DT.encodeUtf8 $ T.pack s
-    SBytes bs -> MS.Index bs  -- bytes32 keys in mappings
-    SReference _
+  pure . MS.snoc parPath $ case (indexPathPiece idx, idx) of
+    (Just piece, _) -> piece
+    (_, SReference _)
       | isHeliumPreFork -> throw (TypeError "invalid index" $ T.unpack (renderValueShallow idx))  -- Preserve old buggy behavior for pre-fork blocks
       | otherwise -> MS.Index . BC.pack $ "0"  -- Uninitialized storage defaults to 0
     _ -> throw (TypeError "invalid index" $ T.unpack (renderValueShallow idx))
