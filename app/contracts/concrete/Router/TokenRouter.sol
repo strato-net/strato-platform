@@ -196,7 +196,7 @@ contract record TokenRouter is Ownable {
         address currentToken = tokenIn;
         for (uint256 i = 0; i < steps.length; i++) {
             RouteStepData step = steps[i];
-            require(step.action != RouteAction.NONE, "TR: invalid action");
+            require(step.action != uint256(RouteAction.NONE), "TR: invalid action");
             require(step.target != address(0), "TR: zero target");
             require(step.tokenIn == currentToken, "TR: route discontinuity");
             require(step.tokenOut != address(0) && step.tokenOut != step.tokenIn, "TR: invalid output token");
@@ -249,9 +249,9 @@ contract record TokenRouter is Ownable {
         require(inputBalanceBefore >= amountIn, "TR: insufficient step input");
         require(IERC20(step.tokenIn).approve(step.target, amountIn), "TR: approval failed");
 
-        if (step.action == RouteAction.SWAP_V2) {
+        if (step.action == uint256(RouteAction.SWAP_V2)) {
             Pool(step.target).swap(step.direction, amountIn, step.minAmountOut, deadline);
-        } else if (step.action == RouteAction.SWAP_STABLE) {
+        } else if (step.action == uint256(RouteAction.SWAP_STABLE)) {
             StablePool(step.target).exchange(
                 step.parameter1,
                 step.parameter2,
@@ -259,7 +259,7 @@ contract record TokenRouter is Ownable {
                 step.minAmountOut,
                 address(this)
             );
-        } else if (step.action == RouteAction.SWAP_V3) {
+        } else if (step.action == uint256(RouteAction.SWAP_V3)) {
             require(amountIn <= 2 ** 255 - 1, "TR: v3 amount overflow");
             PoolV3(step.target).swap(
                 address(this),
@@ -269,13 +269,13 @@ contract record TokenRouter is Ownable {
                 step.minAmountOut,
                 deadline
             );
-        } else if (step.action == RouteAction.PSM_MINT) {
+        } else if (step.action == uint256(RouteAction.PSM_MINT)) {
             DirectMintPSM(step.target).mint(amountIn, step.tokenIn);
-        } else if (step.action == RouteAction.FORGE) {
+        } else if (step.action == uint256(RouteAction.FORGE)) {
             MetalForge(step.target).mintMetal(step.tokenOut, step.tokenIn, amountIn, step.minAmountOut);
-        } else if (step.action == RouteAction.SAVE) {
+        } else if (step.action == uint256(RouteAction.SAVE)) {
             SaveUSDSTVault(step.target).deposit(amountIn, address(this));
-        } else if (step.action == RouteAction.YIELD_VAULT_DEPOSIT) {
+        } else if (step.action == uint256(RouteAction.YIELD_VAULT_DEPOSIT)) {
             YieldVault(step.target).deposit(amountIn, address(this));
         } else {
             revert("TR: invalid action");
@@ -291,7 +291,7 @@ contract record TokenRouter is Ownable {
     }
 
     function _validateStep(RouteStepData step) internal {
-        if (step.action == RouteAction.SWAP_V2) {
+        if (step.action == uint256(RouteAction.SWAP_V2)) {
             Pool pool = Pool(step.target);
             require(address(pool.poolFactory()) == address(poolFactory), "TR: invalid v2 factory");
             if (!_factoryHasPool(step.tokenIn, step.tokenOut, step.target)) {
@@ -300,7 +300,7 @@ contract record TokenRouter is Ownable {
             address expectedIn = step.direction ? address(pool.tokenA()) : address(pool.tokenB());
             address expectedOut = step.direction ? address(pool.tokenB()) : address(pool.tokenA());
             require(step.tokenIn == expectedIn && step.tokenOut == expectedOut, "TR: invalid v2 pair");
-        } else if (step.action == RouteAction.SWAP_STABLE) {
+        } else if (step.action == uint256(RouteAction.SWAP_STABLE)) {
             StablePool pool = StablePool(step.target);
             require(pool.getPoolFactory() == address(poolFactory), "TR: invalid stable factory");
             if (!_factoryHasPool(step.tokenIn, step.tokenOut, step.target)) {
@@ -312,7 +312,7 @@ contract record TokenRouter is Ownable {
                 address(pool.coins(step.parameter2)) == step.tokenOut,
                 "TR: invalid stable pair"
             );
-        } else if (step.action == RouteAction.SWAP_V3) {
+        } else if (step.action == uint256(RouteAction.SWAP_V3)) {
             PoolV3 pool = PoolV3(step.target);
             require(address(pool.poolV3Factory()) == address(poolV3Factory), "TR: invalid v3 factory");
             require(
@@ -323,16 +323,16 @@ contract record TokenRouter is Ownable {
             address expectedIn = step.direction ? address(pool.token0()) : address(pool.token1());
             address expectedOut = step.direction ? address(pool.token1()) : address(pool.token0());
             require(step.tokenIn == expectedIn && step.tokenOut == expectedOut, "TR: invalid v3 pair");
-        } else if (step.action == RouteAction.PSM_MINT) {
+        } else if (step.action == uint256(RouteAction.PSM_MINT)) {
             require(step.target == address(directMintPsm), "TR: invalid psm");
             require(step.tokenOut == directMintPsm.mintableToken(), "TR: invalid psm output");
-        } else if (step.action == RouteAction.FORGE) {
+        } else if (step.action == uint256(RouteAction.FORGE)) {
             require(step.target == address(metalForge), "TR: invalid forge");
-        } else if (step.action == RouteAction.SAVE) {
+        } else if (step.action == uint256(RouteAction.SAVE)) {
             require(step.target == address(saveUsdstVault), "TR: invalid save vault");
             require(step.tokenIn == saveUsdstVault.asset(), "TR: invalid save asset");
             require(step.tokenOut == address(saveUsdstVault), "TR: invalid save output");
-        } else if (step.action == RouteAction.YIELD_VAULT_DEPOSIT) {
+        } else if (step.action == uint256(RouteAction.YIELD_VAULT_DEPOSIT)) {
             require(approvedYieldVaults[step.target], "TR: unapproved yield vault");
             require(step.tokenIn == YieldVault(step.target).asset(), "TR: invalid yield vault asset");
             require(step.tokenOut == step.target, "TR: invalid yield vault output");

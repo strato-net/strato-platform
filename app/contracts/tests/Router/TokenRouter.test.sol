@@ -561,7 +561,7 @@ contract Describe_TokenRouter {
             address(yieldVault),
             address(usdst),
             address(yieldVault),
-            50e18
+            50e18 - 1000
         );
 
         Token(address(usdst)).approve(address(router), 50e18);
@@ -572,9 +572,10 @@ contract Describe_TokenRouter {
             address(this),
             steps,
             block.timestamp + 300,
-            50e18
+            50e18 - 1000
         );
-        require(amountOut == 50e18, "Unexpected yield vault output");
+        // The first deposit into the vault locks 1,000 shares.
+        require(amountOut == 50e18 - 1000, "Unexpected yield vault output");
     }
 
     function it_routes_into_save_usdst() {
@@ -678,6 +679,60 @@ contract Describe_TokenRouter {
         require(
             saveVault.balanceOf(address(this)) == 0,
             "Shares should roll back"
+        );
+    }
+
+    function it_rejects_an_unapproved_yield_vault_and_a_wrong_save_target() {
+        router.setYieldVault(address(yieldVault), false);
+        RouteStep[] steps = new RouteStep[](1);
+        steps[0] = _step(
+            RouteAction.YIELD_VAULT_DEPOSIT,
+            address(yieldVault),
+            address(usdst),
+            address(yieldVault),
+            1
+        );
+        uint256 beforeBalance = Token(address(usdst)).balanceOf(address(this));
+        Token(address(usdst)).approve(address(router), 50e18);
+        bool reverted = false;
+        try router.executeRoute(
+            address(usdst),
+            address(yieldVault),
+            50e18,
+            address(this),
+            steps,
+            block.timestamp + 300,
+            1
+        ) {
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "Unapproved yield vault should revert");
+
+        steps[0] = _step(
+            RouteAction.SAVE,
+            address(yieldVault),
+            address(usdst),
+            address(yieldVault),
+            1
+        );
+        reverted = false;
+        try router.executeRoute(
+            address(usdst),
+            address(yieldVault),
+            50e18,
+            address(this),
+            steps,
+            block.timestamp + 300,
+            1
+        ) {
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "Save step to another vault should revert");
+        require(
+            Token(address(usdst)).balanceOf(address(this)) == beforeBalance,
+            "Input should not move"
         );
     }
 
