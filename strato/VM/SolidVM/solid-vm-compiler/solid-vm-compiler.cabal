@@ -42,3 +42,22 @@ library
     , text
     , transformers
   default-language: Haskell2010
+
+test-suite solid-vm-compiler-spec
+  type: exitcode-stdio-1.0
+  main-is: Main.hs
+  other-modules:
+      ImportPathSpec
+      Paths_solid_vm_compiler
+  hs-source-dirs:
+      tests/
+  build-depends:
+      base
+    , containers
+    , hspec
+    , monad-alter
+    , solid-vm-compiler
+    , solid-vm-model
+    , text
+    , transformers
+  default-language: Haskell2010
