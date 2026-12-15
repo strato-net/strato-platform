@@ -94,7 +94,7 @@ The STRATO Vault (`strato/vault`) holds users' private keys custodially and sign
 | Aspect | How it works |
 |---|---|
 | Storage | Keys are encrypted at rest with a NaCl SecretBox key derived from the Vault password, and stored per (user, identity provider) in Postgres |
-| Shared Vault | Nodes use `https://vault.blockapps.net:8093/strato/v2.3` by default (`--vaultUrl`). A node's metadata (`/strato-api/eth/v1.2/metadata`, field `urls.vault`) shows which Vault it uses. |
+| Shared Vault | Nodes use `https://vault.strato.nexus/strato/v2.3` by default (`--vaultUrl`). Nodes set up with an older default have `https://vault.blockapps.net:8093/strato/v2.3` in `.ethereumH/ethconf.yaml`; change it to the new URL, because `vault.blockapps.net:8093` is being retired. A node's metadata (`/strato-api/eth/v1.2/metadata`, field `urls.vault`) shows which Vault it uses. |
 | Node key | During setup, `strato-setup` fetches the node's key from the Vault with the node's client credentials, and creates it if missing (`--generateKey`, default `true`) |
 | User keys | Created with `POST /strato/v2.3/key`, which nginx forwards to the Vault with the user's token. On a user's first visit, the app backend and apex both look up the user's key and create it if none exists. |
 | Signing | `POST /bloc/v2.2/transaction` (and its alias `/strato/v2.3/transaction`) signs server-side with the user's Vault key. `/strato/v2.3/signature` exposes Vault signing to authenticated clients. |
