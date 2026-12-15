@@ -94,6 +94,10 @@ describe("ExternalAssetDepositRouter", function () {
       "DepositRouted",
     ]);
     expect(standardEvents[0].args.depositId).to.equal(2);
+    const tokenCommitment = await router.depositCommitment(await token.getAddress(), user.address, amount);
+    expect(await router.depositCommitments(1)).to.equal(tokenCommitment);
+    expect(await router.depositCommitments(2)).to.equal(tokenCommitment);
+    expect(await router.depositCommitments(3)).to.equal(ethers.ZeroHash);
     expect(await router.version()).to.equal("1.0.0");
   });
 
@@ -132,6 +136,9 @@ describe("ExternalAssetDepositRouter", function () {
     expect(events[0].args.minFinalOut).to.equal(1);
     expect(await ethers.provider.getBalance(vault.address)).to.equal(
       vaultBalanceBefore + amount
+    );
+    expect(await router.depositCommitments(1)).to.equal(
+      await router.depositCommitment(ethers.ZeroAddress, user.address, amount)
     );
   });
 

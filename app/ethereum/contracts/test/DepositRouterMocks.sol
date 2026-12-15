@@ -42,3 +42,11 @@ contract MockPermit2 {
         );
     }
 }
+
+contract MockDepositCommitments {
+    mapping(uint256 => bytes32) public depositCommitments;
+
+    function setDepositCommitment(uint256 depositId, bytes32 commitment) external {
+        depositCommitments[depositId] = commitment;
+    }
+}

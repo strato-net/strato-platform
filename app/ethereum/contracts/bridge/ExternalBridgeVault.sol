@@ -11,6 +11,10 @@ import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 
+interface IDepositCommitments {
+    function depositCommitments(uint256 depositId) external view returns (bytes32);
+}
+
 /// @title ExternalBridgeVault
 /// @notice Holds canonical external assets and releases them against threshold-signed STRATO withdrawal authorizations.
 contract ExternalBridgeVault is
@@ -95,6 +99,8 @@ contract ExternalBridgeVault is
     uint256 public maxAuthorizationValiditySeconds;
     mapping(bytes32 => bool) public refundedDeposits;
     mapping(bytes32 => uint256) public depositRefundApprovalDeadline;
+    // Deposit routers whose stored deposit commitments this vault accepts for refunds.
+    mapping(address => bool) public depositRouters;
 
     struct DepositRefundAuthorization {
         uint256 sourceChainId;
@@ -145,6 +151,11 @@ contract ExternalBridgeVault is
         if (a.signerSetVersion != signerSetVersion) revert StaleSignerSet();
         bytes32 refundId = depositRefundId(a.depositRouter, a.depositId);
         if (refundedDeposits[refundId]) revert InvalidReservationState();
+        if (!depositRouters[a.depositRouter]) revert DepositRouterDisabled();
+        if (
+            IDepositCommitments(a.depositRouter).depositCommitments(a.depositId) !=
+            keccak256(abi.encode(a.token, a.recipient, a.amount))
+        ) revert InvalidDepositCommitment();
         _verifyAttestationSignatures(_hashTypedDataV4(keccak256(abi.encode(DEPOSIT_REFUND_TYPEHASH, a))), signatures);
         bytes32 reviewDigest = depositRefundReviewDigest(a);
         if (depositRefundApprovalDeadline[reviewDigest] < a.deadline) revert DepositRefundApprovalRequired();
@@ -207,6 +218,7 @@ contract ExternalBridgeVault is
         address indexed sourceBridge,
         bool enabled
     );
+    event DepositRouterUpdated(address indexed depositRouter, bool enabled);
 
     error InvalidAddress();
     error InvalidAmount();
@@ -224,6 +236,8 @@ contract ExternalBridgeVault is
     error InsufficientLiquidity();
     error LargeWithdrawalApprovalRequired();
     error DepositRefundApprovalRequired();
+    error DepositRouterDisabled();
+    error InvalidDepositCommitment();
     error InvalidReservationState();
     error ReservationNotExpired();
     error ETHTransferFailed();
@@ -481,6 +495,15 @@ contract ExternalBridgeVault is
         }
         sourceBridges[sourceChainId][sourceBridge] = enabled;
         emit SourceBridgeUpdated(sourceChainId, sourceBridge, enabled);
+    }
+
+    function setDepositRouter(
+        address depositRouter,
+        bool enabled
+    ) external onlyRole(POLICY_ADMIN_ROLE) {
+        if (depositRouter == address(0)) revert InvalidAddress();
+        depositRouters[depositRouter] = enabled;
+        emit DepositRouterUpdated(depositRouter, enabled);
     }
 
     function setAttestationSigner(

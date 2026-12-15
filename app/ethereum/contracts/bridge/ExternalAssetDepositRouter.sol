@@ -45,6 +45,8 @@ contract ExternalAssetDepositRouter is
     mapping(address => TokenConfig) public tokenConfig;
     // key: external token => target STRATO token => permitted route
     mapping(address => mapping(address => bool)) public routePermitted;
+    // Commitment to each deposit's token, sender and amount, checked by the vault before a refund.
+    mapping(uint256 => bytes32) public depositCommitments;
 
     // ============ Structs ============
     struct TokenConfig {
@@ -263,6 +265,11 @@ contract ExternalAssetDepositRouter is
 
         if (depositedAmount == 0) revert ZeroAmount();
         if (depositedAmount < request.amount) revert FeesNotSupported();
+        depositCommitments[id] = depositCommitment(request.token, msg.sender, depositedAmount);
+    }
+
+    function depositCommitment(address token, address sender, uint256 amount) public pure returns (bytes32) {
+        return keccak256(abi.encode(token, sender, amount));
     }
 
     // using address(0) for ETH
@@ -332,6 +339,7 @@ contract ExternalAssetDepositRouter is
 
         (bool success, ) = vault.call{value: msg.value}("");
         if (!success) revert ETHTransferFailed();
+        depositCommitments[id] = depositCommitment(address(0), msg.sender, msg.value);
     }
 
     function setMinDepositAmount(

@@ -524,8 +524,16 @@ describe("ExternalBridgeVault", function () {
       ["token", "address"], ["recipient", "address"], ["amount", "uint256"],
       ["deadline", "uint256"], ["signerSetVersion", "uint256"],
     ].map(([name, type]) => ({ name, type })) };
+    let depositRouter;
+    const commitment = (a) => ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(
+      ["address", "address", "uint256"], [a.token, a.recipient, a.amount]));
+    beforeEach(async function () {
+      depositRouter = await (await ethers.getContractFactory("MockDepositCommitments")).deploy();
+      await vault.connect(policyAdmin).setDepositRouter(await depositRouter.getAddress(), true);
+    });
     async function refund(overrides = {}) {
-      const a = { ...await buildAuthorization(), depositRouter: other.address, depositId: 1n, ...overrides };
+      const a = { ...await buildAuthorization(), depositRouter: await depositRouter.getAddress(), depositId: 1n, ...overrides };
+      await depositRouter.setDepositCommitment(a.depositId, commitment(a));
       const domain = { name: "ExternalBridgeVault", version: "1", chainId: a.destinationChainId, verifyingContract: await vault.getAddress() };
       const signers = [signerOne, signerTwo].sort((x, y) => x.address.toLowerCase().localeCompare(y.address.toLowerCase()));
       return [a, await Promise.all(signers.map(signer => signer.signTypedData(domain, refundTypes, a)))];
@@ -556,6 +564,7 @@ describe("ExternalBridgeVault", function () {
       await vault.connect(largeWithdrawalApprover).approveDepositRefund(digest, a.deadline);
       const changed = await refund({ amount: a.amount + 1n });
       await expect(vault.refundDeposit(...changed)).to.be.revertedWithCustomError(vault, "DepositRefundApprovalRequired");
+      await depositRouter.setDepositCommitment(a.depositId, commitment(a));
       await vault.connect(largeWithdrawalApprover).revokeDepositRefundApproval(digest);
       await expect(vault.refundDeposit(a, signatures)).to.be.revertedWithCustomError(vault, "DepositRefundApprovalRequired");
       await approveRefund(a);
@@ -572,12 +581,31 @@ describe("ExternalBridgeVault", function () {
       }
       expect(await token.balanceOf(recipient.address)).to.equal(0n);
     });
+    it("refunds only what an allowlisted router recorded for the deposit", async function () {
+      const [a, signatures] = await refund();
+      await approveRefund(a);
+      for (const changed of [{ amount: a.amount + 1n }, { recipient: other.address }, { token: ethers.ZeroAddress }]) {
+        await depositRouter.setDepositCommitment(a.depositId, commitment({ ...a, ...changed }));
+        await expect(vault.refundDeposit(a, signatures)).to.be.revertedWithCustomError(vault, "InvalidDepositCommitment");
+      }
+      await depositRouter.setDepositCommitment(a.depositId, ethers.ZeroHash);
+      await expect(vault.refundDeposit(a, signatures)).to.be.revertedWithCustomError(vault, "InvalidDepositCommitment");
+      await depositRouter.setDepositCommitment(a.depositId, commitment(a));
+
+      await expect(vault.connect(other).setDepositRouter(a.depositRouter, false)).to.be.reverted;
+      await expect(vault.connect(policyAdmin).setDepositRouter(a.depositRouter, false))
+        .to.emit(vault, "DepositRouterUpdated").withArgs(a.depositRouter, false);
+      await expect(vault.refundDeposit(a, signatures)).to.be.revertedWithCustomError(vault, "DepositRouterDisabled");
+      await vault.connect(policyAdmin).setDepositRouter(a.depositRouter, true);
+      await expect(vault.connect(executor).refundDeposit(a, signatures)).to.changeTokenBalances(token, [vault, recipient], [-100n, 100n]);
+    });
+
     it("protects reserved liquidity and leaves a failed refund retryable", async function () {
       await reserve(await buildAuthorization());
       const args = await refund({ amount: 4950n });
       const digest = await approveRefund(args[0]);
       await expect(vault.refundDeposit(...args)).to.be.revertedWithCustomError(vault, "InsufficientLiquidity");
-      expect(await vault.refundedDeposits(await vault.depositRefundId(other.address, 1))).to.equal(false);
+      expect(await vault.refundedDeposits(await vault.depositRefundId(await depositRouter.getAddress(), 1))).to.equal(false);
       expect(await vault.depositRefundApprovalDeadline(digest)).to.equal(args[0].deadline);
       await token.mint(await vault.getAddress(), 100n);
       await vault.refundDeposit(...args);
