@@ -418,6 +418,7 @@ compileExpressionBody sc chargeDestination e = case e of
                                         (constantFunction (EMIT_BEGIN (originAddress)
                                         EMIT_END))))
   S.MemberAccess _ (S.Variable _ "block") m -> parentMember $ case m of
+    "chainid" -> pure $ CE TInt (constantFunction (EMIT_BEGIN (blockChainId) EMIT_END))
     "number" -> pure $ CE TInt ((
                                    (constantFunction (EMIT_BEGIN (blockNumber)
                                    EMIT_END))))

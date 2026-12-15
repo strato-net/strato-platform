@@ -13,6 +13,7 @@ import Blockchain.SolidVM.SM (SM)
 import qualified Blockchain.SolidVM.SM as SM
 import qualified Blockchain.SolidVM.Environment as ExecutionEnv
 import qualified Blockchain.Data.BlockHeader as BlockHeader
+import qualified Blockchain.EthConf as Conf
 import Blockchain.DB.SolidStorageDB
 import Blockchain.SolidVM.Exception (SolidException (InvalidWrite))
 import qualified Blockchain.SolidVM.Exception as Exception
@@ -436,6 +437,9 @@ originAddress = ExecutionEnv.origin <$> SM.getEnv
 
 blockNumber :: SM Integer
 blockNumber = BlockHeader.number . ExecutionEnv.blockHeader <$> SM.getEnv
+
+blockChainId :: SM Integer
+blockChainId = pure (Conf.networkID (Conf.networkConfig Conf.ethConf))
 
 blockTimestamp :: SM Integer
 blockTimestamp = round . utcTimeToPOSIXSeconds . BlockHeader.timestamp . ExecutionEnv.blockHeader <$> SM.getEnv
