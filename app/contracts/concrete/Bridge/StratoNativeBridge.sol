@@ -241,6 +241,17 @@ contract record StratoNativeBridge is Ownable {
         uint256 previousBlock,
         uint256 newBlock
     );
+    // Smallest withdrawal an asset accepts, in STRATO token units. Zero means no minimum.
+    mapping(address => mapping(uint256 => uint256)) public record minPerWithdrawal;
+    event MinPerWithdrawalUpdated(address stratoToken, uint256 externalChainId, uint256 minPerWithdrawal);
+
+    function setMinPerWithdrawal(address stratoToken, uint256 externalChainId, uint256 minimum) external onlyOwner {
+        NativeAssetConfig asset = assets[stratoToken][externalChainId];
+        require(asset.stratoToken != address(0), "SNB: asset missing");
+        require(asset.maxPerWithdrawal == 0 || minimum <= asset.maxPerWithdrawal, "SNB: minimum above cap");
+        minPerWithdrawal[stratoToken][externalChainId] = minimum;
+        emit MinPerWithdrawalUpdated(stratoToken, externalChainId, minimum);
+    }
 
     function setUnlockPolicy(address stratoToken, uint256 capacity, uint256 refillRate) external onlyOwner {
         require(stratoToken != address(0) && capacity > 0 && refillRate > 0 && refillRate <= capacity, "SNB: invalid unlock policy");
@@ -589,6 +600,10 @@ contract record StratoNativeBridge is Ownable {
         require(bytes(externalName).length > 0, "SNB: invalid external name");
         require(bytes(externalSymbol).length > 0, "SNB: invalid external symbol");
         require(stratoToken != address(0), "SNB: invalid strato token");
+        require(
+            maxPerWithdrawal == 0 || maxPerWithdrawal >= minPerWithdrawal[stratoToken][externalChainId],
+            "SNB: cap below minimum"
+        );
 
         assets[stratoToken][externalChainId] = NativeAssetConfig(
             enabled,
@@ -643,6 +658,7 @@ contract record StratoNativeBridge is Ownable {
             asset.maxPerWithdrawal == 0 || stratoTokenAmount <= asset.maxPerWithdrawal,
             "SNB: per-withdrawal cap"
         );
+        require(stratoTokenAmount >= minPerWithdrawal[stratoToken][externalChainId], "SNB: below minimum");
         _requireActiveFactoryToken(stratoToken);
         require(
             tokenConfig.maxOutstandingWithdrawal == 0

@@ -41,6 +41,7 @@ export interface BridgeToken {
   externalSymbol: string;        // Matches AssetInfo.externalSymbol
   externalDecimals: string;      // Matches AssetInfo.externalDecimals
   maxPerWithdrawal: string;      // Matches AssetInfo.maxPerWithdrawal
+  minPerWithdrawal?: string;     // Same units as maxPerWithdrawal; 0 or undefined means no minimum
   manualReviewThreshold?: string;
   depositsEnabled?: boolean;
   withdrawalsEnabled?: boolean;

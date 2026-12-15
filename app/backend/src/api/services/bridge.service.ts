@@ -489,6 +489,8 @@ export const getBridgeableTokens = async (accessToken: string, chainId?: string,
     routeRebaseResponse,
     depositActionResponse,
     nativeAutoRouteResponse,
+    routeMinimumResponse,
+    nativeMinimumResponse,
   ] = await Promise.all([
     cirrus.get(accessToken, legacy ? "/mapping" : `/${ExternalAssetBridge}-routes`, { params: standardParams }),
     constants.stratoNativeBridge
@@ -548,6 +550,27 @@ export const getBridgeableTokens = async (accessToken: string, chainId?: string,
             ...(chainId ? { key2: `eq.${chainId}` } : {}),
           },
         })
+      : Promise.resolve({ data: [] }),
+    // The minimum mappings exist only once the bridges are upgraded; until then there is no minimum
+    legacy ? Promise.resolve({ data: [] }) : cirrus.get(
+      accessToken,
+      `/${ExternalAssetBridge}-routeMinPerWithdrawal`,
+      {
+        params: {
+          address: `eq.${constants.externalAssetBridge}`,
+          select: "key,key2,key3,value::text",
+          ...(chainId ? { key2: `eq.${chainId}` } : {}),
+        },
+      }
+    ).catch(() => ({ data: [] })),
+    !legacy && constants.stratoNativeBridge
+      ? cirrus.get(accessToken, `/${StratoNativeBridge}-minPerWithdrawal`, {
+          params: {
+            address: `eq.${constants.stratoNativeBridge}`,
+            select: "key,key2,value::text",
+            ...(chainId ? { key2: `eq.${chainId}` } : {}),
+          },
+        }).catch(() => ({ data: [] }))
       : Promise.resolve({ data: [] }),
   ]);
 
@@ -614,6 +637,18 @@ export const getBridgeableTokens = async (accessToken: string, chainId?: string,
         ]
     )
   );
+  const routeMinimums = new Map<string, string>(
+    (routeMinimumResponse.data || []).map(
+      ({ key, key2, key3, value }: { key: string; key2: string; key3: string; value: string }) =>
+        [depositActionRouteKey(key, String(key2), key3), String(value)]
+    )
+  );
+  const nativeMinimums = new Map<string, string>(
+    (nativeMinimumResponse.data || []).map(
+      ({ key, key2, value }: { key: string; key2: string; value: string }) =>
+        [`${normalizeCatalogAddress(key)}:${key2}`, String(value)]
+    )
+  );
   for (const token of tokens) {
     const factor = rebaseFactorMap.get(token.stratoToken.toLowerCase().replace(/^0x/, ''));
     // Rebasing is EAB-only: a Native route never takes a factor, even if its tuple matches an EAB entry.
@@ -634,6 +669,11 @@ export const getBridgeableTokens = async (accessToken: string, chainId?: string,
         : autoRouteConfigs.get(
             depositActionRouteKey(token.externalToken, String(token.externalChainId), token.stratoToken)
           ) === true;
+      token.minPerWithdrawal = (token.routeType === "native"
+        ? nativeMinimums.get(`${normalizeCatalogAddress(token.stratoToken)}:${token.externalChainId}`)
+        : routeMinimums.get(
+            depositActionRouteKey(token.externalToken, String(token.externalChainId), token.stratoToken)
+          )) || "0";
     }
   }
   return tokens;

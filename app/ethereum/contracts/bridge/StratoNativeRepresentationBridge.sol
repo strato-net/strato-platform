@@ -87,6 +87,8 @@ contract StratoNativeRepresentationBridge is
     uint256 public constant MAX_INSTANT_ATTESTATION_VALIDITY_SECONDS = 30 minutes;
     // STRATO bridges whose attestations this bridge accepts, by source chain.
     mapping(uint256 => mapping(address => bool)) public sourceBridges;
+    // Smallest redemption a representation token accepts. Zero means no minimum.
+    mapping(address => uint256) public minRedemptionAmount;
 
     event MintPolicyUpdated(address indexed representationToken, uint256 capacity, uint256 refillRate);
 
@@ -278,6 +280,7 @@ contract StratoNativeRepresentationBridge is
     event AttestationThresholdUpdated(uint8 threshold);
     event MaxAttestationValidityUpdated(uint256 previousValiditySeconds, uint256 newValiditySeconds);
     event SourceBridgeUpdated(uint256 indexed sourceChainId, address indexed sourceBridge, bool enabled);
+    event MinRedemptionAmountUpdated(address indexed representationToken, uint256 minAmount);
 
     error InvalidAddress();
     error ZeroAmount();
@@ -300,6 +303,7 @@ contract StratoNativeRepresentationBridge is
     error InvalidMintPolicy();
     error MintLimitExceeded();
     error SourceBridgeDisabled();
+    error BelowMinimumRedemption();
 
     modifier whenMintsNotPaused() {
         if (mintsPaused) revert MintsPaused();
@@ -462,6 +466,7 @@ contract StratoNativeRepresentationBridge is
         if (representationToken == address(0)) revert InvalidAddress();
         if (stratoRecipient == address(0)) revert InvalidAddress();
         if (amount == 0) revert ZeroAmount();
+        if (amount < minRedemptionAmount[representationToken]) revert BelowMinimumRedemption();
         address stratoToken = representationToStrato[representationToken];
         if (stratoToken == address(0)) revert TokenNotMapped();
         if (!routeActive[stratoToken]) revert RouteDisabled();
@@ -634,6 +639,15 @@ contract StratoNativeRepresentationBridge is
         if (sourceChainId == 0 || sourceBridge == address(0)) revert InvalidAttestation();
         sourceBridges[sourceChainId][sourceBridge] = enabled;
         emit SourceBridgeUpdated(sourceChainId, sourceBridge, enabled);
+    }
+
+    function setMinRedemptionAmount(
+        address representationToken,
+        uint256 minAmount
+    ) external onlyRole(MAPPING_ADMIN_ROLE) {
+        if (representationToStrato[representationToken] == address(0)) revert TokenNotMapped();
+        minRedemptionAmount[representationToken] = minAmount;
+        emit MinRedemptionAmountUpdated(representationToken, minAmount);
     }
 
     function setMintPaused(bool paused_) external {

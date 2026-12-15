@@ -67,6 +67,17 @@ const TransactionSummary: React.FC<TransactionSummaryProps> = ({
             </span>
           </div>
         )}
+      {selectedToken?.minPerWithdrawal &&
+        BigInt(selectedToken.minPerWithdrawal) > 0n && (
+          <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-0.5 md:gap-2">
+            <span>Min Per Withdrawal</span>
+            <span className="font-medium text-foreground">
+              {selectedToken.routeType === "native"
+                ? `${formatUnits(selectedToken.minPerWithdrawal, selectedToken.stratoTokenDecimals ?? DECIMAL)} ${selectedToken.stratoTokenSymbol}`
+                : `${formatUnits(selectedToken.minPerWithdrawal, Number(selectedToken.externalDecimals) || DECIMAL)} ${selectedToken.externalSymbol}`}
+            </span>
+          </div>
+        )}
       <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-0.5 md:gap-2">
         <span>{selectedToken?.stratoTokenSymbol || ""} Balance</span>
         <span className="font-medium text-foreground">

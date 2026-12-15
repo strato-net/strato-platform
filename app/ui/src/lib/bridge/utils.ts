@@ -491,6 +491,7 @@ export function getWithdrawalPreview(route: BridgeToken, amount: bigint): Withdr
   if (externalAmount <= 0n) throw new Error("Amount is below the external token's minimum unit.");
   const cap = BigInt(route.maxPerWithdrawal || "0");
   if (cap > 0n && (native ? amount : externalAmount) > cap) throw new Error("Amount exceeds the per-withdrawal limit.");
+  if ((native ? amount : externalAmount) < BigInt(route.minPerWithdrawal || "0")) throw new Error("Amount is below the minimum withdrawal.");
   if (native && BigInt(route.maxOutstandingWithdrawal || "0") > 0n && amount > BigInt(route.remainingOutstandingWithdrawal || "0")) {
     throw new Error("Amount exceeds the remaining bridge capacity.");
   }

@@ -263,6 +263,9 @@ contract record ExternalAssetBridge is Ownable {
     mapping(uint256 => mapping(address => mapping(uint256 => bool))) public record depositDeliveryAuthorized;
     mapping(uint256 => mapping(address => mapping(uint256 => string))) public record depositRefundProposals;
     bool public reentrancyLocked;
+    // Smallest withdrawal a route accepts, in external token units. Zero means no minimum.
+    mapping(address => mapping(uint256 => mapping(address => uint256))) public record routeMinPerWithdrawal;
+    event RouteMinPerWithdrawalUpdated(address externalToken, uint256 externalChainId, address stratoToken, uint256 minPerWithdrawal);
     event DepositRejectedNoFunds(uint256 externalChainId, address depositRouter, uint256 depositId);
     event DepositRefundRequested(uint256 externalChainId, address depositRouter, uint256 depositId, address vault);
     event DepositRefundProposalRecorded(uint256 externalChainId, address depositRouter, uint256 depositId, string proposalHash);
@@ -476,6 +479,11 @@ contract record ExternalAssetBridge is Ownable {
         require(externalDecimals <= DECIMAL_PLACES, "EAB: decimals exceed max");
         require(externalName.length > 0, "EAB: invalid external name");
         require(externalSymbol.length > 0, "EAB: invalid external symbol");
+        require(
+            maxPerWithdrawal == 0 ||
+                maxPerWithdrawal >= routeMinPerWithdrawal[externalToken][externalChainId][stratoToken],
+            "EAB: cap below minimum"
+        );
         if (depositsEnabled || withdrawalsEnabled) {
             require(
                 TokenFactory(tokenFactory).isTokenActive(stratoToken),
@@ -537,6 +545,31 @@ contract record ExternalAssetBridge is Ownable {
             externalChainId,
             stratoToken,
             required
+        );
+    }
+
+    function setRouteMinPerWithdrawal(
+        address externalToken,
+        uint256 externalChainId,
+        address stratoToken,
+        uint256 minPerWithdrawal
+    ) external onlyOwner {
+        RouteInfo route = routes[externalToken][
+            externalChainId
+        ][stratoToken];
+        require(route.stratoToken != address(0), "EAB: route missing");
+        require(
+            route.maxPerWithdrawal == 0 || minPerWithdrawal <= route.maxPerWithdrawal,
+            "EAB: minimum above cap"
+        );
+        routeMinPerWithdrawal[externalToken][externalChainId][
+            stratoToken
+        ] = minPerWithdrawal;
+        emit RouteMinPerWithdrawalUpdated(
+            externalToken,
+            externalChainId,
+            stratoToken,
+            minPerWithdrawal
         );
     }
 
@@ -1273,6 +1306,10 @@ contract record ExternalAssetBridge is Ownable {
                 rebaseFactor;
         }
         require(externalTokenAmount > 0, "EAB: amount too small");
+        require(
+            externalTokenAmount >= routeMinPerWithdrawal[externalToken][externalChainId][stratoToken],
+            "EAB: below minimum"
+        );
         if (route.maxPerWithdrawal != 0) {
             require(
                 externalTokenAmount <= route.maxPerWithdrawal,

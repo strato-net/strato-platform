@@ -507,6 +507,32 @@ describe("StratoNativeRepresentationBridge", function () {
     );
   });
 
+  it("rejects a redemption below the token minimum on both redemption paths", async function () {
+    await mintWithAttestation();
+    const tokenAddress = await token.getAddress();
+    await token.connect(user).approve(await bridge.getAddress(), 200n);
+
+    await expect(
+      bridge.connect(user).setMinRedemptionAmount(tokenAddress, 100n),
+    ).to.be.revertedWithCustomError(bridge, "AccessControlUnauthorizedAccount");
+    await expect(
+      bridge.connect(admin).setMinRedemptionAmount(user.address, 100n),
+    ).to.be.revertedWithCustomError(bridge, "TokenNotMapped");
+    await expect(bridge.connect(admin).setMinRedemptionAmount(tokenAddress, 100n))
+      .to.emit(bridge, "MinRedemptionAmountUpdated")
+      .withArgs(tokenAddress, 100n);
+
+    await expect(
+      bridge.connect(user).requestRedemption(tokenAddress, 99n, stratoRecipient.address),
+    ).to.be.revertedWithCustomError(bridge, "BelowMinimumRedemption");
+    await expect(
+      bridge.connect(user).requestRedemptionWithRoute(tokenAddress, 99n, stratoRecipient.address, user.address, 1n),
+    ).to.be.revertedWithCustomError(bridge, "BelowMinimumRedemption");
+    await expect(
+      bridge.connect(user).requestRedemption(tokenAddress, 100n, stratoRecipient.address),
+    ).to.emit(bridge, "RedemptionRequested");
+  });
+
   it("burns a routed redemption and commits the recipient, output and minimum in one event", async function () {
     await mintWithAttestation();
     await token.connect(user).approve(await bridge.getAddress(), 100n);

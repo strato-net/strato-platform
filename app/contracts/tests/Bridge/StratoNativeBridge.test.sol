@@ -578,6 +578,60 @@ contract Describe_StratoNativeBridge {
         require(depositReverted, "Disabled token deposits should revert");
     }
 
+    function it_rejects_a_withdrawal_below_the_asset_minimum() {
+        bool reverted = false;
+        try adminRegistry.castVoteOnIssue(address(nativeBridge), "setMinPerWithdrawal", nativeTokenAddress, externalChainId, 500e18 + 1) {
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "A minimum above the asset cap must be refused");
+
+        adminRegistry.castVoteOnIssue(address(nativeBridge), "setMinPerWithdrawal", nativeTokenAddress, externalChainId, 10e18);
+        reverted = false;
+        try adminRegistry.castVoteOnIssue(
+            address(nativeBridge),
+            "setAsset",
+            true,
+            externalChainId,
+            externalBridge,
+            representationToken,
+            "Wrapped Native STRATO",
+            "wNST",
+            10e18 - 1,
+            5e18,
+            nativeTokenAddress
+        ) {
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "An asset cap below the minimum must be refused");
+
+        user1.do(nativeTokenAddress, "approve", custodyVaultAddress, 30e18);
+        reverted = false;
+        try user1.do(
+            nativeBridgeAddress,
+            "requestWithdrawal",
+            externalChainId,
+            externalRecipient,
+            nativeTokenAddress,
+            10e18 - 1
+        ) {
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "A withdrawal below the minimum must be refused");
+
+        uint256 withdrawalId = user1.do(
+            nativeBridgeAddress,
+            "requestWithdrawal",
+            externalChainId,
+            externalRecipient,
+            nativeTokenAddress,
+            10e18
+        );
+        require(withdrawalId > 0, "A withdrawal at the minimum must be accepted");
+    }
+
     function it_aggregate_withdrawal_cap_counts_locked_supply_and_abort_restores_capacity() {
         adminRegistry.castVoteOnIssue(address(nativeBridge), "setTokenBridgeConfig", nativeTokenAddress, false, false, 100e18);
         user1.do(nativeTokenAddress, "approve", custodyVaultAddress, 250e18);

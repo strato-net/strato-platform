@@ -2062,6 +2062,72 @@ contract Describe_ExternalAssetBridge {
         );
     }
 
+    function it_rejects_a_withdrawal_below_the_route_minimum() {
+        bool reverted = false;
+        try adminRegistry.castVoteOnIssue(address(bridge), "setRouteMinPerWithdrawal",
+            externalToken,
+            externalChainId,
+            address(stratoToken),
+            1000e18 + 1
+        ) {
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "A minimum above the route cap must be refused");
+
+        adminRegistry.castVoteOnIssue(address(bridge), "setRouteMinPerWithdrawal",
+            externalToken,
+            externalChainId,
+            address(stratoToken),
+            10e18
+        );
+        reverted = false;
+        try adminRegistry.castVoteOnIssue(address(bridge), "setRoute",
+            externalToken,
+            externalChainId,
+            address(stratoToken),
+            true,
+            true,
+            18,
+            "External USD",
+            "xUSD",
+            10e18 - 1,
+            100e18
+        ) {
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "A route cap below the minimum must be refused");
+
+        adminRegistry.castVoteOnIssue(address(stratoToken), "mint", address(user), 30e18);
+        user.do(address(stratoToken), "approve", address(bridge), 30e18);
+        reverted = false;
+        try user.do(
+            address(bridge),
+            "requestWithdrawal",
+            externalChainId,
+            externalRecipient,
+            externalToken,
+            address(stratoToken),
+            10e18 - 1
+        ) {
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "A withdrawal below the minimum must be refused");
+
+        uint256 withdrawalId = user.do(
+            address(bridge),
+            "requestWithdrawal",
+            externalChainId,
+            externalRecipient,
+            externalToken,
+            address(stratoToken),
+            10e18
+        );
+        require(withdrawalId > 0, "A withdrawal at the minimum must be accepted");
+    }
+
     function it_rejects_a_rebase_factor_below_1e18() {
         address[] assets = [address(stratoToken)];
         uint256[] factors = [1e18 - 1];
