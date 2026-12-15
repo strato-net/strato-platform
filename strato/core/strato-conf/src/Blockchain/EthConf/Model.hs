@@ -560,7 +560,7 @@ instance Default ContractsConf where
 instance Default UrlConfig where
   def = UrlConfig
     { nodeUrl = "http://localhost:8081"
-    , vaultUrl = "https://vault.blockapps.net:8093"
+    , vaultUrl = "https://vault.strato.nexus"
     , vaultTimeoutSec = 12
     , fileServerUrl = ""
     , notificationServerUrl = ""

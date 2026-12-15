@@ -23,6 +23,7 @@ import {
   buildNativeMintRequest,
   executeNativeMint,
   getExistingNativeMintTxHash,
+  getNativeMintOnChainState,
   getNativeMintProposalExecution,
   proposeNativeMint,
 } from "./nativeMintService";
@@ -146,6 +147,36 @@ const syncManualNativeMintProposal = async (
   }
 
   if (result.status === "rejected") {
+    const sourceChainId = await getStratoNetworkId();
+    const request = await getNativeMintRequest(withdrawal, sourceChainId);
+    const mintState = await getNativeMintOnChainState(request);
+    if (mintState.processed) {
+      const existingTxHash = await getExistingNativeMintTxHash(request);
+      if (existingTxHash) {
+        await execute({
+          contractName: "StratoNativeBridge",
+          contractAddress: config.nativeBridge.address!,
+          method: "finalizeWithdrawal",
+          args: {
+            id: Number(withdrawal.withdrawalId),
+            externalTxHash: existingTxHash,
+            nativeMintProposalHash: proposalReference,
+          },
+        });
+        announcedManualNativeWithdrawals.delete(withdrawal.withdrawalId);
+      } else {
+        logError("BridgeService", new Error(`Native mint ${mintState.mintId} already processed on L1; refusing auto-abort`), {
+          operation: "syncManualNativeMintProposal",
+          withdrawalId: withdrawal.withdrawalId,
+        });
+      }
+      return true;
+    }
+    if (!mintState.cancelled && !mintState.expired) {
+      logInfo("BridgeService", `Holding native withdrawal ${withdrawal.withdrawalId} in PENDING_REVIEW: attestation ${mintState.mintId} is still valid on L1 (cancelMint or wait for expiry before aborting)`);
+      return true;
+    }
+
     await execute({
       contractName: "StratoNativeBridge",
       contractAddress: config.nativeBridge.address!,

@@ -3,7 +3,6 @@
 // - Accrues stability fee via rateAccumulator (RAY); all debt reads use scaledDebt * rate / RAY
 // - Liquidation with direct seize (no auctions)
 // - Fees: split between FeeCollector and CDPReserve (feeToReserveBps)
-// - Pro-rata juniors: splits USDST from reserve across all active notes proportionally to their remaining caps
 // - UPDATED: Per-asset minCR (minCR). User actions (borrow/withdraw) must keep CR ≥ minCR.
 //            minCR is stored per asset in CollateralConfig and must be ≥ liquidationRatio.
 
@@ -59,11 +58,11 @@ contract record CDPEngine is Ownable {
     mapping(address => bool) public record isSupportedAsset;
 
     uint256 public feeToReserveBps; // portion of feeUSD sent to CDPReserve (0..10000)
-    // uint public priceMaxAge = 1200;
+    uint public priceMaxAge; // seconds; 0 turns the stale-price check off
 
     event FeeToReserveBpsSet(uint256 oldBps, uint256 newBps);
     event FeesRouted(address indexed asset, uint256 toReserve, uint256 toCollector);
-    // event PriceMaxAgeSet(uint oldMaxAge, uint newMaxAge);
+    event PriceMaxAgeSet(uint oldMaxAge, uint newMaxAge);
 
     // ─────────────── Events ───────────────
     event CollateralConfigured(
@@ -119,7 +118,6 @@ contract record CDPEngine is Ownable {
     );
     event Paused(address indexed asset, bool isPaused);
     event PausedGlobal(bool isPaused);
-    event JuniorParamsSet(uint premiumBps, uint sliceBps);
 
     event VaultUpdated(
         address indexed user,
@@ -144,6 +142,11 @@ contract record CDPEngine is Ownable {
     function _burnUSDST(address from, uint amount) internal {
         Token usdst = _usdst();
         AdminRegistry(usdst.owner()).castVoteOnIssue(address(usdst), "burn", from, amount);
+    }
+    function _requireUsdstOperational() internal view {
+        Token usdst = _usdst();
+        require(!usdst.paused(), "CDPEngine: USDST paused");
+        require(_tokenFactory().isTokenActive(address(usdst)), "CDPEngine: USDST inactive");
     }
 
     // ─────────────────────────── Access Modifiers ───────────────────────────
@@ -170,7 +173,6 @@ contract record CDPEngine is Ownable {
         // @dev important: must be set here for proxied instances; ensure consistency with desired initial values
         RAY = 1e27;
         WAD = 1e18;
-        // priceMaxAge = 1200;
 
         require(_registry != address(0), "CDPEngine: invalid registry");
         registry = CDPRegistry(_registry);
@@ -194,11 +196,15 @@ contract record CDPEngine is Ownable {
         emit FeeToReserveBpsSet(old, newBps);
     }
 
-    // function setPriceMaxAge(uint newMaxAge) external onlyOwner {
-    //     uint old = priceMaxAge;
-    //     priceMaxAge = newMaxAge;
-    //     emit PriceMaxAgeSet(old, newMaxAge);
-    // }
+    function setPriceMaxAge(uint newMaxAge) external onlyOwner {
+        uint old = priceMaxAge;
+        priceMaxAge = newMaxAge;
+        emit PriceMaxAgeSet(old, newMaxAge);
+    }
+
+    function _requireFreshPrice(uint updatedAt) internal view {
+        require(priceMaxAge == 0 || block.timestamp <= updatedAt + priceMaxAge, "CDPEngine: stale price");
+    }
 
     /**
      * @notice Internal helper to route fees between Reserve and FeeCollector
@@ -272,7 +278,7 @@ contract record CDPEngine is Ownable {
             // Compute collateral required to keep CR >= minCR
             (uint price, uint timestamp) = _cdpPriceOracle().getAssetPriceWithTimestamp(asset);
             require(price > 0, "invalid price");
-            // require(block.timestamp - timestamp <= priceMaxAge, "CDPEngine: stale price");
+            _requireFreshPrice(timestamp);
             CollateralConfig memory config = collateralConfigs[asset];
             uint requiredCollateralValue = (debt * config.minCR) / WAD;
             uint requiredCollateral = (requiredCollateralValue * config.unitScale) / price;
@@ -298,6 +304,7 @@ contract record CDPEngine is Ownable {
      *      Enforces CR ≥ minCR after mint
      */
     function mint(address asset, uint amountUSD) external whenNotPaused(asset) onlyActiveAsset(asset) {
+        _requireUsdstOperational();
         // Accrue fees so debt math uses the latest rateAccumulator
         _accrue(asset);
         require(amountUSD > 0, "CDPEngine: zero amount");
@@ -310,14 +317,14 @@ contract record CDPEngine is Ownable {
         // Value collateral in USD and compute borrow headroom from minCR
         (uint price, uint timestamp) = _cdpPriceOracle().getAssetPriceWithTimestamp(asset);
         require(price > 0, "invalid price");
-        // require(block.timestamp - timestamp <= priceMaxAge, "CDPEngine: stale price");
+        _requireFreshPrice(timestamp);
         uint collateralValueUSD_calc = (userVault.collateral * price) / assetConfig.unitScale;
         uint maxBorrowableUSD = (collateralValueUSD_calc * WAD) / assetConfig.minCR;
         require(currentDebt + amountUSD < maxBorrowableUSD, "CDPEngine: insufficient collateral");
-        // Enforce per-asset debt ceiling vs current outstanding debt (Maker-style)
+        // Enforce per-asset debt ceiling vs current outstanding debt plus unbacked bad debt
         if (assetConfig.debtCeiling > 0) {
             uint assetDebtUSD = (assetState.totalScaledDebt * assetState.rateAccumulator) / RAY;
-            require(assetDebtUSD + amountUSD <= assetConfig.debtCeiling, "CDPEngine: debt ceiling exceeded");
+            require(assetDebtUSD + badDebtUSDST[asset] + amountUSD <= assetConfig.debtCeiling, "CDPEngine: debt ceiling exceeded");
         }
         // Increase scaled debt (principal) using current index
         uint scaledAdd = (amountUSD * RAY + assetState.rateAccumulator - 1) / assetState.rateAccumulator;
@@ -339,6 +346,7 @@ contract record CDPEngine is Ownable {
      * @dev Computes headroom from CR and minCR, enforces ceiling/floor, and mints to user
      */
     function mintMax(address asset) external whenNotPaused(asset) onlyActiveAsset(asset) returns (uint amountMinted) {
+        _requireUsdstOperational();
         // Accrue to make the index current
         _accrue(asset);
         CollateralConfig memory config = collateralConfigs[asset];
@@ -349,7 +357,7 @@ contract record CDPEngine is Ownable {
         // Compute borrow headroom from collateral value and minCR
         (uint price, uint timestamp) = _cdpPriceOracle().getAssetPriceWithTimestamp(asset);
         require(price > 0, "invalid price");
-        // require(block.timestamp - timestamp <= priceMaxAge, "CDPEngine: stale price");
+        _requireFreshPrice(timestamp);
         uint collateralValueUSD_calc = (userVault.collateral * price) / config.unitScale;
         uint maxBorrowableUSD = (collateralValueUSD_calc * WAD) / config.minCR;
         require(maxBorrowableUSD > currentDebt, "No borrowing power");
@@ -357,10 +365,10 @@ contract record CDPEngine is Ownable {
         // Apply 1 wei buffer to avoid rounding into liquidation edge
         amountMinted = available > 1 ? (available - 1) : 0; // 1-wei safety buffer
         require(amountMinted > 0, "No borrowing power");
-        // Enforce per-asset ceiling vs current outstanding debt
+        // Enforce per-asset ceiling vs current outstanding debt plus unbacked bad debt
         if (config.debtCeiling > 0) {
             uint assetDebtUSD = (assetState.totalScaledDebt * assetState.rateAccumulator) / RAY;
-            require(assetDebtUSD + amountMinted <= config.debtCeiling, "CDPEngine: debt ceiling exceeded");
+            require(assetDebtUSD + badDebtUSDST[asset] + amountMinted <= config.debtCeiling, "CDPEngine: debt ceiling exceeded");
         }
         // Increase scaled principal at current index
         uint scaledAdd = (amountMinted * RAY + assetState.rateAccumulator - 1) / assetState.rateAccumulator;
@@ -460,6 +468,7 @@ contract record CDPEngine is Ownable {
         address borrower,
         uint debtToCover
     ) external onlyKnownAsset(collateralAsset) whenNotPaused(collateralAsset) {
+        _requireUsdstOperational();
         require(borrower != address(0) && borrower != msg.sender, "CDPEngine: invalid borrower");
         require(debtToCover > 0, "CDPEngine: zero debt amount");
 
@@ -476,7 +485,6 @@ contract record CDPEngine is Ownable {
         // Prices & caps
         (uint priceCollWei, uint timestamp) = _cdpPriceOracle().getAssetPriceWithTimestamp(collateralAsset);
         require(priceCollWei > 0, "CDPEngine: invalid collateral price");
-        // require(block.timestamp - timestamp <= priceMaxAge, "CDPEngine: stale price");
 
         uint totalDebtWei   = (borrowerVault.scaledDebt * assetState.rateAccumulator) / RAY;
         uint closeFactorCap = (totalDebtWei * config.closeFactorBps) / 10000;
@@ -486,23 +494,26 @@ contract record CDPEngine is Ownable {
         // repay <= collateralWei * 10000 / (10000 + penaltyBps)
         uint coverageCap = (collateralWei * 10000) / (10000 + config.liquidationPenaltyBps);
 
-        // Repay amount capped by all constraints
-        bool capBinds = false;
-        uint repay = debtToCover;
-        if (repay > totalDebtWei)   repay = totalDebtWei;
-        if (repay > closeFactorCap) repay = closeFactorCap;
-        if (repay >= coverageCap) { repay = coverageCap; capBinds = true; }
-        require(repay > 0, "CDPEngine: nothing to liquidate");
-
-        uint collateralToSeize = 0;
-        uint penaltyWei = 0;
-
-        // Convert to scaled and clamp to vault's scaledDebt
-        uint scaledDebtToLiquidate = (repay * RAY) / assetState.rateAccumulator;
-        if (scaledDebtToLiquidate > borrowerVault.scaledDebt) {
-            scaledDebtToLiquidate = borrowerVault.scaledDebt;
+        // Underwater vaults, and vaults the close factor would leave below the floor, liquidate in full
+        bool underwater = coverageCap < totalDebtWei;
+        if (underwater || totalDebtWei <= config.debtFloor || totalDebtWei - closeFactorCap < config.debtFloor) {
+            closeFactorCap = totalDebtWei;
         }
+
+        // Repay amount capped by all constraints
+        uint repay = debtToCover;
+        if (repay > closeFactorCap) repay = closeFactorCap;
+        if (repay > coverageCap)    repay = coverageCap;
+
+        uint scaledDebtToLiquidate = repay == totalDebtWei
+            ? borrowerVault.scaledDebt
+            : (repay * RAY) / assetState.rateAccumulator;
         uint owedForDelta = (scaledDebtToLiquidate * assetState.rateAccumulator) / RAY;
+
+        uint penaltyWei = (owedForDelta * config.liquidationPenaltyBps) / 10000;
+        uint collateralToSeize = ((owedForDelta + penaltyWei) * config.unitScale) / priceCollWei;
+        if (collateralToSeize > borrowerVault.collateral) collateralToSeize = borrowerVault.collateral;
+        require(scaledDebtToLiquidate > 0 && owedForDelta > 0 && collateralToSeize > 0, "CDPEngine: liquidation too small");
 
         // Burn exact extinguished debt
         _burnUSDST(msg.sender, owedForDelta);
@@ -510,31 +521,31 @@ contract record CDPEngine is Ownable {
         borrowerVault.scaledDebt   -= scaledDebtToLiquidate;
         assetState.totalScaledDebt -= scaledDebtToLiquidate;
 
-        if (capBinds) {
-            collateralToSeize = borrowerVault.collateral;
-            uint collateralUSD = (collateralToSeize * priceCollWei) / config.unitScale;
-            penaltyWei = collateralUSD > owedForDelta ? (collateralUSD - owedForDelta) : 0;
-        } else {
-            penaltyWei = (owedForDelta * config.liquidationPenaltyBps) / 10000;
-            uint debtWithPenaltyWei = owedForDelta + penaltyWei;
-            collateralToSeize = (debtWithPenaltyWei * config.unitScale) / priceCollWei;
-            if (collateralToSeize > borrowerVault.collateral) {
-                collateralToSeize = borrowerVault.collateral;
-            }
-        }
-
         borrowerVault.collateral -= collateralToSeize;
         _cdpVault().seize(borrower, collateralAsset, msg.sender, collateralToSeize);
 
         uint finalDebtWei = (borrowerVault.scaledDebt * assetState.rateAccumulator) / RAY;
 
-        if (borrowerVault.collateral == 0) {
-            uint rem = (borrowerVault.scaledDebt * assetState.rateAccumulator) / RAY;
-            if (rem > 1) {
+        if (borrowerVault.scaledDebt > 0) {
+            if (repay == coverageCap) {
+                // Collateral exhausted: write the rest off, leftover dust collateral goes to the protocol
                 assetState.totalScaledDebt -= borrowerVault.scaledDebt;
                 borrowerVault.scaledDebt = 0;
-                badDebtUSDST[collateralAsset] += rem;
-                emit BadDebtRealized(collateralAsset, borrower, rem);
+                badDebtUSDST[collateralAsset] += finalDebtWei;
+                emit BadDebtRealized(collateralAsset, borrower, finalDebtWei);
+
+                uint dustCollateral = borrowerVault.collateral;
+                if (dustCollateral > 0) {
+                    borrowerVault.collateral = 0;
+                    _cdpVault().seize(borrower, collateralAsset, address(_feeCollector()), dustCollateral);
+                }
+            } else {
+                uint remainingCoverage = ((borrowerVault.collateral * priceCollWei) / config.unitScale * 10000)
+                    / (10000 + config.liquidationPenaltyBps);
+                require(
+                    finalDebtWei >= config.debtFloor && (!underwater || remainingCoverage >= config.debtFloor),
+                    "CDPEngine: liquidation leaves dust"
+                );
             }
         }
 
@@ -611,6 +622,9 @@ contract record CDPEngine is Ownable {
         require(closeFactorBps >= 5000 && closeFactorBps <= 10000, "CDPEngine: close factor out of range");
         require(stabilityFeeRate >= RAY, "CDPEngine: stability fee too low");
         if (debtCeiling > 0) { require(debtFloor <= debtCeiling, "CDPEngine: debt floor above ceiling"); }
+
+        // Must run before the rate is overwritten, so elapsed time accrues at the old rate.
+        if (collateralGlobalStates[asset].lastAccrual != 0) { _accrue(asset); }
 
         CollateralConfig storage config = collateralConfigs[asset];
         if (config.unitScale == 0) {
@@ -783,7 +797,7 @@ contract record CDPEngine is Ownable {
         if (debtUSD == 0) return (2**256 - 1);
         (uint price, uint timestamp) = _cdpPriceOracle().getAssetPriceWithTimestamp(asset);
         require(price > 0, "invalid price");
-        // require(block.timestamp - timestamp <= priceMaxAge, "CDPEngine: stale price");
+        _requireFreshPrice(timestamp);
         uint unitScale = collateralConfigs[asset].unitScale;
         require(unitScale > 0, "CDPEngine: asset not configured");
         uint collateralUSD = (v.collateral * price) / unitScale;
@@ -795,7 +809,7 @@ contract record CDPEngine is Ownable {
 
 
     // ═══════════════════════════════════════════════════════════════════════════════════════════════════
-    // ═══════════════════════════════════ BAD DEBT & JUNIOR SYSTEM ═══════════════════════════════════════
+    // ════════════════════════════════════════════ BAD DEBT ═════════════════════════════════════════════
     // ═══════════════════════════════════════════════════════════════════════════════════════════════════
 
 
@@ -805,240 +819,24 @@ contract record CDPEngine is Ownable {
     // ─────────────── Bad Debt State ───────────────
 
     mapping(address => uint) public record badDebtUSDST; // 1e18, bad debt (per-asset), non-accruing
-    uint256 public juniorPremiumBps;   // e.g., 1000 = +10% payout premium over principal burned
-
-    // ─── Pro-rata juniors via global index fed by Reserve inflows ───
-    // juniorIndex is RAY (1e27) and means: cumulative USD distributed per 1 USD of outstanding cap.
-    uint256 public juniorIndex;                   // init lazily to 1e27
-    uint256 public totalJuniorOutstandingUSDST;   // sum of all capUSDST
-    uint256 private prevReserveBalance;          // last Reserve balance accounted into index
-
-    struct JuniorNote {
-        address owner;
-        uint256 capUSDST;     // remaining cap in wei (decreases on claims)
-        uint256 entryIndex;   // earning baseline (resets on claims)
-    }
-
-    mapping(address => JuniorNote) public record juniorNotes;
 
 
     // ─────────────── Bad Debt Events ───────────────
 
     event BadDebtRealized(address indexed asset, address indexed borrower, uint amountUSDST);
     event BadDebtRepaid(address indexed asset, uint amountUSDST, uint badDebtRemaining);
-    event JuniorNoteCreated(address indexed owner, uint256 capUSDST);
-    event JuniorNoteClosed(address indexed owner);
-    event JuniorNoteClaimed(address indexed owner, uint256 paidUSDST, uint256 remainingUSDST);
-    /// @notice Emitted whenever new Reserve inflows are indexed into juniorIndex.
-    /// @dev progressWad is the per-sync fraction toward cap (x) in 1e18 (WAD) units.
-    ///      Sum progressWad across a time window (and divide by 1e18) to get S for that window.
-    event JuniorIndexSynced(
-        uint256 deltaUSDST,         // USDST newly observed in Reserve for this sync
-        uint256 outstandingUSDST,   // totalJuniorOutstandingUSDST used for this sync
-        uint256 deltaIndexRay,      // index bump in RAY (1e27)
-        uint256 progressWad,        // x in WAD (1e18): deltaIndexRay / 1e9
-        uint256 newJuniorIndexRay,  // juniorIndex after the bump
-        uint256 timestamp           // block.timestamp at sync
-    );
 
 
-    // ─────────────── Admin Functions ───────────────
+    // ─────────────── Bad Debt Functions ───────────────
 
-    /// @notice Set the premium percentage for junior notes
-    function setJuniorPremium(uint256 newPremiumBps) external onlyOwner {
-        require(newPremiumBps <= 10000, "junior: premium > 100%");
-        juniorPremiumBps = newPremiumBps;
-        emit JuniorParamsSet(newPremiumBps, 0);
-    }
-
-
-    // ─────────────── Bad Debt & Junior Functions ───────────────
-
-    /// @notice Index sync from Reserve inflows (O(1), no loops)
-    /// @dev Emits per-sync progress so off-chain can sum to S over a window.
-    function _syncReserveToIndex() internal {
-        if (juniorIndex == 0) juniorIndex = 1e27;
-
-        address reserveAddr = address(registry.cdpReserve());
-        uint256 reserveBal = _usdst().balanceOf(reserveAddr);
-
-        // Nothing new to index
-        if (reserveBal <= prevReserveBalance) return;
-
-        uint256 deltaUSDST = reserveBal - prevReserveBalance;
-        if (deltaUSDST == 0) {
-            prevReserveBalance = reserveBal; // keep accounting consistent
-            return;
-        }
-
-        uint256 outstanding = totalJuniorOutstandingUSDST;
-
-        // No juniors outstanding: just advance accounting baseline
-        if (outstanding == 0) {
-            prevReserveBalance = reserveBal;
-            return;
-        }
-
-        // Convert USDST inflow into an index bump (RAY scale)
-        uint256 deltaIndex = (deltaUSDST * RAY) / outstanding;  // RAY
-        uint256 newIndex = juniorIndex + deltaIndex;
-
-        // Per-$cap progress fraction x, in WAD (so you can sum to S easily)
-        // x = deltaIndex / RAY  => WAD = deltaIndex / (RAY/WAD)
-        uint256 progressWad = deltaIndex / (RAY / WAD); // == deltaIndex / 1e9
-
-        // State updates
-        juniorIndex = newIndex;
-        prevReserveBalance = reserveBal;
-
-        emit JuniorIndexSynced(
-            deltaUSDST,
-            outstanding,
-            deltaIndex,
-            progressWad,
-            newIndex,
-            block.timestamp
-        );
-    }
-
-    /**
-     * @notice Burns USDST to reduce bad debt for an asset, creating a junior note with premium
-     * @param asset The asset whose bad debt will be reduced.
-     * @param amountUSDST Desired USDST to burn in wei (will be clamped to remaining bad debt).
-     * @return burnedUSDST  The actual USDST burned in wei.
-     * @return capUSDST     The note's payout cap in wei (principal+premium).
-     */
-    function openJuniorNote(address asset, uint256 amountUSDST)
-        external
-        onlyKnownAsset(asset)
-        returns (uint256 burnedUSDST, uint256 capUSDST)
-    {
-        require(amountUSDST > 0, "junior: zero amount");
-
+    /// @notice Burns the caller's USDST against an asset's bad debt, clamped to what remains. Nothing is paid back.
+    function coverBadDebt(address asset, uint256 amountUSDST) external onlyKnownAsset(asset) {
         uint256 bad = badDebtUSDST[asset];
-        require(bad > 0, "junior: no bad debt for asset");
-
-        // Burn and reduce bad debt
-        burnedUSDST = amountUSDST > bad ? bad : amountUSDST;
-        _burnUSDST(msg.sender, burnedUSDST);
-        badDebtUSDST[asset] = bad - burnedUSDST;
-        emit BadDebtRepaid(asset, burnedUSDST, badDebtUSDST[asset]);
-
-        // Cap with premium
-        capUSDST = (burnedUSDST * (10000 + juniorPremiumBps)) / 10000;
-
-        // 1) Pull new Reserve inflows into the index first
-        _syncReserveToIndex();
-        if (juniorIndex == 0) juniorIndex = 1e27;
-
-        // 2) Handle existing note or create new one
-        JuniorNote storage note = juniorNotes[msg.sender];
-        if (note.owner == address(0)) {
-            // Create new note
-            juniorNotes[msg.sender] = JuniorNote(msg.sender, capUSDST, juniorIndex);
-            totalJuniorOutstandingUSDST += capUSDST;
-            emit JuniorNoteCreated(msg.sender, capUSDST);
-        } else {
-            // Merge new contribution with existing note using blended entry index
-            uint256 oldCap = note.capUSDST;
-            uint256 oldEntry = note.entryIndex;
-            uint256 newCap = oldCap + capUSDST;
-
-            // Blended entry = currentIndex - (oldCap/newCap) * (currentIndex - oldEntry)
-            uint256 blendedEntry = juniorIndex;
-            if (juniorIndex > oldEntry) {
-                uint256 indexGrowth = juniorIndex - oldEntry;
-                uint256 adjustment = (oldCap * indexGrowth) / newCap;
-                blendedEntry = juniorIndex - adjustment;
-            }
-
-            note.capUSDST = newCap;
-            note.entryIndex = blendedEntry;
-            totalJuniorOutstandingUSDST += capUSDST;
-
-            emit JuniorNoteCreated(msg.sender, newCap);
-        }
-    }
-
-    /// @notice Calculate entitlement for a note at given index
-    function _entitlement(JuniorNote storage note, uint256 idx) internal view returns (uint256) {
-        if (note.owner == address(0)) return 0;
-        if (note.capUSDST == 0) return 0;
-        if (idx == 0) idx = 1e27;
-
-        uint256 last = note.entryIndex;
-        if (idx <= last) return 0;
-
-        // Simple: remaining cap earns from its entry point
-        uint256 ent = (note.capUSDST * (idx - last)) / 1e27;  // RAY → USDST wei
-        if (ent > note.capUSDST) ent = note.capUSDST;  // Cap at remaining cap
-        return ent;
-    }
-
-
-    /// @notice View function to show what's claimable for an owner
-    function claimable(address owner) public view returns (uint256) {
-        JuniorNote storage note = juniorNotes[owner];
-
-        // Calculate effective index including unaccounted reserve inflows
-        uint256 effectiveIndex = juniorIndex == 0 ? 1e27 : juniorIndex;
-        address reserveAddr = address(registry.cdpReserve());
-        uint256 reserveBalance = _usdst().balanceOf(reserveAddr);
-
-        if (reserveBalance > prevReserveBalance && totalJuniorOutstandingUSDST > 0) {
-            uint256 newInflows = reserveBalance - prevReserveBalance;
-            uint256 indexBump = (newInflows * 1e27) / totalJuniorOutstandingUSDST;
-            effectiveIndex += indexBump;
-        }
-
-        return _entitlement(note, effectiveIndex);
-    }
-
-    function claimJunior() external {
-        require(!globalPaused, "CDPEngine: global pause");
-        _syncReserveToIndex();
-        JuniorNote storage note = juniorNotes[msg.sender];
-        require(note.owner != address(0), "junior: no note");
-
-        uint256 currentIndex = juniorIndex;
-        uint256 currentCap = note.capUSDST;
-
-        uint256 entitlement = _entitlement(note, currentIndex);
-        require(entitlement > 0, "junior: nothing to claim");
-
-        address reserveAddr = address(registry.cdpReserve());
-        uint256 reserveBalance = _usdst().balanceOf(reserveAddr);
-        require(reserveBalance > 0, "junior: reserve empty");
-
-        uint256 payAmount = entitlement <= reserveBalance ? entitlement : reserveBalance;
-        uint256 unpaidAmount = entitlement - payAmount;
-        uint256 newCap = currentCap - payAmount;
-
-        // --- Effects (before interaction) ---
-        if (newCap == 0) {
-            totalJuniorOutstandingUSDST -= payAmount;
-            prevReserveBalance -= payAmount;
-            delete juniorNotes[msg.sender].owner;
-            delete juniorNotes[msg.sender].capUSDST;
-            delete juniorNotes[msg.sender].entryIndex;
-            emit JuniorNoteClaimed(msg.sender, payAmount, 0);
-            emit JuniorNoteClosed(msg.sender);
-        } else {
-            // Adjust entry index to preserve unpaid entitlement
-            uint256 indexAdjustment = (unpaidAmount == 0) ? 0 : (unpaidAmount * 1e27) / newCap;
-            uint256 newEntryIndex = currentIndex - indexAdjustment;
-
-            note.capUSDST = newCap;
-            note.entryIndex = newEntryIndex;
-
-            totalJuniorOutstandingUSDST -= payAmount;
-            prevReserveBalance -= payAmount;
-
-            emit JuniorNoteClaimed(msg.sender, payAmount, newCap);
-        }
-
-        // --- Interaction (after state updates) ---
-        CDPReserve(address(registry.cdpReserve())).transferTo(msg.sender, payAmount);
+        uint256 burned = amountUSDST < bad ? amountUSDST : bad;
+        require(burned > 0, "CDPEngine: nothing to cover");
+        _burnUSDST(msg.sender, burned);
+        badDebtUSDST[asset] = bad - burned;
+        emit BadDebtRepaid(asset, burned, badDebtUSDST[asset]);
     }
 
 

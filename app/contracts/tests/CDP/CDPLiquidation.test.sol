@@ -29,6 +29,7 @@ contract LiquidationStateVerification {
         uint borrowerDebtBefore;
         uint liquidatorUSDSTBefore;
         uint liquidatorCollateralBefore;
+        uint feeCollectorCollateralBefore;
         uint vaultTokenBalanceBefore;
         uint totalScaledDebtBefore;
         uint badDebtBefore;
@@ -38,6 +39,7 @@ contract LiquidationStateVerification {
         uint borrowerDebtAfter;
         uint liquidatorUSDSTAfter;
         uint liquidatorCollateralAfter;
+        uint feeCollectorCollateralAfter;
         uint vaultTokenBalanceAfter;
         uint totalScaledDebtAfter;
         uint badDebtAfter;
@@ -70,6 +72,7 @@ contract LiquidationStateVerification {
         snapshot.borrowerDebtBefore = (scaledDebt * rate) / 1e27;
         snapshot.liquidatorUSDSTBefore = usdstToken.balanceOf(liquidator);
         snapshot.liquidatorCollateralBefore = assetToken.balanceOf(liquidator);
+        snapshot.feeCollectorCollateralBefore = assetToken.balanceOf(address(m.cdpRegistry().feeCollector()));
         snapshot.vaultTokenBalanceBefore = assetToken.balanceOf(address(vault));
         snapshot.totalScaledDebtBefore = totalScaledDebt;
         snapshot.badDebtBefore = cdp.badDebtUSDST(asset);
@@ -96,6 +99,7 @@ contract LiquidationStateVerification {
         snapshot.borrowerDebtAfter = (scaledDebt * rate) / 1e27;
         snapshot.liquidatorUSDSTAfter = usdstToken.balanceOf(liquidator);
         snapshot.liquidatorCollateralAfter = assetToken.balanceOf(liquidator);
+        snapshot.feeCollectorCollateralAfter = assetToken.balanceOf(address(m.cdpRegistry().feeCollector()));
         snapshot.vaultTokenBalanceAfter = assetToken.balanceOf(address(vault));
         snapshot.totalScaledDebtAfter = totalScaledDebt;
         snapshot.badDebtAfter = cdp.badDebtUSDST(asset);
@@ -167,9 +171,10 @@ contract LiquidationStateVerification {
             return (false, "USDST: No tokens burned from liquidator");
         }
 
-        // 2. Verify collateral transfer
+        // 2. Verify collateral transfer (leftover dust goes to the fee collector)
         uint collateralReceived = post.liquidatorCollateralAfter - pre.liquidatorCollateralBefore;
-        if (collateralReceived != collateralSeized) {
+        uint dustToProtocol = post.feeCollectorCollateralAfter - pre.feeCollectorCollateralBefore;
+        if (collateralReceived + dustToProtocol != collateralSeized) {
             return (false, "COLLATERAL: Liquidator did not receive seized collateral");
         }
 
@@ -249,7 +254,7 @@ contract Describe_CDPEngine_Liquidations {
 
     // Prices
     uint OPEN_P;  // $5
-    uint MID_P;   // $3
+    uint MID_P;   // $3.5
     uint LOW_P;   // $1
 
     // ───────────────────────────── Setup ─────────────────────────────
@@ -267,7 +272,7 @@ contract Describe_CDPEngine_Liquidations {
         CEIL_  = 1e30;                      // huge
 
         OPEN_P = 5e18;
-        MID_P  = 3e18;
+        MID_P  = 35e17;
         LOW_P  = 1e18;
 
         m      = new Mercata();
@@ -432,13 +437,13 @@ contract Describe_CDPEngine_Liquidations {
 
     /// CF binds: repay = min(totalDebt, closeFactor, coverageCap, debtToCover) = closeFactor
     function it_liquidates_when_close_factor_binds() public {
-        // deposit 2000; mint 6000 @ $5 → unsafe at $3, collateralUSD=6000
+        // deposit 2000; mint 6000 @ $5 → unsafe at $3.5, collateralUSD=7000
         _open(2000e18, 6000e18, OPEN_P);
         (uint colBefore, ) = _state(address(borrower));
 
         (uint seized, uint leftover) = _liq(address(borrower), 1e36, MID_P);
 
-        // Expected: repay=3000, penalty=300, seized = (3300 / 3) = 1100
+        // Expected: repay=3000, penalty=300, seized = 3300 / 3.5
         uint repay   = 3000e18;
         uint penalty = (repay * PEN) / 10000;
         uint expectedSeized   = ( (repay + penalty) * UNIT ) / MID_P;
@@ -485,10 +490,10 @@ contract Describe_CDPEngine_Liquidations {
 
     /// debtToCover binds (small repay)
     function it_liquidates_when_debtToCover_binds() public {
-        _open(2000e18, 6000e18, OPEN_P); // same setup as above, unsafe at $3
+        _open(2000e18, 6000e18, OPEN_P); // same setup as above, unsafe at $3.5
         (uint colBefore, ) = _state(address(borrower));
 
-        uint smallRepay = 200e18; // < closeFactorCap=3000, < coverageCap~5454
+        uint smallRepay = 200e18; // < closeFactorCap=3000, < coverageCap~6363
         (uint seized, uint leftover) = _liq(address(borrower), smallRepay, MID_P);
 
         uint penalty = (smallRepay * PEN) / 10000;          // 10%
@@ -580,7 +585,8 @@ contract Describe_CDPEngine_Liquidations {
         uint liquidatorCollateralAfter = assetT.balanceOf(address(liq));
         uint vaultTokenBalanceAfter = assetT.balanceOf(address(vault));
 
-        require(liquidatorCollateralAfter >= seized, "Cap comprehensive: liquidator should receive all collateral");
+        uint feeCollectorCollateralAfter = assetT.balanceOf(address(reg.feeCollector()));
+        require(liquidatorCollateralAfter + feeCollectorCollateralAfter == seized, "Cap comprehensive: seized collateral should go to liquidator and fee collector");
         require(vaultTokenBalanceAfter == 0, "Cap comprehensive: vault should have no collateral");
 
         // Verify USDST burning occurred
@@ -618,7 +624,7 @@ contract Describe_CDPEngine_Liquidations {
      *   - collateral seized each round equals (repay + penalty) / price
      */
     function it_multiple_rounds_non_cap_converge() public {
-        _open(3000e18, 9000e18, OPEN_P); // unsafe at $3 (colUSD=9000, LR*debt=13500)
+        _open(3000e18, 9000e18, OPEN_P); // unsafe at $3.5 (colUSD=10500, LR*debt=13500)
         (uint col0, ) = _state(address(borrower));
 
         // Round 1
@@ -659,7 +665,7 @@ contract Describe_CDPEngine_Liquidations {
     // ───────────────────── state checks: non-cap (CF binds) ─────────────────────
 
     function it_state_consistency_non_cap_CF_binds_vault_and_engine() public {
-        // Setup: deposit 2000, borrow 6000; at $3, CF=50% → repay=3000
+        // Setup: deposit 2000, borrow 6000; at $3.5, CF=50% → repay=3000
         _open(2000e18, 6000e18, OPEN_P);
 
         (uint rate0,, uint totalScaled0) = cdp.collateralGlobalStates(ASSET);
@@ -749,9 +755,11 @@ contract Describe_CDPEngine_Liquidations {
         // Liquidator spends only 'repay' (coverageCap); penalty paid via seized collateral
         require(_approxEq(liqUsd0 - liqUsd1, coverageCap, 1), "CAP50: liquidator USD spend");
 
-        // Vault & token balances
+        // Vault & token balances: liquidator gets collateral for the debt burned, dust goes to the fee collector
+        uint expSeized = ((coverageCap + (coverageCap * PEN) / 10000) * UNIT) / price;
         require(vBal1 == vBal0 - col0, "CAP50: vault ERC20 balance");
-        require(liqCol1 == liqCol0 + col0, "CAP50: liquidator collateral");
+        require(liqCol1 == liqCol0 + expSeized, "CAP50: liquidator collateral");
+        require(assetT.balanceOf(address(reg.feeCollector())) == col0 - expSeized, "CAP50: fee collector dust");
 
         // Bad debt increases by remainder = debtBefore - repay
         uint expectedRemainder = usdDebt0 > coverageCap ? (usdDebt0 - coverageCap) : 0;
@@ -805,7 +813,7 @@ contract Describe_CDPEngine_Liquidations {
     // ───────────────── invariants after multi-round non-cap liquidations ─────────────────
 
     function it_state_invariants_after_multi_rounds_match_between_vault_and_engine() public {
-        // Start unsafe at $3; CF=50% ensures non-cap rounds
+        // Start unsafe at $3.5; CF=50% ensures non-cap rounds
         _open(3000e18, 9000e18, OPEN_P);
         m.adminRegistry().castVoteOnIssue(address(oracle), "setAssetPrice", ASSET, MID_P);
 
@@ -932,6 +940,56 @@ contract Describe_CDPEngine_Liquidations {
         // Also ensure no fees were minted to the Reserve (fee portion must be zero here)
         uint reserve1 = usdstT.balanceOf(address(reg.cdpReserve()));
         require(reserve1 == reserve0, "CAP FEE BUG: Reserve should not receive USDST when no interest accrued");
+    }
+
+    // ───────────────────── Dust and zero-burn guards ─────────────────────
+
+    function _liqErr(uint amountUSD, uint price) internal returns (string memory err) {
+        m.adminRegistry().castVoteOnIssue(address(oracle), "setAssetPrice", ASSET, price);
+        liq.callFunction(USDST, "approve", address(cdp), amountUSD);
+        try liq.callFunction(address(cdp), "liquidate", ASSET, address(borrower), amountUSD) { } catch Error(string e) { err = e; }
+    }
+
+    function it_rejects_liquidation_that_burns_zero_usdst() public {
+        m.adminRegistry().castVoteOnIssue(address(cdp), "setCollateralAssetParams",
+            ASSET, LR, 160e16, PEN, CF, 1000000021979553151239153027, FLOOR_, CEIL_, false
+        );
+        _open(2000e18, 6000e18, OPEN_P);
+        fastForward(31536000);
+
+        (uint colBefore, uint scaledBefore) = _state(address(borrower));
+        require(_liqErr(1, LOW_P) == "CDPEngine: liquidation too small", "1-wei repay must not seize collateral");
+
+        (uint colAfter, uint scaledAfter) = _state(address(borrower));
+        require(colAfter == colBefore && scaledAfter == scaledBefore, "vault must be untouched");
+    }
+
+    function it_rejects_liquidation_leaving_debt_below_floor() public {
+        m.adminRegistry().castVoteOnIssue(address(cdp), "setCollateralAssetParams",
+            ASSET, LR, 160e16, PEN, CF, SFR, 4000e18, CEIL_, false
+        );
+        _open(2000e18, 6000e18, OPEN_P);
+
+        require(_liqErr(5999e18, MID_P) == "CDPEngine: liquidation leaves dust", "debt below floor must revert");
+
+        // CF=50% would leave 3000 < floor, so the close factor lifts and one call clears the vault
+        _liq(address(borrower), 1e36, MID_P);
+        (, uint scaledAfter) = _state(address(borrower));
+        require(scaledAfter == 0, "vault should be fully liquidated");
+        require(cdp.badDebtUSDST(ASSET) == 0, "solvent vault must not create bad debt");
+    }
+
+    function it_rejects_underwater_partial_leaving_dust_collateral() public {
+        m.adminRegistry().castVoteOnIssue(address(cdp), "setCollateralAssetParams",
+            ASSET, LR, 160e16, PEN, CF, SFR, 100e18, CEIL_, false
+        );
+        _open(2000e18, 6000e18, OPEN_P);
+
+        // At $1, repaying 1800 seizes 1980 of 2000 units: the 20 left cover less than the floor
+        require(_liqErr(1800e18, LOW_P) == "CDPEngine: liquidation leaves dust", "dust collateral must revert");
+
+        (uint seized, uint leftover) = _liq(address(borrower), 1000e18, LOW_P);
+        require(seized == 1100e18 && leftover == 900e18, "partial underwater liquidation should succeed");
     }
 
 

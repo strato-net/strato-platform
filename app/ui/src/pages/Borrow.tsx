@@ -16,7 +16,6 @@ import GuestSignInBanner from '@/components/ui/GuestSignInBanner';
 // Hidden imports - temporarily disabled 
 // import { useSearchParams } from 'react-router-dom';
 // import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-// import BadDebtView from '@/components/cdp/BadDebtView';
 // import LiquidationsView from '@/components/cdp/LiquidationsView';
 
 const Borrow = () => {
@@ -36,7 +35,7 @@ const Borrow = () => {
 
   useEffect(() => {
     const subtabParam = searchParams.get('subtab');
-    if (subtabParam && ['vaults', 'bad-debt', 'liquidations'].includes(subtabParam)) {
+    if (subtabParam && ['vaults', 'liquidations'].includes(subtabParam)) {
       setActiveTab(subtabParam);
     }
   }, [searchParams]);
@@ -97,12 +96,9 @@ const Borrow = () => {
           To re-enable: uncomment this section, the imports, and the state/useEffect above
           
           <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
-            <TabsList className="grid w-full grid-cols-3 mb-3 md:mb-4 h-auto">
+            <TabsList className="grid w-full grid-cols-2 mb-3 md:mb-4 h-auto">
               <TabsTrigger value="vaults" className="text-xs md:text-sm py-2 px-1 md:px-3">
                 Vaults
-              </TabsTrigger>
-              <TabsTrigger value="bad-debt" className="text-xs md:text-sm py-2 px-1 md:px-3">
-                Bad Debt
               </TabsTrigger>
               <TabsTrigger value="liquidations" className="text-xs md:text-sm py-2 px-1 md:px-3">
                 Liquidations
@@ -130,9 +126,6 @@ const Borrow = () => {
                   </div>
                 )}
               </div>
-            </TabsContent>
-            <TabsContent value="bad-debt">
-              <BadDebtView guestMode={!isLoggedIn} />
             </TabsContent>
             <TabsContent value="liquidations">
               {!isLoggedIn && (

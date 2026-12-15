@@ -66,7 +66,7 @@ See [Bridge Assets](guides/bridge.md#trust-model).
 
 ### Stablecoin Risk
 
-USDST is minted against CDP collateral and through the PSM. If liquidations can't cover a vault's debt, the shortfall is recorded as bad debt (**Advanced > Bad Debt**). Stablecoins held in pools or vaults can lose their peg.
+USDST is minted against CDP collateral and through the PSM. If liquidations can't cover a vault's debt, the shortfall is recorded as bad debt. Stablecoins held in pools or vaults can lose their peg.
 
 ---
 

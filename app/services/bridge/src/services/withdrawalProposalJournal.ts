@@ -2,8 +2,6 @@ import { SafeTransactionData } from "../types";
 import { JsonFileStore, dataFilePath } from "../utils/jsonFileStore";
 
 const JOURNAL_FILE = "withdrawalProposals.json";
-// A confirm whose outcome was unknown settles within minutes; older unproposed entries are dead
-const UNPROPOSED_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 // A signed Safe payout, saved before its hash is sent to STRATO as the withdrawal's custody tx.
 // If that confirmation lands but the proposal never reaches the Safe service, this is the only
@@ -50,17 +48,17 @@ export const createWithdrawalProposalJournal = (
       });
     },
 
-    // Drop everything for withdrawals that reached a final state, and stale unproposed entries
-    async prune(finishedWithdrawalIds: string[], now = Date.now()) {
+    // Drop only withdrawals that reached a terminal on-chain state (never prune active PENDING_REVIEW proposals by age)
+    async prune(finishedWithdrawalIds: string[], _now = Date.now()) {
       const finished = new Set(finishedWithdrawalIds.map(String));
+      if (finished.size === 0) return;
       const journal = await store.read();
-      const isStale = (entry: WithdrawalProposalEntry) =>
-        finished.has(entry.withdrawalId) ||
-        (!entry.proposedAt && now - Date.parse(entry.createdAt) > UNPROPOSED_RETENTION_MS);
-      if (!Object.values(journal).some(isStale)) return;
+      const isFinished = (entry: WithdrawalProposalEntry) =>
+        finished.has(entry.withdrawalId);
+      if (!Object.values(journal).some(isFinished)) return;
       await store.update((data) => {
         for (const [hash, entry] of Object.entries(data)) {
-          if (isStale(entry)) delete data[hash];
+          if (isFinished(entry)) delete data[hash];
         }
       });
     },

@@ -297,14 +297,17 @@ export const getRebaseFactors = async (
       address: `eq.${oracleAddress}`,
       select: "key,value::text",
     },
-  }).catch(() => []);
+  });
 
-  if (!Array.isArray(data) || !data.length) return new Map();
+  if (!Array.isArray(data)) {
+    throw new Error("Unexpected Cirrus response while reading rebase factors");
+  }
 
   const result = new Map<string, bigint>();
   for (const { key, value } of data) {
+    const normalizedKey = String(key || "").trim().toLowerCase().replace(/^0x/, "");
     const factor = BigInt(value || "0");
-    if (factor > 0n) result.set(key, factor);
+    if (normalizedKey && factor > 0n) result.set(normalizedKey, factor);
   }
   return result;
 };

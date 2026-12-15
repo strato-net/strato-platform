@@ -334,10 +334,10 @@ contract Describe_Adv_Credit_CDP {
 
     // ═════════════════════════════════════════════════════════════════════════
     // ITEM 1c — THE CLOSE FACTOR. Governance's dial says "at most 50% of a vault per
-    // liquidation". It is applied per CALL, and liquidate() is loopable. Below CR 1.1
-    // each liquidation makes the vault MORE unhealthy, so the loop never stops.
+    // liquidation". Below CR 1.1 the collateral no longer covers debt + penalty, so the
+    // engine lifts the cap: ONE call clears the vault and the loop has nothing left to do.
     // ═════════════════════════════════════════════════════════════════════════
-    function it_ba_close_factor_is_bypassed_by_looping_in_one_transaction() public {
+    function it_ba_underwater_vault_is_cleared_by_one_call_with_the_close_factor_lifted() public {
         Vault_ v = new Vault_();
         v.init(address(cdp));
         admin.castVoteOnIssue(COLL, "mint", address(v), 40000e18);
@@ -352,9 +352,11 @@ contract Describe_Adv_Credit_CDP {
         (uint col0, uint sd0) = cdp.vaults(address(v), COLL);
         uint debt0 = (sd0 * RAY) / RAY;
         uint closeFactorCap = (debt0 * CF) / 10000;
+        uint coverageCap = ((col0 * 39e18) / WAD * 10000) / (10000 + PEN);
         uint badBefore = cdp.badDebtUSDST(COLL);
         uint resBefore = usdstT.balanceOf(address(reserve));
         uint feeBefore = usdstT.balanceOf(address(m.feeCollector()));
+        uint feeCollBefore = collT.balanceOf(address(m.feeCollector()));
 
         admin.castVoteOnIssue(USDST, "mint", address(desk), 5000000e18);
 
@@ -366,8 +368,11 @@ contract Describe_Adv_Credit_CDP {
 
         (uint col1, uint sd1) = cdp.vaults(address(v), COLL);
         uint badAfter = cdp.badDebtUSDST(COLL);
+        uint feeCollGain = collT.balanceOf(address(m.feeCollector())) - feeCollBefore;
+        uint paidFor = ((ll.totalRepaid() + (ll.totalRepaid() * PEN) / 10000) * WAD) / 39e18;
 
         log("1c/2 closeFactor cap for ONE call   : " + string(closeFactorCap));
+        log("1c/2 coverage cap (collateral/1.10) : " + string(coverageCap));
         log("1c/2 liquidate() rounds in ONE tx   : " + string(ll.rounds()));
         log("1c/2 total debt repaid across loop  : " + string(ll.totalRepaid()));
         log("1c/2 total collateral seized (wei)  : " + string(ll.totalSeized()));
@@ -377,14 +382,16 @@ contract Describe_Adv_Credit_CDP {
         log("1c/2 badDebtUSDST created           : " + string(badAfter - badBefore));
         log("1c/2 CDPReserve delta               : " + string(usdstT.balanceOf(address(reserve)) - resBefore));
         log("1c/2 FeeCollector delta             : " + string(usdstT.balanceOf(address(m.feeCollector())) - feeBefore));
+        log("1c/2 FeeCollector COLL gain (wei)   : " + string(feeCollGain));
 
-        require(ll.rounds() > 1, "DEMONSTRATED: closeFactor is per-call, the loop ran more than once");
-        require(ll.totalRepaid() > closeFactorCap,
-            "DEMONSTRATED: one transaction extinguished MORE than the closeFactor cap");
-        require(ll.totalSeized() == col0, "DEMONSTRATED: 100% of the collateral taken despite a 50% close factor");
-        require(col1 == 0, "vault stripped");
+        require(ll.rounds() == 1, "DEMONSTRATED: one liquidate() call cleared the vault, the loop had no second round");
+        require(coverageCap > closeFactorCap && ll.totalRepaid() == coverageCap,
+            "DEMONSTRATED: close factor lifted - the call repaid all the collateral covers, MORE than the closeFactor cap");
+        require(col1 == 0 && sd1 == 0, "vault left with no collateral and no debt");
+        require(ll.totalSeized() == paidFor, "DEMONSTRATED: liquidator seized only what the burned debt + penalty buys");
+        require(ll.totalSeized() + feeCollGain == col0, "collateral conserved: the leftover dust went to the FeeCollector");
         require(ll.usdstProfit() > 0, "liquidator profited with zero starting capital");
-        require(badAfter > badBefore, "DEMONSTRATED: residual became protocol bad debt");
+        require(badAfter - badBefore == debt0 - ll.totalRepaid(), "DEMONSTRATED: residual became protocol bad debt");
 
         _price(100e18);
     }
@@ -578,67 +585,25 @@ contract Describe_Adv_Credit_CDP {
         _price(100e18);
     }
 
-    /// @notice The only path that ever retires badDebtUSDST is a third party voluntarily
-    ///         BURNING its own USDST via openJuniorNote. There is no protocol-funded route.
+    /// @notice The only path that ever retires badDebtUSDST is a holder BURNING its own
+    ///         USDST via coverBadDebt. Nothing is paid back.
     function it_eb_bad_debt_can_only_be_retired_by_a_volunteer_burning_usdst() public {
         uint bad = cdp.badDebtUSDST(COLL);
         require(bad > 0, "precondition: bad debt exists from the previous test");
 
-        admin.castVoteOnIssue(address(cdp), "setJuniorPremium", 1000);   // 10%
-
         User j = new User();
         admin.castVoteOnIssue(USDST, "mint", address(j), 500000e18);
         uint supply0 = usdstT.totalSupply();
-        j.do(address(cdp), "openJuniorNote", COLL, 100000e18);
+        j.do(address(cdp), "coverBadDebt", COLL, 100000e18);
 
         uint badAfter = cdp.badDebtUSDST(COLL);
-        (address o, uint cap, uint entry) = cdp.juniorNotes(address(j));
 
         log("3b badDebt before/after         : " + string(bad) + " / " + string(badAfter));
-        log("3b junior burned own USDST      : " + string(supply0 - usdstT.totalSupply()));
-        log("3b junior note cap (principal+10%): " + string(cap));
-        log("3b claimable right now          : " + string(cdp.claimable(address(j))));
-        log("3b reserve balance backing it   : " + string(usdstT.balanceOf(address(reserve))));
+        log("3b volunteer burned own USDST   : " + string(supply0 - usdstT.totalSupply()));
 
         require(badAfter == bad - 100000e18, "bad debt only falls when a volunteer burns");
         require(supply0 - usdstT.totalSupply() == 100000e18, "the volunteer's own USDST was destroyed");
-        require(cdp.claimable(address(j)) == 0, "and nothing is claimable, because the reserve is empty");
-    }
-
-    /// @notice ITEM 4-shaped, on MY surface: CDPEngine._syncReserveToIndex (CDPEngine.sol:814)
-    ///         and claimable() (:937) both read a LIVE `usdst.balanceOf(cdpReserve)`. Probe
-    ///         whether a flash-minted donation can be turned into a payout > the donation.
-    function it_fa_junior_index_reads_live_reserve_balance_but_payout_is_bounded() public {
-        uint bad = cdp.badDebtUSDST(COLL);
-        require(bad > 0, "need remaining bad debt");
-        require(usdstT.balanceOf(address(reserve)) == 0, "reserve starts empty for a clean marginal read");
-
-        JuniorDonor jd = new JuniorDonor();
-        jd.init(address(fm), USDST, address(reserve), address(cdp));
-        admin.castVoteOnIssue(USDST, "mint", address(jd), 300000e18);
-        jd.openNote(COLL, 100000e18);              // burns 100k -> cap 110k at 10% premium
-
-        (address o, uint capD, uint eD) = cdp.juniorNotes(address(jd));
-        uint outstanding = cdp.totalJuniorOutstandingUSDST();
-        log("4a donor cap / total junior outstanding : " + string(capD) + " / " + string(outstanding));
-        log("4a claimable BEFORE the donation        : " + string(cdp.claimable(address(jd))));
-
-        jd.probe(100000e18);   // flash-mint 100k, donate to reserve, claim, repay
-
-        log("4a donated into CDPReserve mid-tx       : " + string(jd.donated()));
-        log("4a reserve balance DURING the tx        : " + string(jd.reserveDuring()));
-        log("4a claimable() DURING the tx            : " + string(jd.claimableDuring()));
-        log("4a actually received from claimJunior   : " + string(jd.received()));
-        log("4a donor cap before/after               : " + string(jd.capBefore()) + " / " + string(jd.capAfter()));
-        log("4a net loss to the donor (wei)          : " + string(jd.donated() - jd.received()));
-        log("4a reserve balance AFTER                : " + string(usdstT.balanceOf(address(reserve))));
-
-        require(jd.claimableDuring() > 0,
-            "DEMONSTRATED: claimable() moved on a live balance the attacker controls for one tx");
-        require(jd.received() <= jd.donated(),
-            "BLOCKED: the payout is bounded by pro-rata share and by the note cap - never > the donation");
-        require(jd.donated() > jd.received(),
-            "BLOCKED: strictly loss-making here; the leakage went to the OTHER junior");
+        require(usdstT.balanceOf(address(j)) == 400000e18, "and nothing is paid back");
     }
 
 
@@ -822,48 +787,6 @@ contract CeilingRider {
         // Restore exactly what we repaid so the loan can be settled.
         cdp.mint(coll, owed);
         reMinted = owed;
-        return "FlashMint.onFlashMint";
-    }
-}
-
-/// @notice A junior note holder that flash-mints, donates into CDPReserve to force a
-///         juniorIndex bump off the LIVE `usdst.balanceOf(reserve)` read, then claims.
-///         Records whether the round trip can ever return more than the donation.
-contract JuniorDonor {
-    FlashMint public lender;
-    address public token;
-    address public reserve;
-    CDPEngine public cdp;
-
-    uint public claimableDuring;
-    uint public reserveDuring;
-    uint public received;
-    uint public donated;
-    uint public capBefore;
-    uint public capAfter;
-
-    function init(address _l, address _t, address _r, address _c) public {
-        lender = FlashMint(_l); token = _t; reserve = _r; cdp = CDPEngine(_c);
-    }
-    function openNote(address asset, uint amount) public { cdp.openJuniorNote(asset, amount); }
-
-    function probe(uint amount) public { lender.flashLoan(address(this), amount, ""); }
-
-    function onFlashMint(address _t, uint amount, uint fee, variadic data) external returns (string) {
-        (address o0, uint c0, uint e0) = cdp.juniorNotes(address(this));
-        capBefore = c0;
-        donated = amount;
-
-        IERC20(_t).transfer(reserve, amount);
-        reserveDuring    = IERC20(_t).balanceOf(reserve);
-        claimableDuring  = cdp.claimable(address(this));
-
-        uint b0 = IERC20(_t).balanceOf(address(this));
-        cdp.claimJunior();
-        received = IERC20(_t).balanceOf(address(this)) - b0;
-
-        (address o1, uint c1, uint e1) = cdp.juniorNotes(address(this));
-        capAfter = c1;
         return "FlashMint.onFlashMint";
     }
 }

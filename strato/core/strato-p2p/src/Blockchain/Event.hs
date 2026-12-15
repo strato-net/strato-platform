@@ -123,7 +123,7 @@ handleGossipedTransactions intakeRules peer gossiped = do
           $logWarnS "handleEvents/Transactions" . T.pack $
             "Dropping " ++ show (length refused) ++ " malformed transaction(s) from " ++ peerString peer
               ++ ": " ++ intercalate ", " (T.unpack . intakeRejectionLabel . snd <$> refused)
-        $logInfoS "handleEvents/Transactions" . T.pack $ "Got " ++ show (length txs) ++ " transaction(s) from" ++ peerString peer ++ ", they are " ++ intercalate "\n" (format <$> txs)
+        $logDebugS "handleEvents/Transactions" . T.pack $ "Got " ++ show (length txs) ++ " transaction(s) from" ++ peerString peer ++ ", they are " ++ intercalate "\n" (format <$> txs)
         let txo = Origin.PeerString (peerString peer)
         ts <- liftIO getCurrentMicrotime
         let ingestTxs = IETx ts . IngestTx txo <$> txs

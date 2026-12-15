@@ -5,7 +5,7 @@ Purpose: Borrowing against collateral with risk parameters and liquidation.
 Functional summary:
 - Mint/burn USDST against supported collateral with per‑asset risk params.
 - Liquidate unhealthy vaults via direct seize with penalty and close factor.
-- Realize and resolve bad debt; junior note mechanism repays from reserves.
+- Realize bad debt and retire it by burning USDST against it.
 
 Key contracts:
 - CDPEngine.sol: Core debt accounting, interest, and liquidation mechanics.
@@ -34,8 +34,6 @@ Formulas:
 - Exact burn on liquidate: `owedForDelta = scaledDelta × rateAccumulator / 1e27` (burn this USDST amount).
 - Penalty USD: `penaltyUSD = owedForDelta × penaltyBps / 10000`.
 - Collateral to seize: `seize = ( (owedForDelta + penaltyUSD) × unitScale ) / priceColl`.
-- Junior index bump: `deltaIndex = deltaReserveUSDST × 1e27 / totalJuniorOutstandingUSDST`.
-- Junior entitlement: `ent = min( capUSDST, capUSDST × (effectiveIndex − entryIndex) / 1e27 )`.
 
 Liquidation (direct seize, no auction):
 - Caps the repay by: totalDebt, `closeFactorBps`, and coverage INCLUDING penalty:
@@ -47,12 +45,11 @@ Liquidation (direct seize, no auction):
 
 Bad debt lifecycle (per‑asset):
 - Realization: when a vault has zero collateral after liquidation and non‑trivial debt remains, the residual is removed from books and added to `badDebtUSDST[asset]`. Event: `BadDebtRealized(asset, borrower, amount)`.
-- Repayment via juniors: `openJuniorNote(asset, amount)` burns caller’s USDST to reduce bad debt (clamped to remaining). A junior note is created with cap = principal × (1 + premiumBps).
-- Reserve indexing: new USDST appearing in `CDPReserve` increments a global `juniorIndex` (RAY). Entitlements per note are proportional to cap and index growth; capped at remaining cap.
-- Claim: `claimJunior()` pays from `CDPReserve` up to entitlement; reduces note cap and adjusts entry index to preserve unpaid accrual.
+- Repayment: `coverBadDebt(asset, amount)` burns the caller’s USDST to reduce bad debt (clamped to remaining). Nothing is paid back. Event: `BadDebtRepaid(asset, amount, remaining)`.
 
 Fees and reserves:
 - `_routeFees(asset, feeUSD)`: mints USDST fees and splits between `CDPReserve` and `FeeCollector` by `feeToReserveBps`. Event: `FeesRouted`.
+- `CDPReserve` has no outflow, so USDST routed there stays there; keep `feeToReserveBps` at 0.
 
 Pause controls:
 - Per‑asset and global pause switches block actions when set.

@@ -31,6 +31,9 @@ const PERMANENT_DEPOSIT_ERRORS = [
   "MB: deposit key id mismatch",
   "MB: deposit id mismatch",
   "MB: deposit id reused",
+  "MB: tx already recorded via window",
+  "MB: base tx already recorded",
+  "MB: tx already recorded with deposit id",
 ];
 
 const errorMessage = (error: unknown) => String((error as Error)?.message ?? error);

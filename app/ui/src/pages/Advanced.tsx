@@ -7,7 +7,6 @@ import MobileBottomNav from '../components/dashboard/MobileBottomNav';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Card, CardContent } from "@/components/ui/card";
 import SwapPoolsSection from '@/components/dashboard/SwapPoolsSection';
-import BadDebtView from '@/components/cdp/BadDebtView';
 import LiquidationsView from '@/components/cdp/LiquidationsView';
 import { useUser } from '@/context/UserContext';
 import GuestSignInBanner from '@/components/ui/GuestSignInBanner';
@@ -36,7 +35,7 @@ import { WITHDRAW_COLLATERAL_CALLS, SUPPLY_COLLATERAL_CALLS } from "@/lib/consta
 // import { useSmartPolling } from "@/hooks/useSmartPolling";
 // import LiquidationAlertBanner from '@/components/ui/LiquidationAlertBanner';
 
-type TopTab = "swap" | "psm" | "bad-debt" | "liquidations" | "airdrop";
+type TopTab = "swap" | "psm" | "liquidations" | "airdrop";
 // Hidden type - temporarily disabled per issue #7228
 // type TopTab = "borrow" | "lending" | "swap" | "liquidations" | "safety" | "psm" | "vault";
 
@@ -45,7 +44,6 @@ type TopTab = "swap" | "psm" | "bad-debt" | "liquidations" | "airdrop";
 const TAB_TITLES: Record<TopTab, string> = {
   swap: "Swap Pools",
   psm: "PSM",
-  "bad-debt": "Bad Debt",
   liquidations: "Liquidations",
   airdrop: "STRATO Airdrop",
 };
@@ -65,7 +63,7 @@ const Advanced = () => {
   useEffect(() => {
     const tabParam = searchParams.get('tab');
 
-    if (tabParam && ['swap', 'psm', 'bad-debt', 'liquidations', 'airdrop'].includes(tabParam)) {
+    if (tabParam && ['swap', 'psm', 'liquidations', 'airdrop'].includes(tabParam)) {
       setActiveTab(tabParam as TopTab);
     }
     // Hidden route validation - temporarily disabled per issue #7228
@@ -231,15 +229,12 @@ const Advanced = () => {
             <CardContent className="p-0 md:pt-4">
               <Tabs value={awaitingAirdrop ? "" : shownTab} onValueChange={(value) => setActiveTab(value as TopTab)} className="w-full">
                 <div className="w-full overflow-x-auto mb-3 md:mb-4">
-                  <TabsList className={`grid w-full ${airdropOpen ? "grid-cols-5" : "grid-cols-4 min-w-[380px]"} md:min-w-0 h-auto gap-0.5 md:gap-1`}>
+                  <TabsList className={`grid w-full ${airdropOpen ? "grid-cols-4" : "grid-cols-3 min-w-[380px]"} md:min-w-0 h-auto gap-0.5 md:gap-1`}>
                     <TabsTrigger value="swap" className="text-[10px] md:text-sm py-1.5 md:py-2 px-0.5 md:px-3">
                       Swap Pools
                     </TabsTrigger>
                     <TabsTrigger value="psm" className="text-[10px] md:text-sm py-1.5 md:py-2 px-0.5 md:px-3">
                       PSM
-                    </TabsTrigger>
-                    <TabsTrigger value="bad-debt" className="text-[10px] md:text-sm py-1.5 md:py-2 px-0.5 md:px-3">
-                      Bad Debt
                     </TabsTrigger>
                     <TabsTrigger value="liquidations" className="text-[10px] md:text-sm py-1.5 md:py-2 px-0.5 md:px-3">
                       Liquidations
@@ -264,10 +259,6 @@ const Advanced = () => {
                     <GuestSignInBanner message="Sign in to use the Direct Mint PSM" />
                   )}
                   <DirectMintPSMSection />
-                </TabsContent>
-
-                <TabsContent value="bad-debt">
-                  <BadDebtView guestMode={!isLoggedIn} />
                 </TabsContent>
 
                 <TabsContent value="liquidations">
