@@ -117,6 +117,7 @@ test("runtime compose exposes complete EAB and native settings for every support
     "EXTERNAL_BRIDGE_EXECUTOR_KMS_REGION",
     "EXTERNAL_BRIDGE_VERIFIER_URLS",
     "NATIVE_REPRESENTATION_BRIDGE_ADDRESS",
+    "NATIVE_REPRESENTATION_BRIDGE_DEPLOYMENT_BLOCK",
     "NATIVE_MINT_EXECUTOR_ADDRESS",
     "NATIVE_MINT_EXECUTOR_KMS_KEY_ID",
     "NATIVE_MINT_EXECUTOR_KMS_REGION",
@@ -127,7 +128,7 @@ test("runtime compose exposes complete EAB and native settings for every support
       assert.match(compose, new RegExp(`CHAIN_${chainId}_${suffix}=\\$\\{CHAIN_${chainId}_${suffix}\\}`));
     }
   }
-  for (const name of ["RUNTIME_ACCESS_ADDRESS", "RUNTIME_ACCESS_KMS_KEY_ID", "RUNTIME_ACCESS_KMS_REGION"]) {
+  for (const name of ["RUNTIME_ACCESS_ADDRESS", "RUNTIME_ACCESS_KMS_KEY_ID", "RUNTIME_ACCESS_KMS_REGION", "STRATO_TOKEN_ADDRESS"]) {
     assert.match(compose, new RegExp(`${name}=\\$\\{${name}`));
   }
   assert.doesNotMatch(compose, /_API_TOKENS/, "verifiers accept only signed access");

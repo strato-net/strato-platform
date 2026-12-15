@@ -101,6 +101,7 @@ MercataBridge withdrawals are handled only by the legacy service. `BRIDGE_ADDRES
 
 - `STRATO_NATIVE_BRIDGE_ADDRESS` - STRATO native bridge proxy address
 - `CHAIN_${chainId}_NATIVE_REPRESENTATION_BRIDGE_ADDRESS` - External representation bridge address for each native route chain
+- `CHAIN_${chainId}_NATIVE_REPRESENTATION_BRIDGE_DEPLOYMENT_BLOCK` - Block that created that proxy; required for each native route chain, the redemption scan starts there
 - `CHAIN_${chainId}_NATIVE_MINT_EXECUTOR_ADDRESS`, `CHAIN_${chainId}_NATIVE_MINT_EXECUTOR_KMS_KEY_ID`, `CHAIN_${chainId}_NATIVE_MINT_EXECUTOR_KMS_REGION` - KMS-backed gas-paying executor; no attestation signer, bridge admin, or direct token mint privileges. Plaintext native executor keys are rejected.
 - `CHAIN_${chainId}_NATIVE_VERIFIER_URLS` - Comma-separated independent native verifier endpoints
 
