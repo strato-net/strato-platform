@@ -606,7 +606,7 @@ getVar (Constant (SPush v (Just var))) = do
   resolved <- getVar var
   return $ SPush v (Just $ Constant resolved)
 getVar (Constant v) = return v
-getVar (Variable _ v) = liftIO $ readIORef v
+getVar var@Variable{} = weakGetVar var
 getVar (TypedVariable t v) = do
   value <- getVar v
   case value of

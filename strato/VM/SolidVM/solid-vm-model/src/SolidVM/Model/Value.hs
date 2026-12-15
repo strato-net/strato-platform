@@ -141,6 +141,7 @@ data Value
   | SBytes ByteString
   | SVariadic [Value]
   | SUnsigned Natural
+  | SInvalidCatchArgument SolidString
   deriving (Show, Generic)
 
 -- Numeric consumers accept either representation; legacy constructors remain signed.
@@ -148,7 +149,7 @@ pattern SIntegral :: Integer -> Value
 pattern SIntegral n <- (integerValue -> Just n) where
   SIntegral n = SInteger n
 
-{-# COMPLETE SIntegral, SDecimal, SString, SBool, SAddress, SUserDefined, SEnum, SEnumVal, SStructDef, SStruct, STuple, SArray, SMap, SFunction, SBuiltinVariable, SSetterGetter, SContractDef, SContractItem, SContract, SContractFunction, SPush, SNULL, SReference, SHexDecodeAndTrim, SStringConcat, SDeferredConstant, SAddressToAscii, SBreak, SContinue, SBytes, SVariadic #-}
+{-# COMPLETE SIntegral, SDecimal, SString, SBool, SAddress, SUserDefined, SEnum, SEnumVal, SStructDef, SStruct, STuple, SArray, SMap, SFunction, SBuiltinVariable, SSetterGetter, SContractDef, SContractItem, SContract, SContractFunction, SPush, SNULL, SReference, SHexDecodeAndTrim, SStringConcat, SDeferredConstant, SAddressToAscii, SBreak, SContinue, SBytes, SVariadic, SInvalidCatchArgument #-}
 
 -- | The type recorded where none is at hand: an array read back from JSON or
 -- the binary form, or written as an empty literal.
@@ -301,6 +302,7 @@ rlpEncodeValue (SPush v _) = rlpEncodeTagged "push" [rlpEncodeValue v]
 rlpEncodeValue SHexDecodeAndTrim = rlpEncodeTagged "hexDecodeAndTrim" []
 rlpEncodeValue SStringConcat = rlpEncodeTagged "stringConcat" []
 rlpEncodeValue (SDeferredConstant n) = rlpEncodeTagged "deferredConstant" [rlpEncode n]
+rlpEncodeValue (SInvalidCatchArgument n) = throw (TypeError "invalid catch argument" (labelToString n))
 rlpEncodeValue SAddressToAscii = rlpEncodeTagged "addressToAscii" []
 rlpEncodeValue SBreak = rlpEncodeTagged "break" []
 rlpEncodeValue SContinue = rlpEncodeTagged "continue" []
@@ -549,6 +551,7 @@ valueTypeName SNULL = "Null"
 valueTypeName (SReference _) = "Reference"
 valueTypeName SHexDecodeAndTrim = "HexDecodeAndTrim"
 valueTypeName SStringConcat = "StringConcat"
+valueTypeName (SInvalidCatchArgument _) = "InvalidCatchArgument"
 valueTypeName (SDeferredConstant n) = "DeferredConstant(" ++ show n ++ ")"
 valueTypeName SAddressToAscii = "AddressToAscii"
 valueTypeName SBreak = "Break"
@@ -578,7 +581,9 @@ getConst (TypedVariable _ v) = getConst v
 
 weakGetVar :: MonadIO m => Variable -> m Value
 weakGetVar (Constant c) = return c
-weakGetVar (Variable _ v) = liftIO $ readIORef v
+weakGetVar (Variable _ v) = liftIO (readIORef v) >>= \case
+  SInvalidCatchArgument name -> throw (TypeError "invalid catch argument" (labelToString name))
+  value -> pure value
 weakGetVar (TypedVariable _ v) = weakGetVar v
 
 forceLoadVar :: MonadIO m => Variable -> m Value

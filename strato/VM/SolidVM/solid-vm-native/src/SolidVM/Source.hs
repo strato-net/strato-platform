@@ -294,6 +294,7 @@ publicModule modul name = case modul of
   "SolidVM.Source" -> "SolidVM.Compile"
   "Data.ByteString.Internal.Type" -> "Data.ByteString"
   "Data.Text.Internal" -> "Data.Text"
+  "Data.Text.Show" -> "Data.Text"
   "Data.Sequence.Internal" -> "Data.Sequence"
   "GHC.IORef" -> "Data.IORef"
   "GHC.Prim" | name == "seq" -> "Prelude"

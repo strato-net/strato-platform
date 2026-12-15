@@ -61,6 +61,7 @@ data CCtx = CCtx
 
 data Var ls
   = forall t. Var T.Text (Ty t) (Ix ls (IORef t))
+  | forall t. CatchVar T.Text (Ty t) (Ix ls (IORef (Maybe t)))
   | forall t. ValueVar T.Text (Ty t) (Ix ls t) (Maybe t)
 
 data Scope ls r = Scope
@@ -77,10 +78,12 @@ pushVar n t sc@(Scope vs r nr inner c) =
 
 weaken :: Var ls -> Var (u ': ls)
 weaken (Var n t i) = Var n t (IS i)
+weaken (CatchVar n t i) = CatchVar n t (IS i)
 weaken (ValueVar n t i value) = ValueVar n t (IS i) value
 
 varName :: Var ls -> T.Text
 varName (Var n _ _) = n
+varName (CatchVar n _ _) = n
 varName (ValueVar n _ _ _) = n
 
 lookupVar :: Scope ls r -> T.Text -> Maybe (Var ls)
@@ -90,6 +93,7 @@ scopeTypes :: Scope ls r -> [EnvTy]
 scopeTypes = map variableType . sVars
   where
     variableType (Var _ t _) = RefSlot t
+    variableType (CatchVar _ t _) = RefSlot (TMaybe t)
     variableType (ValueVar _ t _ _) = ValueSlot t
 
 -- ---------------------------------------------------------------- type resolution
@@ -242,6 +246,9 @@ compileE sc e = atLine (S.extractExpression e) $ do
       result t (functionAfter (fromIntegral units) (valueFunction i))
     S.Variable _ n | n `notElem` ["this", "now"], Just (Var _ t i) <- lookupVar sc n, scalarLocal t ->
       result t (functionAfter (fromIntegral units) (actionFunction (referenceAction i)))
+    S.FunctionCall{} -> do
+      CE t action <- compileE' sc base
+      result t (functionBefore (fromIntegral units) action)
     _ -> do
       CE t action <- compileE' sc base
       if units == 1
@@ -384,6 +391,7 @@ compileExpressionBody sc chargeDestination e = case e of
                                         (constantFunction (EMIT_BEGIN (blockTimestamp)
                                         EMIT_END))))
   S.Variable _ n -> case lookupVar sc n of
+    Just CatchVar{} -> do LV t g _ <- compileLV sc e; pure (CE t g)
     Just (Var _ (TAlias _ _) _) -> do LV t g _ <- compileLV sc e; pure (CE t g)
     Just (Var _ (TRef _) _) -> do LV t g _ <- compileLV sc e; pure (CE t g)
     Just (Var _ t i) -> pure $ CE t (actionFunction (referenceAction i))
@@ -830,6 +838,7 @@ inferredType structName sc = expressionType (cCC c) (cContract c) locals
     c = sC sc
     locals = M.fromList [(varName v, variableType v) | v <- reverse (sVars sc)]
     variableType (Var _ t _) = sourceType t
+    variableType (CatchVar _ t _) = sourceType t
     variableType (ValueVar _ t _ _) = sourceType t
     sourceType :: Ty t -> Ty.Type
     sourceType = \case
@@ -1096,6 +1105,9 @@ compileLVBody sc e = atLine (S.extractExpression e) $ case e of
           when (maybe False (v_2 >) hi) $ revert ("overflow: " <> T.pack (show v_2));
           compiled_0 env_1 v_2})
           EMIT_END)
+  S.Variable _ n | Just (CatchVar _ t i) <- lookupVar sc n ->
+    pure $ LV t (EMIT_BEGIN (\env -> readCatchArgument n (ref i env)) EMIT_END)
+                (EMIT_BEGIN (\env value -> liftIO (writeIORef (ref i env) (Just value))) EMIT_END)
   S.Variable _ n | Just (Var _ t i) <- lookupVar sc n, notRef t ->
     pure $ LV t ((
                     (EMIT_BEGIN (\env_0 -> liftIO (readIORef (ref i env_0)))
@@ -1182,8 +1194,7 @@ compileLVBody sc e = atLine (S.extractExpression e) $ case e of
     isStorageRooted = \case
       S.Variable _ n -> case lookupVar sc n of
         Just (Var _ (TRef _) _) -> True
-        Just (Var{}) -> False
-        Just (ValueVar{}) -> False
+        Just _ -> False
         Nothing -> M.member n (cStorage (sC sc))
       fc@S.FunctionCall{} -> case compileE sc fc of Right (CE (TRef _) _) -> True; _ -> False
       S.MemberAccess _ p _ -> isStorageRooted p
@@ -1216,8 +1227,7 @@ compileStorage' sc = \case
     Just (Var _ (TRef st) i) -> pure (st, (
                                         (EMIT_BEGIN (\env_0 -> liftIO (readIORef (ref i env_0)))
                                         EMIT_END)))
-    Just (ValueVar{}) -> typeErr ("local value " <> n <> " used where a storage location is required")
-    Just (Var{}) -> typeErr ("local value " <> n <> " used where a storage location is required")
+    Just _ -> typeErr ("local value " <> n <> " used where a storage location is required")
     Nothing -> case M.lookup n (cStorage (sC sc)) of
       Just st -> pure (st, (
                               (constantFunction (pureAction (EMIT_BEGIN ((StoragePath [Field (TE.encodeUtf8 n)]))
@@ -1702,14 +1712,16 @@ compileCall sc callee args = case callee of
 
     requireLike :: T.Text -> C (CE ls)
     requireLike nm = case args of
-      [x] -> do f <- compileAs sc TBool x; pure $ CE TUnit (CAPTURE f $ \compiled_0 ->
-                 EMIT_BEGIN (\env_1 -> compiled_0 env_1 >>= (\b_2 -> Operations.invoke 0 (unless b_2 (revert nm))))
-                 EMIT_END)
+      [x] -> do
+        f <- compileAs sc TBool x
+        let check = if nm == "assert" then EMIT_BEGIN Metered.assert EMIT_END
+                    else EMIT_BEGIN (\condition -> Metered.require condition Nothing) EMIT_END
+        pure $ CE TUnit (functionUnary check f)
       [x, m] -> do f <- compileAs sc TBool x; mf <- compileAs sc TStr m
                    pure $ CE TUnit (CAPTURE2 f mf $ \compiled_0 compiled_1 ->
                      EMIT_BEGIN (\env_2 -> do {b_3 <- compiled_0 env_2;
                      message_4 <- compiled_1 env_2;
-                     Operations.invoke (fromIntegral (B.length (TE.encodeUtf8 message_4))) (unless b_3 (revert message_4))})
+                     Metered.require b_3 (Just (T.unpack message_4))})
                      EMIT_END)
       _ -> typeErr (nm <> " takes one or two arguments")
 
@@ -2752,6 +2764,33 @@ compileStatementExpression sc e = case e of
     _ -> compileAssignment sc True True l r
   _ -> compileE sc e
 
+compileCustomError :: Scope ls r -> T.Text -> T.Text -> [Expression] -> C (Code (Env ls -> SM (Flow r)))
+compileCustomError sc context name args = do
+  fs <- forM args $ \e -> do
+    CE t f <- compileE sc e
+    pure (functionMap (EMIT_BEGIN (toBasic t) EMIT_END) f)
+  pure (CAPTURES fs $ \compiled_args -> EMIT_BEGIN (\env -> mapM ($ env) compiled_args >>= customError context name) EMIT_END)
+
+compileCatch :: Scope ls r -> T.Text -> [(T.Text, Ty.Type)] -> [Statement] -> C (Code (CatchHandler (Env ls) (Flow r)))
+compileCatch sc name params body = do
+  handler <- bindParams sc params
+  let binds = not (null params)
+  pure (CAPTURE handler $ \compiled_handler -> EMIT_BEGIN (name, (if binds then BindParams else NoParams, compiled_handler)) EMIT_END)
+  where
+    bindParams :: Scope xs a -> [(T.Text, Ty.Type)] -> C (Code (Env xs -> [BasicValue] -> SM (Flow a)))
+    bindParams scope [] = do
+      k <- compileBlock scope body
+      pure (CAPTURE k $ \compiled_body -> EMIT_BEGIN (\env _ -> compiled_body env) EMIT_END)
+    bindParams scope ((param, ty) : rest) = do
+      SomeTy t <- resolveTy (sC scope) ty
+      let inner = Scope (CatchVar param t IZ : map weaken (sVars scope)) (sRet scope) (sNamedRet scope)
+                    (fmap dropEnvironment (sInner scope)) (sC scope)
+      k <- bindParams inner rest
+      pure (CAPTURE k $ \compiled_next -> EMIT_BEGIN (\env args -> do
+        {slot <- bindCatchArgument t (listToMaybe args);
+        compiled_next (slot :& env) (drop 1 args)})
+        EMIT_END)
+
 compileStmt :: forall ls r. Scope ls r -> Statement -> C (Code (Env ls -> SM (Flow r)))
 compileStmt sc statement = typedBody (scopeTypes sc) (sRet sc) <$> compileStmtBody sc statement
 
@@ -2843,6 +2882,7 @@ compileStmtBody sc s = atLine (S.extractStatement s) $ case s of
       _ -> do
         f <- compileAs sc (sRet sc) e
         pure $ functionMap (primitiveCode ReturnPrimitive) f
+  S.Throw (S.FunctionCall _ (S.Variable _ name) args) _ -> compileCustomError sc "Custom user error thrown" name args
   S.Throw _ _ -> pure ((
                           (constantFunction (EMIT_BEGIN (revert "throw")
                           EMIT_END))))
@@ -2865,16 +2905,14 @@ compileStmtBody sc s = atLine (S.extractStatement s) $ case s of
   S.AssemblyStatement{} -> unsupported "inline assembly"
   S.RevertStatement mName args _ -> case (mName, args) of
     (Nothing, []) -> pure ((
-                              (constantFunction (EMIT_BEGIN (revert "")
+                              (constantFunction (EMIT_BEGIN (revertError "")
                               EMIT_END))))
     (Nothing, [m]) -> do f <- compileAs sc TStr m; pure (CAPTURE f $ \compiled_0 ->
-                          EMIT_BEGIN (\env_1 -> compiled_0 env_1 >>= revert)
+                          EMIT_BEGIN (\env_1 -> compiled_0 env_1 >>= revertError)
                           EMIT_END)
-    (Just n, _) -> do
-      fs <- forM args $ \e -> do CE t f <- compileE sc e; pure (functionMap (primitiveCode (DynPrimitive t)) f)
-      pure $ (CAPTURES fs $ \compiled_0 -> EMIT_BEGIN (\env_1 -> do {vs_2 <- mapM ($ env_1) compiled_0;
-        revert (n <> ("(" <> (T.intercalate "," (map showDyn vs_2) <> ")")))})
-        EMIT_END)
+    (Just n, _)
+      | M.member n (cContract (sC sc) ^. errors) -> compileCustomError sc "Reverting based on  Error Method:" n args
+      | otherwise -> pure (constantFunction (EMIT_BEGIN (unknownRevert n) EMIT_END))
     _ -> typeErr "revert takes at most one argument"
   S.UncheckedStatement body _ -> compileBlock sc body
   S.SolidityTryCatchStatement expression returnsDecl success handlers _ -> do
@@ -2887,27 +2925,32 @@ compileStmtBody sc s = atLine (S.extractStatement s) $ case s of
         SomeTy dt <- resolveTy (sC sc) ty
         Refl <- sameTy dt t
         k <- compileBlock (pushVar name t sc) success
-        pure (CAPTURE k $ \compiled_0 -> EMIT_BEGIN (\env_1 value_2 -> do {rr_3 <- liftIO (newIORef value_2);
+        pure (CAPTURE k $ \compiled_0 -> EMIT_BEGIN (\env_1 value_2 -> do {Operations.localWrite; rr_3 <- liftIO (newIORef value_2);
           compiled_0 (rr_3 :& env_1)})
           EMIT_END)
       Just declarations -> case t of
         TTuple fs -> destructure sc fs [S.VarDefEntry (Just ty) Nothing name (S.extractStatement s) | (name, ty) <- declarations] success
         _ -> typeErr "try return declaration mismatch"
-    hf <- case M.lookup "Nill" handlers of
-      Just (Nothing, body) | M.size handlers == 1 -> compileBlock sc body
-      _ -> unsupported "typed catch clauses"
+    hs <- forM (M.toList handlers) $ \(name, (param, body)) ->
+      if name == "Nill" then compileCatch sc "" [] body else compileCatch sc name (maybeToList param) body
+    let hf = CAPTURES hs $ \compiled_handlers -> EMIT_BEGIN (dispatchCatch True compiled_handlers) EMIT_END
     pure $ (CAPTURE3 f hf sf $ \compiled_0 compiled_1 compiled_2 ->
-      EMIT_BEGIN (\env_3 -> do {value_4 <- catchContractFailure (Right <$> compiled_0 env_3) (pure (Left ()));
-      either (const (compiled_1 env_3)) (compiled_2 env_3) value_4})
+      EMIT_BEGIN (\env -> attemptContract (compiled_0 env) >>= either (compiled_1 env) (compiled_2 env))
       EMIT_END)
   S.TryCatchStatement body handlers _ -> do
     bf <- compileBlock sc body
-    hf <- case M.toList handlers of
-      [("", (Nothing, hs))] -> compileBlock sc hs
-      [("", (Just _, _))] -> unsupported "catch with parameters"
-      _ -> unsupported ("typed catch clauses " <> T.pack (show (M.keys handlers)))
+    let c = sC sc
+    hs <- forM (M.toList handlers) $ \(name, (params, block)) -> do
+      let decl = M.lookup name (cContract c ^. errors) `mplus` M.lookup name (cCC c ^. flErrors)
+          types = [indexedTypeType t | (_, t, _) <- fromMaybe [] decl]
+      case (params, decl) of
+        (Just (_:_), Nothing) -> do
+          k <- compileBlock sc block
+          pure (CAPTURE k $ \compiled_body -> EMIT_BEGIN (name, (MissingDeclaration, \env _ -> compiled_body env)) EMIT_END)
+        _ -> compileCatch sc name (zip (fromMaybe [] params) types) block
+    let hf = CAPTURES hs $ \compiled_handlers -> EMIT_BEGIN (dispatchCatch False compiled_handlers) EMIT_END
     pure $ (CAPTURE2 bf hf $ \compiled_0 compiled_1 ->
-      EMIT_BEGIN (\env_2 -> catchContractFailure (compiled_0 env_2) (compiled_1 env_2))
+      EMIT_BEGIN (\env -> attemptContract (compiled_0 env) >>= either (compiled_1 env) pure)
       EMIT_END)
   S.ModifierExecutor _ -> case sInner sc of
     Just inner -> do

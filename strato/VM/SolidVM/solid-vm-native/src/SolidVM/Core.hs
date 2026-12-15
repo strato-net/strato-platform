@@ -412,19 +412,92 @@ chargeAfter amount action = do
   chargeGas amount
   pure value
 
-catchContractFailure :: SM a -> SM a -> SM a
-catchContractFailure action handler = do
-  forked <- SM.caughtFailureForkActive
-  if forked
-    then SM.attempt (action `U.catch` \(Revert message) -> U.throwIO (Require (Just (T.unpack message))))
-      >>= either (const handler) pure
-    else action `U.catches`
-      [ U.Handler (\(_ :: Revert) -> handler)
-      , U.Handler (\(e :: SolidException) -> case e of
-          InternalError{} -> U.throwIO e
-          TooMuchGas{} -> U.throwIO e
-          _ -> handler)
-      ]
+attemptContract :: SM a -> SM (Either SolidException a)
+attemptContract action = SM.attempt $
+  action `U.catch` \(Revert message) -> U.throwIO (Require (Just (T.unpack message)))
+
+-- A different contract can throw the same error name with different parameter types.
+-- An unused or overwritten parameter must not abort the handler.
+bindCatchArgument :: Ty t -> Maybe BasicValue -> SM (IORef (Maybe t))
+bindCatchArgument t arg = liftIO . newIORef =<< case arg of
+  Nothing -> pure Nothing
+  Just v -> do
+    Metered.localWrite
+    case fromBasic t v of
+      Right value -> pure (Just value)
+      Left _ | TUInt <- t -> U.throwIO (Exception.TypeError "expected unsigned integer" (show v))
+      Left _ -> pure Nothing
+
+readCatchArgument :: T.Text -> IORef (Maybe t) -> SM t
+readCatchArgument name slot = liftIO (readIORef slot) >>= maybe
+  (U.throwIO (Exception.TypeError "invalid catch argument" (T.unpack name))) pure
+
+data CatchParams = NoParams | BindParams | MissingDeclaration
+type CatchHandler env a = (T.Text, (CatchParams, env -> [BasicValue] -> SM a))
+
+-- Solidity call catches use Error/Panic. SolidVM block catches use the exception name.
+dispatchCatch :: Bool -> [CatchHandler env a] -> env -> SolidException -> SM a
+dispatchCatch solidity handlers env failure = case failure of
+  InternalError{} -> U.throwIO failure
+  TooMuchGas{} -> U.throwIO failure
+  Require reason -> message "Require" (maybe "Require Error" T.pack reason)
+  Exception.Assert -> message "Assert" "Assertion Error"
+  Exception.CustomError _ name values
+    | solidity, Just (BindParams, handler) <- lookup (T.pack name) handlers -> do
+        -- Each argument binds the same parameter, leaving the last value in scope.
+        mapM_ (const Metered.localWrite) (drop 1 values)
+        handler env (take 1 (reverse values))
+    | solidity -> panic "CustomError" 34
+    | Just (MissingDeclaration, _) <- lookup (T.pack name) handlers ->
+        U.throwIO (Exception.InvalidArguments "Invalid error type." name)
+    | otherwise -> run (T.pack name) values
+  Exception.TypeError{} -> panic "TypeError" 2
+  Exception.ArithmeticException{} -> panic "ArithmeticException" 4
+  Exception.InvalidArguments{} -> panic "InvalidArguments" 3
+  Exception.IndexOutOfBounds{} -> panic "IndexOutOfBounds" 4
+  Exception.UnsupportedFeature{} -> panic "UnsupportedFeature" 5
+  Exception.MissingField{} -> panic "MissingField" 6
+  Exception.MissingType{} -> panic "MissingType" 7
+  Exception.DuplicateDefinition{} -> panic "DuplicateDefinition" 8
+  Exception.ArityMismatch{} -> panic "ArityMismatch" 9
+  Exception.UnknownFunction{} -> panic "UnknownFunction" 10
+  Exception.UnknownVariable{} -> panic "UnknownVariable" 11
+  Exception.DivideByZero{} -> panic "DivideByZero" 12
+  Exception.MissingCodeCollection{} -> panic "MissingCodeCollection" 13
+  Exception.InaccessibleChain{} -> panic "InaccessibleChain" 14
+  Exception.InvalidWrite{} -> panic "InvalidWrite" 15
+  Exception.MalformedData{} -> panic "MalformedData" 17
+  Exception.PaymentError{} -> panic "PaymentError" 19
+  Exception.ParseError{} -> panic "ParseError" 20
+  Exception.UnknownConstant{} -> panic "UnknownConstant" 21
+  Exception.UnknownStatement{} -> panic "UnknownStatement" 22
+  Exception.ReservedWordError{} -> panic "ReservedWordError" 23
+  Exception.ModifierError{} -> panic "ModifierError" 24
+  Exception.ImmutableError{} -> panic "ImmutableError" 25
+  Exception.FailedToAttainRunTimCode{} -> panic "FailedToAttainRunTimCode" 26
+  Exception.TooManyResultsError{} -> panic "TooManyResultsError" 27
+  Exception.TooManyCooks{} -> panic "TooManyCooks" 28
+  Exception.UserDefinedError{} -> panic "UserDefinedError" 29
+  Exception.InvalidChain{} -> panic "InvalidChain" 30
+  Exception.GeneralMetaProgrammingError{} -> panic "GeneralMetaProgrammingError" 31
+  Exception.RevertError{} -> panic "RevertError" 33
+  Exception.DuplicateContract{} -> panic "DuplicateContract" 35
+  Exception.OldForeignPragmaError{} -> panic "OldForeignPragmaError" 36
+  where
+    message name reason = if solidity then run "Error" [BString (TE.encodeUtf8 reason)] else run name []
+    panic name code = if solidity then run "Panic" [BInteger code] else run name []
+    run name values = case lookup name handlers `mplus` lookup "" handlers of
+      Just (_, handler) -> handler env values
+      Nothing -> U.throwIO failure
+
+revertError :: T.Text -> SM a
+revertError = U.throwIO . Exception.RevertError "REVERT" . T.unpack
+
+unknownRevert :: T.Text -> SM a
+unknownRevert = U.throwIO . Exception.RevertError "REVERT: to initial state" . T.unpack
+
+customError :: T.Text -> T.Text -> [BasicValue] -> SM a
+customError context name = U.throwIO . Exception.CustomError (T.unpack context) (T.unpack name)
 
 thisAddress :: SM Address
 thisAddress = SM.getCurrentAddress

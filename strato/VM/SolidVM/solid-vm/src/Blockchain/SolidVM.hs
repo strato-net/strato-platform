@@ -2903,6 +2903,38 @@ addTypedLocalVariable typ name value = do
   typed <- typedVariable typ var
   addLocalBinding name typed
 
+-- A callee can declare the same error with different argument types. A handler
+-- may ignore or overwrite an incompatible argument before reading it.
+addCatchArgument :: MonadSM m => SVMType.Type -> SolidString -> Maybe MS.BasicValue -> m ()
+addCatchArgument typ name Nothing = do
+  -- A missing argument shadows outer names but incurs no write.
+  ref <- liftIO $ newIORef (SInvalidCatchArgument name)
+  addLocalBinding name (TypedVariable typ (Variable typ ref))
+addCatchArgument typ name (Just arg) = do
+  contract <- getCurrentContract
+  (_, cc) <- getCurrentCodeCollection
+  let decode t = case (t, arg) of
+        (SVMType.UserDefined _ actual, _) -> decode actual
+        (_, MS.BDefault) -> defaultValue contract t
+        (SVMType.Int{}, MS.BInteger _) -> fromBasic arg
+        (SVMType.Int (Just False) _, _) -> throw (TypeError "expected unsigned integer" (show arg))
+        (SVMType.Decimal, MS.BInteger n) -> SDecimal (fromInteger n)
+        (SVMType.Decimal, MS.BDecimal _) -> fromBasic arg
+        (SVMType.Bool, MS.BBool _) -> fromBasic arg
+        (SVMType.String{}, MS.BString _) -> fromBasic arg
+        (SVMType.Bytes{}, MS.BString s) -> SBytes s
+        (SVMType.Bytes{}, MS.BBytes _) -> fromBasic arg
+        (SVMType.Address payable, MS.BAddress a) -> SAddress a payable
+        (SVMType.Address payable, MS.BContract _ a) -> SAddress a payable
+        (SVMType.UnknownLabel n, _) | Just members <- enumMembers cc contract t -> decode (SVMType.Enum Nothing n (Just members))
+        (SVMType.UnknownLabel n, _) | M.member n (cc ^. CC.contracts) -> decode (SVMType.Contract n)
+        (SVMType.Contract n, MS.BAddress a) -> SContract n a
+        (SVMType.Contract n, MS.BContract _ a) -> SContract n a
+        (SVMType.Enum{}, MS.BEnumVal{}) -> fromBasic arg
+        (SVMType.Enum{}, MS.BInteger n) -> SInteger n
+        _ -> SInvalidCatchArgument name
+  addTypedLocalVariable typ name (decode typ)
+
 evaluateConstant :: MonadSM m => CC.Contract -> CC.CodeCollection -> CC.ConstantDecl -> m Variable
 evaluateConstant contract cc declaration = do
   var <- expToVar (declaration ^. CC.constInitialVal)
@@ -3367,9 +3399,9 @@ solidityExceptionHandler catchBlockMap ex =
         Nothing -> solidityExceptionHandlerHelper catchBlockMap 34 ex
         Just (Nothing, _) -> solidityExceptionHandlerHelper catchBlockMap 34 ex
         Just (Just (name', typ), block) -> do
-          mapM_ (\x -> addTypedLocalVariable typ name' x) $ map fromBasic vals
-          res <- runStatementBlock block
-          return res
+          mapM_ (const Metered.localWrite) (drop 1 vals)
+          addCatchArgument typ name' (listToMaybe $ reverse vals)
+          runStatementBlock block
     DuplicateContract{} -> do
       res <- solidityExceptionHandlerHelper catchBlockMap 35 ex
       return res
@@ -3530,19 +3562,11 @@ solidVMExceptionHandler catchBlockMap ex =
         Just (args, block) -> do
           ctract <- getCurrentContract
           (_, cc) <- getCurrentCodeCollection
-          let basicToVals = map (\x -> fromBasic x) vals
-              zipped = case M.lookup name $ CC._errors ctract of
-                Just e -> zip e basicToVals
-                Nothing -> case M.lookup name $ CC._flErrors cc of
-                  Just e -> zip e basicToVals
-                  Nothing -> throw (InvalidArguments "Invalid error type." (labelToString name))
-              argsToSolidString = fromMaybe [] args
-          _ <-
-            if length args > 0
-              then mapM (\(x, ((_, typ, _), z)) -> addTypedLocalVariable (CC.indexedTypeType typ) x z) $ zip argsToSolidString zipped
-              else pure $ [()]
-          res <- runStatementBlock block
-          return res
+          let declaration = fromMaybe (throw (InvalidArguments "Invalid error type." s2)) $
+                M.lookup name (CC._errors ctract) <|> M.lookup name (CC._flErrors cc)
+          forM_ (zip3 (fromMaybe [] args) declaration (map Just vals ++ repeat Nothing)) $ \(param, (_, typ, _), val) ->
+            addCatchArgument (CC.indexedTypeType typ) param val
+          runStatementBlock block
     (TypeError s1 s2) -> do
       case M.lookup "TypeError" catchBlockMap of
         Nothing -> solidVMExceptionHelper catchBlockMap $ throw (TypeError s1 s2)
