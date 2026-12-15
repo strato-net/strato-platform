@@ -41,6 +41,8 @@ module Blockchain.Forks
     storageCopyForkBlock,
     variableTypeForkBlock,
     isVariableTypeForkActive,
+    typedHashesForkBlock,
+    isTypedHashesForkActive,
     isStorageCopyForkActive,
     forkNotScheduled,
     heliumNetworkID,
@@ -404,6 +406,17 @@ variableTypeForkBlock net
 isVariableTypeForkActive :: Integer -> Bool
 isVariableTypeForkActive blockNum =
   blockNum >= variableTypeForkBlock (Conf.networkID $ networkConfig ethConf)
+
+-- New code collections on the fork rehearsal network use typed hashes.
+-- No activation is scheduled on a live network.
+typedHashesForkBlock :: Integer -> Integer
+typedHashesForkBlock net
+  | net == forktestNetworkID = forktestForkBlock
+  | otherwise = forkNotScheduled
+
+isTypedHashesForkActive :: Integer -> Bool
+isTypedHashesForkActive blockNum =
+  blockNum >= typedHashesForkBlock (Conf.networkID $ networkConfig ethConf)
 
 -- | Publish SolidVM runtime code only after construction succeeds.
 constructorPublicationForkBlock :: Integer -> Integer

@@ -60,7 +60,7 @@ expressionType :: CodeCollection -> Contract -> M.Map SolidString SVMType.Type -
 expressionType cc ct locals expression = concrete result
   where
     annotate annotation = annotation {_sourceAnnotationAnnotation = ""}
-    environment = R (Rules False False) (annotate <$> cc) (annotate <$> ct) Nothing Nothing Nothing
+    environment = R (Rules False False False) (annotate <$> cc) (annotate <$> ct) Nothing Nothing Nothing
     variables = M.mapWithKey (\name typ -> VarDefEntry (Just typ) Nothing name emptyAnnotation) locals
     result = runReader (evalStateT (tcExpr $ annotate <$> expression) ((Nothing, variables) :| [])) environment
     concrete (Static typ _) = Just typ
@@ -73,7 +73,8 @@ data Rules = Rules
     -- | Two variables of different types cannot be assigned or compared. Off,
     -- that one mismatch goes unreported, as it did before
     -- 'Blockchain.Forks.isVariableTypeForkActive'.
-    variablesKeepTypes :: Bool
+    variablesKeepTypes :: Bool,
+    typedHashes :: Bool
   }
 
 data R = R
@@ -580,8 +581,8 @@ context' (Sum (a :| _)) = context' a
 context' MultiVariate {..} = multiVariateContext
 context' (SolidVM.Solidity.StaticAnalysis.Typechecker.Modifier _ _ _ a) = a
 
-typecheck' :: Monad m => Bool -> (SourceAnnotation Text -> SolidString -> Type -> m Type') -> Type' -> Type' -> m Type'
-typecheck' keepTypes unify r1 r2 = case (r1, r2) of
+typecheck' :: Monad m => Rules -> (SourceAnnotation Text -> SolidString -> Type -> m Type') -> Type' -> Type' -> m Type'
+typecheck' opts unify r1 r2 = case (r1, r2) of
   (Bottom e1, Bottom e2) -> pure $ Bottom (e1 <> e2)
   (Bottom e, _) -> pure $ Bottom e
   (_, Bottom e) -> pure $ Bottom e
@@ -590,29 +591,33 @@ typecheck' keepTypes unify r1 r2 = case (r1, r2) of
   (m@(Static t x), Top names _) -> m <$ reduceType' x . (m :) <$> traverse (\n -> unify x n t) (S.toList names)
   (Top _ _, m) -> pure m
   (m, Top _ _) -> pure m
-  (Mutable t1, Mutable t2) -> typecheck' keepTypes unify t1 t2 <&> \case
-    b@Bottom{} | keepTypes -> b
+  (Mutable t1, Mutable t2) -> typecheck' opts unify t1 t2 <&> \case
+    b@Bottom{} | variablesKeepTypes opts -> b
     t -> Mutable t
-  (Mutable t1, t2) -> typecheck' keepTypes unify t1 t2
-  (t1, Mutable t2) -> typecheck' keepTypes unify t1 t2
-  (t1, Sum t2) -> pickType' (context' t1) <$> traverse (typecheck' keepTypes unify t1) (NE.toList t2)
-  (Sum t1, t2) -> pickType' (context' t2) <$> traverse (flip (typecheck' keepTypes unify) t2) (NE.toList t1)
+  (Mutable t1, t2) -> typecheck' opts unify t1 t2
+  (t1, Mutable t2) -> typecheck' opts unify t1 t2
+  (t1, Sum t2) -> pickType' (context' t1) <$> traverse (typecheck' opts unify t1) (NE.toList t2)
+  (Sum t1, t2) -> pickType' (context' t2) <$> traverse (flip (typecheck' opts unify) t2) (NE.toList t1)
+  (Static (SVMType.String _) _, Static (SVMType.Bytes _ (Just 32)) x) | typedHashes opts ->
+    pure $ bottom $ "Expected string, got bytes32" <$ x
+  (Static (SVMType.Bytes _ (Just 32)) _, Static (SVMType.String _) x) | typedHashes opts ->
+    pure $ bottom $ "Expected bytes32, got string" <$ x
   (Static t1 _, Static t2 x) -> pure $ case typecheckStatic t1 t2 of
     Left msg -> bottom $ msg <$ x
     Right t -> Static t x
   (a, Static SVMType.Variadic _) -> pure a
   (Static SVMType.Variadic _, b) -> pure b
-  (Product (a,b,c) x, Product (d,e,f) _) -> typecheckProduct keepTypes unify x (a:b:c) (d:e:f)
-  (MultiVariate a _, MultiVariate b _) -> typecheck' keepTypes unify a b
-  (MultiVariate a _, Product (x1,x2,xs) x) -> typecheckProduct keepTypes unify x (replicate (2 + length xs) a) (x1:x2:xs)
-  (Product (x1,x2,xs) x, MultiVariate a _) -> typecheckProduct keepTypes unify x (x1:x2:xs) (replicate (2 + length xs) a)
-  (MultiVariate a _, b) -> typecheck' keepTypes unify a b
-  (a, MultiVariate b _) -> typecheck' keepTypes unify a b
-  (Product (a,b,c) x, d) -> typecheckProduct keepTypes unify x (a:b:c) [d]
-  (a, Product (b,c,d) x) -> typecheckProduct keepTypes unify x [a] (b:c:d)
+  (Product (a,b,c) x, Product (d,e,f) _) -> typecheckProduct opts unify x (a:b:c) (d:e:f)
+  (MultiVariate a _, MultiVariate b _) -> typecheck' opts unify a b
+  (MultiVariate a _, Product (x1,x2,xs) x) -> typecheckProduct opts unify x (replicate (2 + length xs) a) (x1:x2:xs)
+  (Product (x1,x2,xs) x, MultiVariate a _) -> typecheckProduct opts unify x (x1:x2:xs) (replicate (2 + length xs) a)
+  (MultiVariate a _, b) -> typecheck' opts unify a b
+  (a, MultiVariate b _) -> typecheck' opts unify a b
+  (Product (a,b,c) x, d) -> typecheckProduct opts unify x (a:b:c) [d]
+  (a, Product (b,c,d) x) -> typecheckProduct opts unify x [a] (b:c:d)
   (Function a1 v1 x _ _ _, Function a2 v2 _ _ _ _) -> do
-    a <- typecheck' keepTypes unify a1 a2
-    v <- typecheck' keepTypes unify v1 v2
+    a <- typecheck' opts unify a1 a2
+    v <- typecheck' opts unify v1 v2
     pure $ case (a, v) of
       (Bottom es, Bottom ess) -> Bottom (es <> ess)
       (Bottom es, _) -> Bottom es
@@ -633,8 +638,8 @@ typecheck' keepTypes unify r1 r2 = case (r1, r2) of
 
 typecheck :: Type' -> Type' -> SSS Type'
 typecheck a b = do
-  keepTypes <- asks $ variablesKeepTypes . rules
-  typecheck' keepTypes setVarType' a b
+  opts <- asks rules
+  typecheck' opts setVarType' a b
 
 (~>) :: Type' -> SSS Type' -> SSS Type'
 a ~> b = b >>= typecheck a
@@ -657,8 +662,8 @@ ma !> mb = do
 
 infixl 5 !>
 
-typecheckProduct :: Monad m => Bool -> (SourceAnnotation Text -> SolidString -> Type -> m Type') -> SourceAnnotation Text -> [Type'] -> [Type'] -> m Type'
-typecheckProduct keepTypes unify c t1 t2 = typecheckProduct' t1 t2
+typecheckProduct :: Monad m => Rules -> (SourceAnnotation Text -> SolidString -> Type -> m Type') -> SourceAnnotation Text -> [Type'] -> [Type'] -> m Type'
+typecheckProduct opts unify c t1 t2 = typecheckProduct' t1 t2
   where
     p1 = toType c t1
     p2 = toType c t2
@@ -688,7 +693,7 @@ typecheckProduct keepTypes unify c t1 t2 = typecheckProduct' t1 t2
         )
           <$ c
     typecheckProduct' (x : xs) (y : ys) = do
-      t <- typecheck' keepTypes unify x y
+      t <- typecheck' opts unify x y
       ts <- typecheckProduct' xs ys
       pure $ case (t, ts) of
         (Bottom es, Bottom ess) -> Bottom (es <> ess)
@@ -1025,7 +1030,7 @@ typecheckMember t@(Static svmType x) n = do
 typecheckMember x n = pure . bottom $ ("Unknown member: " <> showType' x <> "." <> labelToText n) <$ context' x
 
 typecheckFuncs :: Annotated CodeCollectionF -> SourceAnnotation Text -> SolidString -> Annotated FuncF -> Annotated FuncF -> Type'
-typecheckFuncs cc x n f g = runIdentity $ typecheck' True ignoreTops (functionType cc x n f) (functionType cc x n g)
+typecheckFuncs cc x n f g = runIdentity $ typecheck' (Rules False True False) ignoreTops (functionType cc x n f) (functionType cc x n g)
 
 getConstructorType' :: MonadReader R m => SourceAnnotation Text -> SolidString -> m Type'
 getConstructorType' x l = do
@@ -1055,7 +1060,7 @@ const' _           (Bottom ess) = Bottom ess
 const' t           _            = t
 
 detector :: CompilerDetector
-detector = detector' (Rules False True)
+detector = detector' (Rules False True False)
 
 detector' :: Rules -> CompilerDetector
 detector' test cc =
@@ -1404,7 +1409,7 @@ statementsHelperM args ss = do
       throw (ModifierError "you cannot return a value as part of a modifier" (show x))
     Just m -> do
       let x = _modifierContext m
-      keepTypes <- asks $ variablesKeepTypes . rules
+      opts <- asks rules
       ~(ts', s) <- flip runStateT ((Nothing, args) :| []) $ traverse statementHelper ss
       let ret = case fst $ NE.head s of
             Nothing -> Unit x
@@ -1417,7 +1422,7 @@ statementsHelperM args ss = do
                         (Bottom es, _) -> pure $ Bottom es
                         (_, Bottom ess) -> pure $ Bottom ess
                         _ -> do
-                          t' <- typecheck' keepTypes ignoreTops a b
+                          t' <- typecheck' opts ignoreTops a b
                           case t' of
                             Bottom _ -> pure . bottom $ "not all paths return a value." <$ x
                             _ -> pure t'
@@ -1439,7 +1444,7 @@ statementsHelper args ss = do
       pure . bottom $ "Cannot use keyword 'return' outside of a function" <$ x
     Just f -> do
       let x = _funcContext f
-      keepTypes <- asks $ variablesKeepTypes . rules
+      opts <- asks rules
       ~(ts', s) <- flip runStateT ((Nothing, args) :| []) $ traverse statementHelper ss
       let ret = case fst $ NE.head s of
             Nothing -> Unit x
@@ -1452,7 +1457,7 @@ statementsHelper args ss = do
                         (Bottom es, _) -> pure $ Bottom es
                         (_, Bottom ess) -> pure $ Bottom ess
                         _ -> do
-                          t' <- typecheck' keepTypes ignoreTops a b
+                          t' <- typecheck' opts ignoreTops a b
                           case t' of
                             Bottom _ -> pure . bottom $ ("not all paths return a value: " <> T.pack (show rs)) <$ x
                             _ -> pure t'
@@ -2282,9 +2287,18 @@ tcExpr (Variable x "type") =
                   (Static (SVMType.UnknownLabel "type") x)
                   x [] [] False
 tcExpr (FunctionCall x expr args) = do
-  e <- tcExpr expr
-  a <- productType' x <$> traverse tcExpr args
-  apply e a Nothing
+  typed <- asks $ typedHashes . rules
+  case (typed, expr, args) of
+    (True, Variable _ "keccak256", [StringLiteral{}]) -> pure digest
+    (True, Variable _ "keccak256", [arg]) -> bytesType' x ~> tcExpr arg !> pure digest
+    (True, Variable _ "keccak256", _) -> pure $ bottom $ "keccak256 expects one bytes argument" <$ x
+    (True, Variable _ "keccak256RLP", _) -> (productType' x <$> traverse tcExpr args) !> pure digest
+    _ -> do
+      e <- tcExpr expr
+      a <- productType' x <$> traverse tcExpr args
+      apply e a Nothing
+  where
+    digest = Static (SVMType.Bytes Nothing (Just 32)) x
 tcExpr (Unitary x "-" a) = sumType' (Static (SVMType.Int (Just True) Nothing) x) (decimalType' x) ~> tcExpr a
 tcExpr (Unitary x "++" a) = intType' x ~> (mutable <$> tcExpr a)
 tcExpr (Unitary x "--" a) = intType' x ~> (mutable <$> tcExpr a)

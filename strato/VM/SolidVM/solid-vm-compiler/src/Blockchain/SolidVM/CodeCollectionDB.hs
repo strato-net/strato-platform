@@ -120,7 +120,7 @@ maxCacheSize :: Integer
 maxCacheSize = 128
 
 {-# NOINLINE unsafeCodeCacheIORef #-}
-unsafeCodeCacheIORef :: IORef (LRU.LRU (Keccak256, Bool, Bool) ([(Address, Maybe CodePtr)], Compact CodeCollection))
+unsafeCodeCacheIORef :: IORef (LRU.LRU (Keccak256, Bool, Bool, Bool) ([(Address, Maybe CodePtr)], Compact CodeCollection))
 unsafeCodeCacheIORef = unsafePerformIO $ newIORef $ LRU.newLRU (Just maxCacheSize)
 
 codeCacheLookup :: (MonadIO m, A.Selectable Address AddressState m) => ParseOptions -> Keccak256 -> m (Maybe CodeCollection)
@@ -145,8 +145,8 @@ codeCacheInsert opts hsh cc = do
     c <- compact cc
     modifyIORef' unsafeCodeCacheIORef (LRU.insert (cacheKey opts hsh) (targets, c))
 
-cacheKey :: ParseOptions -> Keccak256 -> (Keccak256, Bool, Bool)
-cacheKey opts hsh = (hsh, parseLegacyOperatorPrecedence opts, parseVariablesKeepTypes opts)
+cacheKey :: ParseOptions -> Keccak256 -> (Keccak256, Bool, Bool, Bool)
+cacheKey opts hsh = (hsh, parseLegacyOperatorPrecedence opts, parseVariablesKeepTypes opts, parseTypedHashes opts)
 
 codeAt :: A.Selectable Address AddressState m => Address -> m (Maybe CodePtr)
 codeAt = fmap (fmap addressStateCodeHash) . A.select (A.Proxy :: A.Proxy AddressState)
@@ -175,12 +175,13 @@ data ParseOptions = ParseOptions
     -- | Refuse source that assigns or compares two variables of different
     -- types. It applies to source being created: see 'forStoredCode'.
     parseVariablesKeepTypes :: Bool,
+    parseTypedHashes :: Bool,
     parseUpquarkBlock :: Maybe Integer
   }
   deriving (Eq, Show)
 
 defaultParseOptions :: ParseOptions
-defaultParseOptions = ParseOptions {parseLegacyOperatorPrecedence = False, parseCheckImportTargets = True, parseVariablesKeepTypes = True, parseUpquarkBlock = Nothing}
+defaultParseOptions = ParseOptions {parseLegacyOperatorPrecedence = False, parseCheckImportTargets = True, parseVariablesKeepTypes = True, parseTypedHashes = False, parseUpquarkBlock = Nothing}
 
 -- | The options for code a chain already holds. It was accepted by the rules
 -- of its time and stays loadable, so the checks added since are left out.
@@ -315,7 +316,7 @@ compileSource'With opts isRunningTests typeCheck mTT = do
           else Right cc
     Left x -> Left x
   where
-    typeCheckDetector ecc = case TypeChecker.detector' (TypeChecker.Rules isRunningTests (parseVariablesKeepTypes opts)) ecc <> ConstantFunctions.detector ecc <> MultipleDeclarations.detector ecc of
+    typeCheckDetector ecc = case TypeChecker.detector' (TypeChecker.Rules isRunningTests (parseVariablesKeepTypes opts) (parseTypedHashes opts)) ecc <> ConstantFunctions.detector ecc <> MultipleDeclarations.detector ecc of
       [] -> Right ecc
       xs -> Left $ TCEx xs
 

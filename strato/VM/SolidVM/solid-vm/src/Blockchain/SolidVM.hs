@@ -261,10 +261,10 @@ createReturnEnv blockData sender' origin' proposer' availableGas newAddress code
         !argExps = either ((throw . ParseError "create arguments") . show) id eArgExps
     argVals <- argsToVals argExps
 
-    create' sender' newAddress hsh cc (textToLabel contractName) argVals
+    create' (parseTypedHashes opts) sender' newAddress hsh cc (textToLabel contractName) argVals
 
-create' :: MonadSM m => Address -> Address -> Keccak256 -> CC.CodeCollection -> SolidString -> ValList -> m ExecResults
-create' creator newAddress ch cc contractName' valList = do
+create' :: MonadSM m => Bool -> Address -> Address -> Keccak256 -> CC.CodeCollection -> SolidString -> ValList -> m ExecResults
+create' typedHashes creator newAddress ch cc contractName' valList = do
  assertNotConstructing newAddress
  withContractConstruction newAddress $ \deferPublication -> do
 
@@ -282,6 +282,8 @@ create' creator newAddress ch cc contractName' valList = do
             then addressStateCodeHash blankAddressState
             else SolidVMCode (labelToString contractName') ch
         }
+
+  setHashVersion newAddress typedHashes
 
   -- get the gasLeft from the environment
   gasInfo <- getGasInfo
@@ -1670,7 +1672,8 @@ expToVar' (CC.FunctionCall _ (CC.NewExpression _ (SVMType.UnknownLabel contractN
   (hsh, cc) <- getCurrentCodeCollection
   newAddress <- getNewAddress creator
   argVals <- argsToVals args
-  execResults <- create' creator newAddress hsh cc contractName' argVals
+  typedHashes <- getCurrentCodeAddress >>= usesTypedHashes
+  execResults <- create' typedHashes creator newAddress hsh cc contractName' argVals
   return $
     Constant $
       SContract contractName' $
@@ -1685,7 +1688,8 @@ expToVar' (CC.FunctionCall _ (CC.NewExpression _ (SVMType.UnknownLabel contractN
   argVals <- argsToVals args
   newAddress <- getNewAddressWithSalt creator salt hsh =<< rlpForkValues (SString (labelToString contractName') : argVals)
   $logDebugS "DEBUG" $ T.pack $ (show hsh) ++ "  " ++ show newAddress
-  execResults <- create' creator newAddress hsh cc contractName' argVals
+  typedHashes <- getCurrentCodeAddress >>= usesTypedHashes
+  execResults <- create' typedHashes creator newAddress hsh cc contractName' argVals
   onTraced $ do
     liftIO $
       putStrLn $
@@ -2423,7 +2427,8 @@ createContract salt name source args = do
   creator <- getCurrentAddress
   (hsh, cc) <- compileForCreation source
   address <- Builtin.creationAddress salt creator hsh name args
-  Builtin.createdAddress <$> create' creator address hsh cc (stringToLabel name) args
+  typedHashes <- parseTypedHashes <$> parseOptionsForCurrentBlock
+  Builtin.createdAddress <$> create' typedHashes creator address hsh cc (stringToLabel name) args
 
 callBuiltin :: MonadSM m => SolidString -> [Value] -> m Value
 callBuiltin "variadic" [SVariadic vs] = SVariadic <$> Builtin.variadic vs
@@ -2514,7 +2519,13 @@ callBuiltin "__solidvm_normalizeHex" [SString input] =
 callBuiltin "__solidvm_normalizeHex" args = throw (TypeError "normalizeHex" $ format (map renderValueShallow args))
 callBuiltin "log" args = SNULL <$ Builtins.logValues args
 callBuiltin "keccak256" [SBytes bs] = SBytes <$> Builtin.keccak256 bs
-callBuiltin "keccak256" args = SString <$> (Builtin.keccak256Hex . rlpEncodeValues =<< rlpForkValues args)
+callBuiltin "keccak256" args = do
+  typed <- getCurrentCodeAddress >>= usesTypedHashes
+  if typed then case args of
+    [SString s] -> SBytes <$> Builtin.keccak256 (DT.encodeUtf8 $ T.pack s)
+    _ -> throw (TypeError "keccak256 expects one bytes argument" "keccak256")
+  else SString <$> (Builtin.hashHex PureHashing.keccak256 . rlpEncodeValues =<< rlpForkValues args)
+callBuiltin "keccak256RLP" args = SBytes <$> (Builtin.keccak256RLP . rlpEncodeValues =<< rlpForkValues args)
 callBuiltin "ecrecover" [h', v', r', s'] = do
     bytestringHash <- getBytesVal h'
     v <- int v'

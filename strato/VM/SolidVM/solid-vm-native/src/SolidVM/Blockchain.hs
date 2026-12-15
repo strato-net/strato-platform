@@ -179,7 +179,7 @@ createReturnEnv blockData sender' origin' proposer' availableGas newAddress code
         !argExps = either ((throw . ParseError "create arguments") . show) id eArgExps
     argVals <- argsToVals argExps
 
-    create' sender' newAddress hsh cc (textToLabel contractName) argVals
+    create' (parseTypedHashes opts) sender' newAddress hsh cc (textToLabel contractName) argVals
 
 createContractValues :: SolidString -> Maybe (SM Value) -> SM ValList -> SM Address
 createContractValues contractName' mSalt getArgs = do
@@ -197,11 +197,12 @@ createContractValues contractName' mSalt getArgs = do
       values <- getArgs
       address <- getNewAddressWithSalt creator salt hsh =<< rlpForkValues (SString (labelToString contractName') : values)
       pure (address, values)
-  execResults <- create' creator newAddress hsh cc contractName' argVals
+  typedHashes <- getCurrentCodeAddress >>= usesTypedHashes
+  execResults <- create' typedHashes creator newAddress hsh cc contractName' argVals
   pure $ fromMaybe (throw (InternalError ("a call to create did not create an address: " ++ (maybe "no VM exception" (either displayException displayException) $ erException execResults)))) $ erNewContractAddress execResults
 
-create' :: Address -> Address -> Keccak256 -> CC.CodeCollection -> SolidString -> ValList -> SM ExecResults
-create' creator newAddress ch cc contractName' valList = withContractConstruction newAddress $ \deferPublication -> do
+create' :: Bool -> Address -> Address -> Keccak256 -> CC.CodeCollection -> SolidString -> ValList -> SM ExecResults
+create' typedHashes creator newAddress ch cc contractName' valList = withContractConstruction newAddress $ \deferPublication -> do
 
   let !contract' = fromMaybe (throw (MissingType "create'/contract" (labelToString contractName'))) (cc ^. CC.contracts . at contractName')
   -- $logInfoS "create': contract' " . T.pack $ show $ contract'
@@ -217,6 +218,8 @@ create' creator newAddress ch cc contractName' valList = withContractConstructio
             then addressStateCodeHash blankAddressState
             else SolidVMCode (labelToString contractName') ch
         }
+
+  setHashVersion newAddress typedHashes
 
   -- get the gasLeft from the environment
   gasInfo <- getGasInfo
@@ -237,7 +240,7 @@ create' creator newAddress ch cc contractName' valList = withContractConstructio
   resolvedValList <- resolveArgRefs creator contract' cc constructorArgs valList
 
   -- Run the constructor
-  ctor <- Runtime.compiledConstructor ch cc contract'
+  ctor <- Runtime.compiledConstructor newAddress ch cc contract'
   withConstructorFrame creator newAddress ch cc contract' resolvedValList $ \values ->
     void $ Runtime.runAction cc contract' "constructor" ctor values
 
@@ -471,7 +474,7 @@ call' from to' fnCalltype functionName valList = do
       -- Maybe the function is actually a getter
       _ -> case M.lookup functionName $ contract ^. CC.storageDefs of
         Just CC.VariableDecl {..} | not (isExternal && _varVisibility /= Just CC.Public) -> do
-          _ <- Runtime.compiledContract hsh cc contract
+          _ <- Runtime.compiledContract codeAddress hsh cc contract
           let checkIndices typ (v : vs) = case typ of
                 SVMType.Mapping _ keyType valueType _ _ -> do
                   void $ coerceUnsignedValue contract cc keyType v
@@ -678,7 +681,7 @@ runTheCallValidated validation address codeAddress contract name hsh cc original
     NeedsValidation -> validateFunctionArguments cc contract original args >>= \case
       Just pair -> pure pair
       Nothing -> throw (TypeError "function arguments do not match" (labelToString name))
-  fun <- Runtime.compiledFunction hsh cc contract name selected
+  fun <- Runtime.compiledFunction codeAddress hsh cc contract name selected
   Metered.functionEntry (ValueArguments values)
   result <- withCallInfo address codeAddress contract name hsh cc M.empty ro ff $
     Runtime.runAction cc contract name fun values
@@ -695,7 +698,8 @@ createCode salt name source args = do
   creator <- getCurrentAddress
   (hsh, cc) <- compileForCreation source'
   address <- ContractBuiltins.creationAddress salt creator hsh name' args
-  ContractBuiltins.createdAddress <$> create' creator address hsh cc (stringToLabel name') args
+  typedHashes <- parseTypedHashes <$> parseOptionsForCurrentBlock
+  ContractBuiltins.createdAddress <$> create' typedHashes creator address hsh cc (stringToLabel name') args
 
 -- | Compile the source of a contract being created. The native compiler
 -- checks its types, so the type checker is not run here.

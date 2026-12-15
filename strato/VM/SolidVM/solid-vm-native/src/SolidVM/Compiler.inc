@@ -52,6 +52,7 @@ data FunEntry = FunEntry (C SomeSig) (C Fun)
 data CCtx = CCtx
   { cName :: T.Text
   , cVariablesKeepTypes :: Bool
+  , cTypedHashes :: Bool
   , cCC :: CodeCollection
   , cContract :: Contract
   , cStorage :: M.Map T.Text SType
@@ -518,7 +519,10 @@ compileExpressionBody sc chargeDestination e = case e of
   S.Ternary _ cnd a b -> do
     cf <- compileAs sc TBool cnd
     CE at af <- compileE sc a
-    let conditional :: Ty t -> C (CE ls)
+    let legacyHash :: Expression -> Bool
+        legacyHash (S.FunctionCall _ (S.Variable _ "keccak256") _) = not (cTypedHashes (sC sc))
+        legacyHash _ = False
+        conditional :: Ty t -> C (CE ls)
         conditional t = do
           firstBranch <- coerceExpression t at af
           second <- compileAs sc t b
@@ -534,6 +538,8 @@ compileExpressionBody sc chargeDestination e = case e of
         Right (CE TUInt _) | untypedInteger sc a -> conditional TUInt
         Right (CE TUInt _) -> typeErr "Mismatched signedness between integer values"
         _ -> conditional TInt
+      TStr | legacyHash a, Right (CE TBytes _) <- compileE sc b -> conditional TRaw
+      TBytes | legacyHash b, Right (CE TStr _) <- compileE sc b -> conditional TRaw
       _ -> conditional at
   S.Binary _ "=" (S.TupleExpression _ lhss) r -> do
     -- (a, b) = rhs : assign through each l-value (holes skip)
@@ -1555,11 +1561,16 @@ compileCall sc callee args = case callee of
     [x] | Right (CE TBytes f) <- compileE sc x -> pure $ CE TBytes (CAPTURE f $ \compiled_0 ->
       EMIT_BEGIN (\env -> compiled_0 env >>= Metered.keccak256)
       EMIT_END)
+    [x@S.StringLiteral{}] | cTypedHashes c -> do
+      f <- compileAs sc TStr x
+      pure $ CE TBytes (functionUnary (EMIT_BEGIN (Metered.keccak256 . TE.encodeUtf8) EMIT_END) f)
+    _ | cTypedHashes c -> typeErr "keccak256 expects one bytes argument"
     _ -> do
       f <- hashArgs args
-      pure $ CE TStr (CAPTURE f $ \compiled_0 ->
-        EMIT_BEGIN (\env_1 -> compiled_0 env_1 >>= Builtins.keccak >>= fromDyn TStr)
-        EMIT_END)
+      pure $ CE TStr (functionUnary (EMIT_BEGIN Builtins.legacyKeccak EMIT_END) f)
+  S.Variable _ "keccak256RLP" | cTypedHashes c -> do
+    f <- hashArgs args
+    pure $ CE TBytes (functionUnary (EMIT_BEGIN Builtins.keccakRLP EMIT_END) f)
   S.MemberAccess _ (S.Variable _ "abi") member ->
     fromMaybe (unknown ("builtin abi." <> member)) (lookupBuiltinCall sc True ("abi." <> member) args)
   S.MemberAccess _ target "derive" -> deriveCall target
@@ -3003,15 +3014,15 @@ data CompiledContract = CompiledContract
 newtype CompiledCollection = CompiledCollection { colContracts :: M.Map T.Text CompiledContract }
 
 mkCtx :: CodeCollection -> Contract -> CCtx
-mkCtx = mkCtxWith True
+mkCtx = mkCtxWith True False
 
 inContract :: CCtx -> Contract -> CCtx
-inContract c = mkCtxWith (cVariablesKeepTypes c) (cCC c)
+inContract c = mkCtxWith (cVariablesKeepTypes c) (cTypedHashes c) (cCC c)
 
-mkCtxWith :: Bool -> CodeCollection -> Contract -> CCtx
-mkCtxWith keepTypes cc c = ctx
+mkCtxWith :: Bool -> Bool -> CodeCollection -> Contract -> CCtx
+mkCtxWith keepTypes typed cc c = ctx
   where
-    ctx0 = CCtx (c ^. contractName) keepTypes cc c M.empty M.empty M.empty
+    ctx0 = CCtx (c ^. contractName) keepTypes typed cc c M.empty M.empty M.empty
     storageE = M.map (storageTy ctx0 . (^. varType)) (c ^. storageDefs)
     ctx = ctx0 { cStorage = M.mapMaybe (either (const Nothing) Just) storageE, cFuns = funs, cSigs = sigs }
     key n f = n <> "/" <> T.pack (show (length (f ^. funcArgs)))
@@ -3084,12 +3095,12 @@ hasDuplicateArities c = any duplicateArities (M.elems (c ^. functions))
        in length arities /= M.size (M.fromList [(a, ()) | a <- arities])
 
 compileContract :: CodeCollection -> Contract -> CompiledContract
-compileContract = compileContractWith True
+compileContract = compileContractWith True False
 
-compileContractWith :: Bool -> CodeCollection -> Contract -> CompiledContract
-compileContractWith keepTypes cc c = CompiledContract (c ^. contractName) storageE funsE constructorE
+compileContractWith :: Bool -> Bool -> CodeCollection -> Contract -> CompiledContract
+compileContractWith keepTypes typed cc c = CompiledContract (c ^. contractName) storageE funsE constructorE
   where
-    ctx = mkCtxWith keepTypes cc c
+    ctx = mkCtxWith keepTypes typed cc c
     storageE = M.map (storageTy ctx . (^. varType)) (c ^. storageDefs)
     funsE = M.map (\(FunEntry _ ef) -> ef) (cFuns ctx)
     constructorE = do
@@ -3153,11 +3164,11 @@ compileCollection :: CodeCollection -> CompiledCollection
 compileCollection cc = CompiledCollection (M.map (compileContract cc) (M.filter ((/= AbstractType) . (^. contractType)) (cc ^. contracts)))
 
 compileContractChecked :: CodeCollection -> Contract -> Either [(T.Text, Err)] CompiledContract
-compileContractChecked = compileContractCheckedWith True
+compileContractChecked = compileContractCheckedWith True False
 
-compileContractCheckedWith :: Bool -> CodeCollection -> Contract -> Either [(T.Text, Err)] CompiledContract
-compileContractCheckedWith keepTypes cc c =
-  let compiled = compileContractWith keepTypes cc c
+compileContractCheckedWith :: Bool -> Bool -> CodeCollection -> Contract -> Either [(T.Text, Err)] CompiledContract
+compileContractCheckedWith keepTypes typed cc c =
+  let compiled = compileContractWith keepTypes typed cc c
    in case collectionErrors (CompiledCollection (M.singleton (ccName compiled) compiled)) of
         [] -> Right compiled
         failures -> Left failures

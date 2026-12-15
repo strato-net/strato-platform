@@ -43,21 +43,22 @@ getCodeAndCollection :: Address -> SM (CC.Contract, Keccak256, CC.CodeCollection
 getCodeAndCollection = getCodeAndCollectionWithTypeCheck False
 
 {-# NOINLINE compilationCache #-}
-compilationCache :: IORef (LRU.LRU (Keccak256, Bool, Bool, T.Text) (StableName CC.CodeCollection, Either SolidException N.CompiledContract))
+compilationCache :: IORef (LRU.LRU (Keccak256, Bool, Bool, Bool, T.Text) (StableName CC.CodeCollection, Either SolidException N.CompiledContract))
 compilationCache = unsafePerformIO $ newIORef $ LRU.newLRU (Just 128)
 
 -- Admit the whole contract before executing any entry. Cache failures as well.
 -- An entry is used only for the collection it was compiled from: once the
 -- collection is recompiled, for a changed import say, so is the contract.
-compiledContract :: Keccak256 -> CC.CodeCollection -> CC.Contract -> SM N.CompiledContract
+compiledContract :: Address -> Keccak256 -> CC.CodeCollection -> CC.Contract -> SM N.CompiledContract
 compiledContract = compiledContractFor False
 
 -- The variable type fork applies at creation. Stored contracts remain callable.
-compiledContractFor :: Bool -> Keccak256 -> CC.CodeCollection -> CC.Contract -> SM N.CompiledContract
-compiledContractFor creating hsh cc contract = do
+compiledContractFor :: Bool -> Address -> Keccak256 -> CC.CodeCollection -> CC.Contract -> SM N.CompiledContract
+compiledContractFor creating codeAddress hsh cc contract = do
+  typed <- usesTypedHashes codeAddress
   opts <- parseOptionsForCurrentBlock
   let keepTypes = creating && parseVariablesKeepTypes opts
-      key = (hsh, parseLegacyOperatorPrecedence opts, keepTypes, contract ^. CC.contractName)
+      key = (hsh, parseLegacyOperatorPrecedence opts, keepTypes, typed, contract ^. CC.contractName)
       context = T.unpack $ contract ^. CC.contractName
       compilationFailure errors =
         let details = T.unpack $ T.intercalate "; " $ map (N.showErr . snd) errors
@@ -71,23 +72,23 @@ compiledContractFor creating hsh cc contract = do
     _ -> do
       let value = if N.hasDuplicateArities contract
             then Left $ InvalidArguments context "overloads with the same arity"
-            else either (Left . compilationFailure) Right (N.compileContractCheckedWith keepTypes cc contract)
+            else either (Left . compilationFailure) Right (N.compileContractCheckedWith keepTypes typed cc contract)
       liftIO $ atomicModifyIORef' compilationCache $ \cache -> (LRU.insert key (collection, value) cache, ())
       pure value
   either throwIO pure result
 
-compiledFunction :: Keccak256 -> CC.CodeCollection -> CC.Contract -> T.Text -> CC.Func -> SM N.Fun
-compiledFunction hsh cc contract name selected = do
-  compiled <- compiledContract hsh cc contract
+compiledFunction :: Address -> Keccak256 -> CC.CodeCollection -> CC.Contract -> T.Text -> CC.Func -> SM N.Fun
+compiledFunction address hsh cc contract name selected = do
+  compiled <- compiledContract address hsh cc contract
   let entryName = if M.member name (contract ^. CC.functions) then name else "fallback"
       key = entryName <> "/" <> T.pack (show (length (CC._funcArgs selected)))
   case M.lookup key (N.ccFuns compiled) of
     Just (Right fun) -> pure fun
     _ -> throwIO $ InternalError ("compiled function unavailable: " ++ T.unpack key)
 
-compiledConstructor :: Keccak256 -> CC.CodeCollection -> CC.Contract -> SM N.Fun
-compiledConstructor hsh cc contract = do
-  compiled <- compiledContractFor True hsh cc contract
+compiledConstructor :: Address -> Keccak256 -> CC.CodeCollection -> CC.Contract -> SM N.Fun
+compiledConstructor address hsh cc contract = do
+  compiled <- compiledContractFor True address hsh cc contract
   case N.ccConstructor compiled of
     Right fun -> pure fun
     Left _ -> throwIO $ InternalError "compiled constructor unavailable"

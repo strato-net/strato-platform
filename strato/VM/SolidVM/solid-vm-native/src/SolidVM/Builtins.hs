@@ -4,7 +4,7 @@ module SolidVM.Builtins where
 
 import Blockchain.SolidVM.SM (SM)
 import Text.Format (format)
-import Blockchain.Data.RLP
+import Blockchain.Data.RLP (rlpEncode)
 import qualified Blockchain.SolidVM.Exception as E
 import Blockchain.Strato.Model.Address (Address (..))
 import Control.Exception (throwIO)
@@ -22,6 +22,7 @@ import SolidVM.Core
 import qualified Blockchain.SolidVM.Builtins.Casts as Casts
 import qualified Blockchain.SolidVM.Builtins.Crypto.Metered as Crypto
 import qualified Blockchain.SolidVM.Builtins.Functions.Metered as Metered
+import qualified Blockchain.SolidVM.Builtins.Hashing as Hashing
 import qualified Blockchain.SolidVM.Builtins.Casts.Metered as MeteredCasts
 import qualified Blockchain.SolidVM.Builtins.Operations.Metered as Operations
 import qualified Blockchain.SolidVM.Builtins.ABI as ABI
@@ -111,8 +112,13 @@ recover ds = case flatten ds of
   [Dyn ht h, Dyn TInt v, Dyn rt' r, Dyn st s] -> Dyn TAddr <$> recoverValue ht rt' st h v r s
   xs -> bad "ecrecover" xs
 
-keccak :: [Dyn] -> SM Dyn
-keccak ds = Runtime.hashInput (flatten ds) >>= either (fmap (Dyn TBytes) . Metered.keccak256) (fmap (Dyn TStr) . keccakValue)
+legacyKeccak :: [Dyn] -> SM T.Text
+legacyKeccak ds = Runtime.hashInput (flatten ds) >>= either
+  (\bs -> Metered.keccak256 bs >>= fromDyn TStr . Dyn TBytes)
+  (fmap T.pack . Metered.hashHex Hashing.keccak256)
+
+keccakRLP :: [Dyn] -> SM B.ByteString
+keccakRLP ds = Runtime.hashInput (flatten ds) >>= Metered.keccak256RLP . either rlpEncode id
 
 ecPoint :: (Natural, Natural) -> HL '[Natural, Natural]
 ecPoint (x, y) = x :* y :* HNil
@@ -218,9 +224,6 @@ deployValue salt name source args
       maybe id (:) salt [Dyn TStr name, Dyn TStr source] ++ args
   | otherwise = do
       Runtime.createCode salt name source args
-
-keccakValue :: RLPObject -> SM T.Text
-keccakValue = fmap T.pack . Metered.keccak256Hex
 
 -- These factories select and compose typed encoders once, while compiling.
 abiEncoder :: Bool -> Ty a -> a -> SM (Bool, B.ByteString)
