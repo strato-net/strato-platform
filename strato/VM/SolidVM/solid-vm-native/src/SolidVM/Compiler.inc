@@ -2947,10 +2947,12 @@ compileStmtBody sc s = atLine (S.extractStatement s) $ case s of
     fs <- forM (zip logs args) $ \(lg, (mn, e)) -> do
       when (maybe False (/= (lg ^. eventLogName)) mn) $ typeErr ("event argument name mismatch: " <> fromMaybe "" mn)
       SomeTy t <- resolveTy (sC sc) (indexedTypeType (lg ^. eventLogType))
-      f <- compileAs sc t e
       let label = lg ^. eventLogName
-      pure (CAPTURE f $ \compiled_0 -> EMIT_BEGIN (\env_1 -> ((label,) . Dyn t) <$> compiled_0 env_1)
-        EMIT_END)
+      -- Before the storage-copy fork, emit resolved retained slots at emission time.
+      case scalarCopy False sc t e of
+        Just copy -> pure $ functionMap
+          (EMIT_BEGIN ((label,) . either (Dyn (TRef (SScalar (SomeTy t)))) (Dyn t)) EMIT_END) copy
+        Nothing -> functionMap (EMIT_BEGIN ((label,) . Dyn t) EMIT_END) <$> compileAs sc t e
     let cn = cName (sC sc)
     pure $ (CAPTURES fs $ \compiled_0 -> EMIT_BEGIN (\env_1 -> do {vs_2 <- mapM ($ env_1) compiled_0;
       Runtime.emitContractEvent cn en vs_2;

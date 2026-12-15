@@ -223,9 +223,13 @@ emitContractEvent contractName event fields = do
   info <- getCurrentCallInfo
   let annotation = maybe (CC._contractContext contract) CC._funcContext $
         M.lookup (currentFunctionName info) (currentContract info ^. CC.functions)
-  values <- traverse (toValue . snd) fields
+  values <- traverse (eventValue . snd) fields
   values' <- traverse forceValue values
   Events.emit forceValue True contract (unparseStatement (CC.EmitStatement event [] annotation)) event values'
+  where
+    eventValue (N.Dyn (N.TRef (N.SScalar (N.SomeTy t))) path) =
+      N.readScalarCopy t path >>= either (const (pure SNULL)) (toValue . N.Dyn t)
+    eventValue value = toValue value
 
 previousBlock :: SM (Address, Address, Integer)
 previousBlock = do
