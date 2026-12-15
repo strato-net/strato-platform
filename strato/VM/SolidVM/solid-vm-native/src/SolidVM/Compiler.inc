@@ -135,13 +135,18 @@ lookupStruct c n = case T.splitOn "." n of
   where
     -- Inheritance and using copy the fields, including their declaration locations.
     -- Follow only that exact declaration so a local struct can shadow a library's.
-    resolve owner name fields = case
-      [ base | key <- owner ^. parents ++ map (^. usingContract) (owner ^. usings ++ cCC c ^. flUsings)
-             , Just base <- [M.lookup key (cCC c ^. contracts)]
-             , M.lookup name (base ^. structs) == Just fields ] of
-      base : _ -> resolve base name fields
-      [] | owner ^. contractType == LibraryType -> (mkCtx (cCC c) owner, owner ^. contractName <> "." <> name, fields)
-         | otherwise -> (c, name, fields)
+    resolve owner name fields =
+      let origin = declarationOwner (cCC c) owner (\base -> M.lookup name (base ^. structs) == Just fields)
+       in if origin ^. contractType == LibraryType
+            then (mkCtx (cCC c) origin, origin ^. contractName <> "." <> name, fields)
+            else (c, name, fields)
+
+declarationOwner :: CodeCollection -> Contract -> (Contract -> Bool) -> Contract
+declarationOwner cc owner matches = case
+  [ base | key <- owner ^. parents ++ map (^. usingContract) (owner ^. usings ++ cc ^. flUsings)
+         , Just base <- [M.lookup key (cc ^. contracts)], matches base ] of
+  base : _ -> declarationOwner cc base matches
+  [] -> owner
 
 enumTy :: CCtx -> T.Text -> C SomeTy
 enumTy c n = maybe (unknown ("enum " <> n)) (pure . SomeTy . TEnum n) (lookupEnum c n)
@@ -2938,11 +2943,15 @@ mkCtx cc c = ctx
     storageE = M.map (storageTy ctx0 . (^. varType)) (c ^. storageDefs)
     ctx = ctx0 { cStorage = M.mapMaybe (either (const Nothing) Just) storageE, cFuns = funs, cSigs = sigs }
     key n f = n <> "/" <> T.pack (show (length (f ^. funcArgs)))
-    allFuncs = [(n, f') | (n, f) <- M.toList (c ^. functions), f' <- f : (f ^. funcOverload)]
+    allFuncs = [(n, f', scope) | (n, f) <- M.toList (c ^. functions)
+               , let owner = declarationOwner cc c (\base -> M.lookup n (base ^. functions) == Just f)
+                     scope = if owner ^. contractType == LibraryType && owner ^. contractName /= c ^. contractName
+                               then mkCtx cc owner else ctx
+               , f' <- f : (f ^. funcOverload)]
     getters = M.fromList [(n <> "/" <> T.pack (show (getterArity st)), getterEntry ctx n st) | (n, vd) <- M.toList (c ^. storageDefs), vd ^. varVisibility == Just Public, Right st <- [storageTy ctx0 (vd ^. varType)]]
     -- declarations without a body (interfaces, abstract) have a signature but no code
-    funs = M.union (M.fromList [(key n f, FunEntry (funSig ctx f) (compileFunction ctx n f)) | (n, f) <- allFuncs, isJust (f ^. funcContents)]) getters
-    sigs = M.union (M.fromList [(key n f, funSig ctx f) | (n, f) <- allFuncs]) (M.map (\(FunEntry es _) -> es) getters)
+    funs = M.union (M.fromList [(key n f, FunEntry (funSig scope f) (compileFunction scope n f)) | (n, f, scope) <- allFuncs, isJust (f ^. funcContents)]) getters
+    sigs = M.union (M.fromList [(key n f, funSig scope f) | (n, f, scope) <- allFuncs]) (M.map (\(FunEntry es _) -> es) getters)
 
 -- Solidity auto-getter for a public state variable: one argument per mapping key / array index.
 getterArity :: SType -> Int
