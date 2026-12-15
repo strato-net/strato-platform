@@ -16,8 +16,6 @@ import qualified Blockchain.SolidVM.Environment as Env
 import SolidVM.Storage
 import Blockchain.SolidVM.SM
 import Blockchain.Strato.Model.Address
-import Control.Applicative
-import Control.Lens hiding (unsnoc)
 import Control.Monad
 import Data.Bool (bool)
 import qualified Data.ByteString.Char8 as BC
@@ -41,6 +39,11 @@ import SolidVM.Model.Value
 import SolidVM.Solidity.StaticAnalysis.Typechecker (showType)
 import UnliftIO (throwIO)
 
+resolveStruct :: CC.CodeCollection -> CC.Contract -> SolidString -> Maybe (CC.Contract, SolidString, [(SolidString, SVMType.Type)])
+resolveStruct cc contract name = do
+  (owner, tag, fields) <- N.lookupStruct (N.mkCtx cc contract) name
+  pure (N.cContract owner, tag, [(field, CC.fieldTypeType t) | (field, t, _) <- fields])
+
 resolveArgRef ::
   MonadSM m =>
   Address ->
@@ -63,24 +66,8 @@ resolveArgRef src contract cc argType arg = case arg of
               vars <- traverse createVar elems
               pure . SArray t' $ V.fromList vars
             _ -> pure $ SArray t' V.empty
-        SVMType.Struct _ s -> do
-          case (M.lookup s $ contract ^. CC.structs) <|> (M.lookup s $ cc ^. CC.flStructs) of
-            Just defs -> do
-              fieldPairs <- for defs $ \(field, t', _) -> do
-                fv <- resolveArgRef src contract cc (CC.fieldTypeType t') (SReference $ r `MS.snoc` MS.Field (BC.pack $ labelToString field))
-                var <- createVar fv
-                pure (field, var)
-              pure . SStruct s $ M.fromList fieldPairs
-            Nothing -> pure arg
-        SVMType.UnknownLabel s -> do
-          case (M.lookup s $ contract ^. CC.structs) <|> (M.lookup s $ cc ^. CC.flStructs) of
-            Just defs -> do
-              fieldPairs <- for defs $ \(field, t', _) -> do
-                fv <- resolveArgRef src contract cc (CC.fieldTypeType t') (SReference $ r `MS.snoc` MS.Field (BC.pack $ labelToString field))
-                var <- createVar fv
-                pure (field, var)
-              pure . SStruct s $ M.fromList fieldPairs
-            Nothing -> pure arg
+        SVMType.Struct _ s -> readStruct r s
+        SVMType.UnknownLabel s -> readStruct r s
         _ -> createDefaultValue cc contract argType
       v' -> pure v'
   SArray elementT vs ->
@@ -95,6 +82,14 @@ resolveArgRef src contract cc argType arg = case arg of
      in SMap keyT valueT <$> traverse (fmap Constant . resolveArgRef src contract cc t' <=< weakGetVar) m
   SStruct n vs -> SStruct n <$> traverse (fmap Constant . resolveArgRef src contract cc argType <=< weakGetVar) vs
   _ -> pure arg
+  where
+    readStruct r s = case resolveStruct cc contract s of
+      Just (owner, tag, fields) -> do
+        fieldPairs <- for fields $ \(field, t) -> do
+          fv <- resolveArgRef src owner cc t (SReference $ r `MS.snoc` MS.Field (BC.pack $ labelToString field))
+          (field,) <$> createVar fv
+        pure . SStruct tag $ M.fromList fieldPairs
+      Nothing -> pure arg
 
 resolveArgRefs ::
   MonadSM m =>
@@ -149,11 +144,8 @@ validateFunctionArguments cc contract' func argVals = checkFunc $ func : CC._fun
         -- (SAddress a _, SVMType.String _) -> pure . Just . SString $ show a
         (SAddress a _, SVMType.Int _ _) -> pure . Just . SInteger . fromIntegral $ unAddress a
         (SEnumVal r x y, SVMType.UnknownLabel u) -> pure . bool Nothing (Just $ SEnumVal r x y) $ r == u
-        (SStruct r x, SVMType.UnknownLabel u) ->
-          -- Allow anonymous structs (empty name) to match any struct type
-          if r == stringToLabel "" || r == u
-            then pure . Just $ SStruct u x
-            else pure Nothing
+        (SStruct r x, SVMType.UnknownLabel u) -> pure $ matchStruct r x u
+        (SStruct r x, SVMType.Struct _ u) -> pure $ matchStruct r x u
         (SContract r x, SVMType.UnknownLabel u) -> pure . bool Nothing (Just $ SContract r x) $ r == u
         (SArray _ vs, SVMType.Array y ml) ->
           if (Just $ V.length vs) `SVMType.maybeEq` (fromIntegral <$> ml)
@@ -168,6 +160,12 @@ validateFunctionArguments cc contract' func argVals = checkFunc $ func : CC._fun
         (r@(SReference _), _) -> pure $ Just r
         (SNULL, t') -> Just <$> createDefaultValue cc contract' t'
         _ -> pure Nothing
+    matchStruct r x u =
+      let tag = case resolveStruct cc contract' u of
+            Just (_, name, _) -> name
+            Nothing -> u
+       -- Allow anonymous structs (empty name) to match any struct type
+       in if r == stringToLabel "" || r == tag then Just (SStruct tag x) else Nothing
     mapArgValues :: MonadSM m => CC.FuncF a -> m (Maybe [(SVMType.Type, Value)])
     mapArgValues theFunc =
         let go [(_, CC.IndexedType _ SVMType.Variadic _)] [SVariadic args] = pure $ Just [(SVMType.Variadic, SVariadic args)]

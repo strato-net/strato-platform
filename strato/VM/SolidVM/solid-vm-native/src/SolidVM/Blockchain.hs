@@ -499,13 +499,8 @@ call' from to' fnCalltype functionName valList = do
                 SVMType.Array t _ -> returnType t
                 SVMType.Mapping _ _ t _ _ -> returnType t
                 t -> t
-              handleStruct s path = do
-                mFields <- case M.lookup s $ contract ^. CC.structs of
-                  Just vals -> pure . Just $ (\(a, t, _) -> (a, CC.fieldTypeType t)) <$> vals
-                  Nothing -> do
-                    let !vals' = M.lookup s $ cc ^. CC.flStructs
-                    pure $ map (\(a, t, _) -> (a, CC.fieldTypeType t)) <$> vals'
-                for mFields $ \fields -> do
+              handleStruct s path =
+                for (resolveStruct cc contract s) $ \(_, _, fields) -> do
                   let fieldsToLoad = catMaybes $ (\(n, t) -> case t of
                           SVMType.Error{} -> Nothing
                           SVMType.Array{} -> Nothing
