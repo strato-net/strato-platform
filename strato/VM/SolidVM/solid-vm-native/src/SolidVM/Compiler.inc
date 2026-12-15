@@ -1908,9 +1908,13 @@ compileTypedArgs sc (SigCons t rest) (x : xs) = do
     EMIT_END)
 compileTypedArgs _ _ _ = typeErr "argument count mismatch"
 
+compileDynArg :: Scope ls r -> Expression -> C (CE ls)
+compileDynArg _ (S.ArrayExpression _ []) = pure $ CE TWireArray (functionAfter 1 (constantCode TWireArray []))
+compileDynArg sc x = compileE sc x
+
 compileDynArgs :: Scope ls r -> [Expression] -> C (Code (Env ls -> SM [Dyn]))
 compileDynArgs sc [x] = do
-  CE t f <- compileE sc x
+  CE t f <- compileDynArg sc x
   pure $ case t of
     TVariadic -> f
     TRaw -> (CAPTURE f $ \compiled_0 ->
@@ -1922,7 +1926,7 @@ compileDynArgs sc [x] = do
     _ -> (CAPTURE f $ \compiled_0 -> EMIT_BEGIN (\env_1 -> ((: []) . Dyn t) <$> compiled_0 env_1)
       EMIT_END)
 compileDynArgs sc xs = do
-  fs <- forM xs $ \x -> do CE t f <- compileE sc x; pure (functionMap (primitiveCode (DynPrimitive t)) f)
+  fs <- forM xs $ \x -> do CE t f <- compileDynArg sc x; pure (functionMap (primitiveCode (DynPrimitive t)) f)
   pure $ combineDynArgs fs
 
 -- | Arguments of keccak256 and derive, evaluated as by 'compileDynArgs' except
