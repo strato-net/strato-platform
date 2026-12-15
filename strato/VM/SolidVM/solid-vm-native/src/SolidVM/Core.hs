@@ -28,6 +28,7 @@ import Data.Decimal
 import Text.Read (readMaybe)
 import Data.IORef
 import Data.Kind (Type, Constraint)
+import Data.List (genericDrop)
 import Data.Proxy (Proxy (..))
 import qualified Data.Sequence as Seq
 import qualified Data.Text as T
@@ -666,6 +667,11 @@ typedReturns (SigNil r) f = f `U.catch` (\(ForwardReturn ds) -> decode ds)
         _ -> diverge "forwarded return does not match declared signature"
       where
         ds = case returned of [Dyn TVariadic values] -> values; _ -> returned
+
+indexVariadic :: [Dyn] -> Integer -> SM [Dyn]
+indexVariadic args i
+  | i >= 0, value : _ <- genericDrop i args = pure [value]
+  | otherwise = U.throwIO (Exception.IndexOutOfBounds ("index out of range: " ++ format i) "variadic")
 
 -- address <-> contract and int <-> enum share a wire value; the typed side decides.
 fromDyn :: Ty t -> Dyn -> SM t

@@ -486,6 +486,8 @@ compileExpressionBody sc chargeDestination e = case e of
         pure $ CE TStr $ (CAPTURE argsF $ \compiled_0 -> EMIT_BEGIN (\env_1 -> do {_ <- compiled_0 env_1;
           Builtins.missingUserCert})
           EMIT_END)
+  S.IndexAccess _ parent (Just ix) | Right (CE TVariadic args) <- compileE sc parent ->
+    CE TRaw <$> (functionBinary (EMIT_BEGIN indexVariadic EMIT_END) args <$> compileAs sc TInt ix)
   S.IndexAccess _ _ _ -> do LV t g _ <- compileLV sc e; pure (CE t g)
   S.FunctionCall _ callee args -> compileCall sc callee args
   S.Unitary _ op x -> case op of
