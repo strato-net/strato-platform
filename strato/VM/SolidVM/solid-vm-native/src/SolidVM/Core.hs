@@ -15,6 +15,7 @@ import qualified Blockchain.SolidVM.Environment as ExecutionEnv
 import qualified Blockchain.Data.BlockHeader as BlockHeader
 import Blockchain.DB.SolidStorageDB
 import Blockchain.SolidVM.Exception (SolidException (InvalidWrite))
+import qualified Blockchain.SolidVM.Exception as Exception
 import qualified Blockchain.SolidVM.Builtins.Operations.Metered as Metered
 import Blockchain.SolidVM.Builtins.Size.Values (basicSize)
 import SolidVM.Gas (decrementGas)
@@ -134,6 +135,15 @@ instance Eq EnumValue where
 
 enumValue :: Integer -> EnumValue
 enumValue n = EnumValue n False
+
+-- Match valEquals: a numeric wire value is already an integer, otherwise
+-- the integer must designate a member of this enum.
+enumEqualsInteger :: T.Text -> Int -> EnumValue -> Integer -> Bool
+enumEqualsInteger name count value n
+  | enumIsNumber value = enumNumber value == n
+  | index < 0 || index >= count = throw $ Exception.TypeError "missing enum val" (format (name, n))
+  | otherwise = enumNumber value == fromIntegral index
+  where index = fromIntegral n
 
 data Dyn = forall t. Dyn (Ty t) t
 

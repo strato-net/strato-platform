@@ -10,7 +10,7 @@ import Blockchain.VMContext (runMemContextM)
 import Blockchain.VMOptions ()
 import Blockchain.Strato.Model.Options ()
 import Blockchain.Wiring ()
-import Control.Lens
+import Control.Lens hiding (simple)
 import Control.Monad (forM_, unless, void)
 import Control.Monad.Composable.Base (runEff)
 import Control.Monad.IO.Class (liftIO)
@@ -124,6 +124,14 @@ main = do
         forM_ ["internalFrame", "typedReturns", "fromDyn"] $ \helper ->
           unless (not $ helper `T.isInfixOf` code) $ fail $ "scalar calls retain dynamic machinery: " ++ T.unpack helper
         putStrLn "TYPED scalar calls use no dynamic arguments or returns"
+    (_, mixed) <- codeCollectionFromSource False False "contract Route { enum Action { NONE, SWAP } function check(uint x) returns (bool) { return x == Action.SWAP && Action.NONE != x; } }"
+    let route = (mixed ^. CC.contracts) Map.! "Route"
+    liftIO $ do
+      case Native.compileContractCheckedWith False mixed route of
+        Left errors -> fail $ show errors
+        Right _ -> pure ()
+      unless (isLeft $ Native.compileContractCheckedWith True mixed route) $ fail "integer-enum equality accepted after the variable type fork"
+      putStrLn "TYPED integer-enum equality follows the variable type fork"
     (_, collection) <- codeCollectionFromSource False True staticSource
     rendered <- liftIO $ Source.renderContract "TypedStatic" collection
     liftIO $ case rendered of

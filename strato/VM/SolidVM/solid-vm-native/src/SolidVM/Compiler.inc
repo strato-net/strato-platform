@@ -51,6 +51,7 @@ data FunEntry = FunEntry (C SomeSig) (C Fun)
 
 data CCtx = CCtx
   { cName :: T.Text
+  , cVariablesKeepTypes :: Bool
   , cCC :: CodeCollection
   , cContract :: Contract
   , cStorage :: M.Map T.Text SType
@@ -138,7 +139,7 @@ lookupStruct c n = case T.splitOn "." n of
     resolve owner name fields =
       let origin = declarationOwner (cCC c) owner (\base -> M.lookup name (base ^. structs) == Just fields)
        in if origin ^. contractType == LibraryType
-            then (mkCtx (cCC c) origin, origin ^. contractName <> "." <> name, fields)
+            then (inContract c origin, origin ^. contractName <> "." <> name, fields)
             else (c, name, fields)
 
 declarationOwner :: CodeCollection -> Contract -> (Contract -> Bool) -> Contract
@@ -442,7 +443,7 @@ compileExpressionBody sc chargeDestination e = case e of
     | Nothing <- lookupVar sc lib, Nothing <- M.lookup lib (cStorage c), Just libC <- M.lookup lib (cCC c ^. contracts)
     , Just cd <- M.lookup cn (libC ^. constants) -> parentMember $ do
         SomeTy t <- resolveTy c (cd ^. constType)
-        f <- compileAs sc { sC = mkCtx (cCC c) libC } t (cd ^. constInitialVal)
+        f <- compileAs sc { sC = inContract c libC } t (cd ^. constInitialVal)
         pure (CE t f)
   S.MemberAccess _ x "length" | Right (ALV (TArr _) _ _ _) <- compileAliasLV sc x -> do
     Destination t prepare <- compileAliasDestination sc True x
@@ -732,18 +733,36 @@ compileExpressionBody sc chargeDestination e = case e of
                 else functionBinary f lf rf
       | op `elem` ["==", "!="] = do
           CE source value <- compileE sc l
-          SomeTy lt <- pure $ case source of TUInt -> SomeTy TInt; _ -> SomeTy source
+          SomeTy (lt :: Ty a) <- pure $ case source of TUInt -> SomeTy TInt; _ -> SomeTy source
           lf <- coerceExpression lt source value
-          rf <- compileAs sc lt r
-          eq <- eqOn lt
-          let k = if op == "==" then (identityFunction) else (primitiveCode NotPrimitive)
           Dict <- pure (gasSizeDict lt)
-          pure $ CE TBool (CAPTURE4 lf rf k eq $ \compiled_0 compiled_1 compiled_2 compiled_3 ->
-            EMIT_BEGIN (\env_4 -> do {a_5 <- compiled_0 env_4;
-            b_6 <- compiled_1 env_4;
-            Operators.comparison (SharedSize.gasSize a_5) (SharedSize.gasSize b_6);
-            pure (compiled_2 (compiled_3 a_5 b_6))})
-            EMIT_END)
+          let k = if op == "==" then (identityFunction) else (primitiveCode NotPrimitive)
+              -- Check the original operands: optimizer bounds checks hide mutable variables.
+              operand (S.InlineBoundsCheck _ _ _ x) = operand x
+              operand x = x
+              comparison = S.Binary (S.extractExpression e) (T.unpack op) (operand l) (operand r)
+              -- The source checker uses the struct name without the native library prefix.
+              legacy = inferredType (snd . T.breakOnEnd ".") sc comparison == Just Ty.Bool
+              compareWith :: Ty b -> Code (Env ls -> SM b) -> Code (a -> b -> Bool) -> C (CE ls)
+              compareWith rt rf eq = do
+                Dict <- pure (gasSizeDict rt)
+                pure $ CE TBool (CAPTURE4 lf rf k eq $ \compiled_0 compiled_1 compiled_2 compiled_3 ->
+                  EMIT_BEGIN (\env_4 -> do {a_5 <- compiled_0 env_4;
+                  b_6 <- compiled_1 env_4;
+                  Operators.comparison (SharedSize.gasSize a_5) (SharedSize.gasSize b_6);
+                  pure $! compiled_2 (compiled_3 a_5 b_6)})
+                  EMIT_END)
+          case compileAs sc lt r of
+            Right rf -> compareWith lt rf =<< eqOn lt
+            Left failure | not (cVariablesKeepTypes c), Right (CE rt rf) <- compileE sc r ->
+              case (lt, rt) of
+                (TInt, TEnum n ns) | legacy -> compareWith rt rf (EMIT_BEGIN (flip (enumEqualsInteger n (length ns))) EMIT_END)
+                (TEnum n ns, TInt) | legacy -> compareWith rt rf (EMIT_BEGIN (enumEqualsInteger n (length ns)) EMIT_END)
+                (TEnum n ns, TUInt) | legacy -> do
+                  integer <- coerceExpression TInt rt rf
+                  compareWith TInt integer (EMIT_BEGIN (enumEqualsInteger n (length ns)) EMIT_END)
+                _ -> Left failure
+            Left failure -> Left failure
       | op `elem` ["<", ">", "<=", ">="] = do
           if isDecimal l || isDecimal r then do
             lf <- compileAs sc TDecimal l
@@ -800,9 +819,12 @@ boundsImplied sc lo hi expression = case knownInteger sc expression of
 
 untypedInteger :: Scope ls r -> Expression -> Bool
 untypedInteger _ expression | isIntegerLiteral expression = True
-untypedInteger sc expression = case expressionType (cCC c) (cContract c) locals expression of
+untypedInteger sc expression = case inferredType id sc expression of
   Just (Ty.Int signed _) -> signed /= Just True
   _ -> False
+
+inferredType :: (T.Text -> T.Text) -> Scope ls r -> Expression -> Maybe Ty.Type
+inferredType structName sc = expressionType (cCC c) (cContract c) locals
   where
     c = sC sc
     locals = M.fromList [(varName v, variableType v) | v <- reverse (sVars sc)]
@@ -818,7 +840,7 @@ untypedInteger sc expression = case expressionType (cCC c) (cContract c) locals 
       TStr -> Ty.String Nothing
       TBytes -> Ty.Bytes Nothing Nothing
       TArr t -> Ty.Array (sourceType t) Nothing
-      TStruct name _ -> Ty.UnknownLabel name
+      TStruct name _ -> Ty.UnknownLabel (structName name)
       TEnum name _ -> Ty.UnknownLabel name
       TContract name -> Ty.Contract name
       TAlias t _ -> sourceType t
@@ -826,7 +848,7 @@ untypedInteger sc expression = case expressionType (cCC c) (cContract c) locals 
       _ -> Ty.Variadic
     storageType (SScalar (SomeTy t)) = sourceType t
     storageType (SArray t) = Ty.Array (storageType t) Nothing
-    storageType (SStruct name _) = Ty.UnknownLabel name
+    storageType (SStruct name _) = Ty.UnknownLabel (structName name)
     storageType (SMap (SomeTy k) v) = Ty.Mapping Nothing (sourceType k) (storageType v) Nothing Nothing
 
 knownInteger :: Scope ls r -> Expression -> Maybe Integer
@@ -1564,7 +1586,7 @@ compileCall sc callee args = case callee of
   S.MemberAccess _ (S.Variable _ lib) n
     | Nothing <- lookupVar sc lib, Nothing <- M.lookup lib (cStorage c), Just libC <- M.lookup lib (cCC c ^. contracts) ->
         -- library / contract-qualified internal call, compiled in the library's own context
-        maybe (unknown ("function " <> lib <> "." <> key n)) linkCall (findFun (cFuns (mkCtx (cCC c) libC)) n (length args))
+        maybe (unknown ("function " <> lib <> "." <> key n)) linkCall (findFun (cFuns (inContract c libC)) n (length args))
   S.MemberAccess _ target "call" -> lowLevel RawCall target
   S.MemberAccess _ target "delegatecall" -> lowLevel DelegateCall target
   S.MemberAccess _ target "push" -> case compileStorage sc target of
@@ -1636,7 +1658,7 @@ compileCall sc callee args = case callee of
     case t of
       TContract n -> do
         target <- maybe (unknown ("contract " <> n)) pure (M.lookup n (cCC c ^. contracts))
-        SomeSig sig <- maybe (pure (SomeSig (SigNil TUnit))) (funSig (mkCtx (cCC c) target)) (target ^. constructor)
+        SomeSig sig <- maybe (pure (SomeSig (SigNil TUnit))) (funSig (inContract c target)) (target ^. constructor)
         argsF <- typedArgs sig args
         let optionalSalt = optionalCode saltF
         pure $ CE t $ (CAPTURE2 optionalSalt argsF $ \compiled_0 compiled_1 ->
@@ -1674,7 +1696,7 @@ compileCall sc callee args = case callee of
       | u <- cContract c ^. usings ++ cCC c ^. flUsings
       , let lib = u ^. usingContract
       , Just libC <- [M.lookup lib (cCC c ^. contracts)]
-      , Just fe@(FunEntry (Right (SomeSig (SigCons t0 _))) _) <- [M.lookup (m <> "/" <> T.pack (show (1 + length args))) (cFuns (mkCtx (cCC c) libC))]
+      , Just fe@(FunEntry (Right (SomeSig (SigCons t0 _))) _) <- [M.lookup (m <> "/" <> T.pack (show (1 + length args))) (cFuns (inContract c libC))]
       , isJust (tyEq t0 tt) ]
 
     requireLike :: T.Text -> C (CE ls)
@@ -1822,7 +1844,7 @@ compileCall sc callee args = case callee of
     externalCall :: T.Text -> (Code (Env ls -> SM Address)) -> T.Text -> C (CE ls)
     externalCall cn addrOf m = do
       target <- maybe (unknown ("contract " <> cn)) pure (M.lookup cn (cCC c ^. contracts))
-      esig <- maybe (unknown ("function " <> cn <> "." <> key m)) pure (findSig (cSigs (mkCtx (cCC c) target)) m (length args))
+      esig <- maybe (unknown ("function " <> cn <> "." <> key m)) pure (findSig (cSigs (inContract c target)) m (length args))
       SomeSig sig <- esig
       argsF <- typedArgs sig args
       let r = sigRet sig
@@ -2094,7 +2116,7 @@ superEntry c n arity = do
       cands = [(p, f') | p <- ps, Just f <- [M.lookup n (p ^. functions)], f' <- f : (f ^. funcOverload), length (f' ^. funcArgs) == arity, isJust (f' ^. funcContents)]
   case cands of
     ((parent, f) : _) ->
-      let parentCtx = mkCtx (cCC c) parent
+      let parentCtx = inContract c parent
        in pure (FunEntry (funSig parentCtx f) (compileFunction parentCtx ("super." <> n) f))
     [] -> unknown ("super." <> n)
 
@@ -2258,7 +2280,7 @@ withModifiers sc ((mn, margs) : rest) body = do
       Nothing | null margs -> pure inner
       Nothing -> typeErr ("base constructor " <> mn <> " argument count mismatch")
       Just ctor -> do
-        let parentCtx = mkCtx (cCC (sC sc)) parent
+        let parentCtx = inContract (sC sc) parent
         SomeSig sig <- funSig parentCtx ctor
         fun <- compileFunction parentCtx "constructor" ctor
         CE _ call <- applyCall sc sig (
@@ -2937,16 +2959,22 @@ data CompiledContract = CompiledContract
 newtype CompiledCollection = CompiledCollection { colContracts :: M.Map T.Text CompiledContract }
 
 mkCtx :: CodeCollection -> Contract -> CCtx
-mkCtx cc c = ctx
+mkCtx = mkCtxWith True
+
+inContract :: CCtx -> Contract -> CCtx
+inContract c = mkCtxWith (cVariablesKeepTypes c) (cCC c)
+
+mkCtxWith :: Bool -> CodeCollection -> Contract -> CCtx
+mkCtxWith keepTypes cc c = ctx
   where
-    ctx0 = CCtx (c ^. contractName) cc c M.empty M.empty M.empty
+    ctx0 = CCtx (c ^. contractName) keepTypes cc c M.empty M.empty M.empty
     storageE = M.map (storageTy ctx0 . (^. varType)) (c ^. storageDefs)
     ctx = ctx0 { cStorage = M.mapMaybe (either (const Nothing) Just) storageE, cFuns = funs, cSigs = sigs }
     key n f = n <> "/" <> T.pack (show (length (f ^. funcArgs)))
     allFuncs = [(n, f', scope) | (n, f) <- M.toList (c ^. functions)
                , let owner = declarationOwner cc c (\base -> M.lookup n (base ^. functions) == Just f)
                      scope = if owner ^. contractType == LibraryType && owner ^. contractName /= c ^. contractName
-                               then mkCtx cc owner else ctx
+                               then inContract ctx owner else ctx
                , f' <- f : (f ^. funcOverload)]
     getters = M.fromList [(n <> "/" <> T.pack (show (getterArity st)), getterEntry ctx n st) | (n, vd) <- M.toList (c ^. storageDefs), vd ^. varVisibility == Just Public, Right st <- [storageTy ctx0 (vd ^. varType)]]
     -- declarations without a body (interfaces, abstract) have a signature but no code
@@ -3012,9 +3040,12 @@ hasDuplicateArities c = any duplicateArities (M.elems (c ^. functions))
        in length arities /= M.size (M.fromList [(a, ()) | a <- arities])
 
 compileContract :: CodeCollection -> Contract -> CompiledContract
-compileContract cc c = CompiledContract (c ^. contractName) storageE funsE constructorE
+compileContract = compileContractWith True
+
+compileContractWith :: Bool -> CodeCollection -> Contract -> CompiledContract
+compileContractWith keepTypes cc c = CompiledContract (c ^. contractName) storageE funsE constructorE
   where
-    ctx = mkCtx cc c
+    ctx = mkCtxWith keepTypes cc c
     storageE = M.map (storageTy ctx . (^. varType)) (c ^. storageDefs)
     funsE = M.map (\(FunEntry _ ef) -> ef) (cFuns ctx)
     constructorE = do
@@ -3043,7 +3074,7 @@ compileConstructor ctx = inFun (cName ctx <> ".constructor") $ do
     if isNothing args && maybe False (not . null . (^. funcArgs)) (base ^. constructor)
       then pure Nothing
       else do
-        let baseCtx = mkCtx cc base
+        let baseCtx = inContract ctx base
         -- Keep the admission checks previously performed when loading a concrete base.
         when (base ^. contractType /= AbstractType) $ do
           when (hasDuplicateArities base) $ typeErr "overloads with the same arity"
@@ -3078,8 +3109,11 @@ compileCollection :: CodeCollection -> CompiledCollection
 compileCollection cc = CompiledCollection (M.map (compileContract cc) (M.filter ((/= AbstractType) . (^. contractType)) (cc ^. contracts)))
 
 compileContractChecked :: CodeCollection -> Contract -> Either [(T.Text, Err)] CompiledContract
-compileContractChecked cc c =
-  let compiled = compileContract cc c
+compileContractChecked = compileContractCheckedWith True
+
+compileContractCheckedWith :: Bool -> CodeCollection -> Contract -> Either [(T.Text, Err)] CompiledContract
+compileContractCheckedWith keepTypes cc c =
+  let compiled = compileContractWith keepTypes cc c
    in case collectionErrors (CompiledCollection (M.singleton (ccName compiled) compiled)) of
         [] -> Right compiled
         failures -> Left failures
