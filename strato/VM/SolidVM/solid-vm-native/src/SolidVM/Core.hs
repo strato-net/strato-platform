@@ -1,4 +1,4 @@
-{-# LANGUAGE DataKinds, GADTs, KindSignatures, TypeOperators, TypeFamilies, RankNTypes,
+{-# LANGUAGE PatternSynonyms, DataKinds, GADTs, KindSignatures, TypeOperators, TypeFamilies, RankNTypes,
              ScopedTypeVariables, LambdaCase, OverloadedStrings, ExistentialQuantification, FlexibleInstances, ConstraintKinds, CPP #-}
 -- Typed core for the SolidVM -> Haskell-action compiler.
 -- No `Value` sum type at runtime: every compiled closure has an exact Haskell type.
@@ -82,7 +82,12 @@ data Fields (ts :: [Type]) where
 -- typed record / tuple
 data HL (ts :: [Type]) where
   HNil :: HL '[]
-  (:*) :: t -> HL ts -> HL (t ': ts)
+  HCons :: t -> Maybe StoragePath -> HL ts -> HL (t ': ts)
+
+pattern (:*) :: () => (ts ~ (t ': rest)) => t -> HL rest -> HL ts
+pattern x :* xs <- HCons x _ xs where
+  x :* xs = HCons x Nothing xs
+{-# COMPLETE HNil, (:*) #-}
 infixr 5 :*
 
 tyEq :: Ty a -> Ty b -> Maybe (a :~: b)
@@ -239,13 +244,19 @@ defaultOf = \case
     defaults (FCons _ t rest) = defaultOf t :* defaults rest
 
 -- field access on typed records
-hget :: Ix ts t -> HL ts -> t
-hget IZ (x :* _) = x
-hget (IS i) (_ :* xs) = hget i xs
+-- Before the storage-copy fork an unset scalar could stay live in a memory field.
+copiedField :: Ty t -> Either StoragePath t -> HL ts -> HL (t ': ts)
+copiedField t (Left path) = HCons (defaultOf t) (Just path)
+copiedField _ (Right x) = (x :*)
 
-hset :: Ix ts t -> t -> HL ts -> HL ts
-hset IZ v (_ :* xs) = v :* xs
-hset (IS i) v (x :* xs) = x :* hset i v xs
+hget :: Ty t -> Ix ts t -> HL ts -> SM t
+hget t IZ (HCons x path _) = maybe (pure x) (readSlot t) path
+hget t (IS i) (_ :* xs) = hget t i xs
+
+hset :: Ty t -> Ix ts t -> (HL ts -> SM ()) -> t -> HL ts -> SM ()
+hset t IZ _ v (HCons _ (Just path) _) = writeSlot t path v
+hset _ IZ set v (_ :* xs) = set (v :* xs)
+hset t (IS i) set v (HCons x path xs) = hset t i (set . HCons x path) v xs
 
 -- Storage decoding uses the *declared* type; the stored tag is only checked for gross mismatch.
 fromBasic :: Ty t -> BasicValue -> Either T.Text t
@@ -537,6 +548,15 @@ revert = liftIO . throwIO . Revert
 
 diverge :: T.Text -> SM a
 diverge = liftIO . throwIO . Divergence
+
+readScalarCopy :: Ty t -> StoragePath -> SM (Either StoragePath t)
+readScalarCopy t path = do
+  value <- readBasic path
+  case value of
+    BDefault -> do
+      forked <- SM.storageCopyForkActive
+      pure $ if forked then Right (defaultOf t) else Left path
+    _ -> either diverge (pure . Right) (fromBasic t value)
 
 readSlot :: Ty t -> StoragePath -> SM t
 readSlot t p = do

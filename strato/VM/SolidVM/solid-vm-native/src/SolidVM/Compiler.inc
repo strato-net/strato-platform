@@ -216,11 +216,35 @@ coerceExpression t t' f = case (t, t') of
     EMIT_END)
   _ -> do Refl <- sameTy t t'; pure f
 
+-- A scalar copied from storage used to retain the slot only when it was unset.
+-- Carry that choice through locals and struct constructors until a value is needed.
+scalarCopy :: Bool -> Scope ls r -> Ty t -> Expression -> Maybe (Code (Env ls -> SM (Either StoragePath t)))
+scalarCopy intoLocal sc TUInt (S.InlineBoundsCheck _ lo hi x) = do
+  copy <- scalarCopy intoLocal sc TUInt x
+  pure $ functionAfter 1 $ functionUnary
+    (EMIT_BEGIN (\v -> checkUnsignedBounds lo hi (either (const 0) id v) >> pure v) EMIT_END) copy
+scalarCopy intoLocal sc t (S.Variable _ n)
+  | Just (Var _ (TAlias u SScalar{}) i) <- lookupVar sc n
+  , Just Refl <- tyEq t u =
+      let held = functionAfter 1 (actionFunction (referenceAction i))
+       in Just $ if intoLocal
+            then functionUnary (EMIT_BEGIN (either (readScalarCopy t) (pure . Right)) EMIT_END) held
+            else held
+scalarCopy _ sc t e
+  | S.InlineBoundsCheck{} <- e = Nothing
+  | Right _ <- compileAliasLV sc e = Nothing
+  | Right (SScalar (SomeTy u), path) <- compileStorage sc e
+  , Just Refl <- tyEq t u = Just (functionUnary (EMIT_BEGIN (readScalarCopy t) EMIT_END) path)
+  | otherwise = Nothing
+
 compileFields :: Scope ls r -> Fields ts -> [Expression] -> C (Code (Env ls -> SM (HL ts)))
 compileFields sc fs expressions = typedCode (scopeTypes sc) (TTuple fs) <$> compileFieldsBody sc fs expressions
 
 compileFieldsBody :: Scope ls r -> Fields ts -> [Expression] -> C (Code (Env ls -> SM (HL ts)))
 compileFieldsBody _ FNil [] = pure (constantFunction (pureAction (primitiveCode HNilPrimitive)))
+compileFieldsBody sc (FCons _ t rest) (x : xs)
+  | Just copy <- scalarCopy False sc t x =
+      functionPair (EMIT_BEGIN (copiedField t) EMIT_END) copy <$> compileFields sc rest xs
 compileFieldsBody sc (FCons _ t rest) (x : xs) = do
   f <- compileAs sc t x
   k <- compileFields sc rest xs
@@ -1025,7 +1049,7 @@ compileAliasLV sc e = do
 
 compileAliasLVBody :: Scope ls r -> Expression -> C (ALV ls)
 compileAliasLVBody sc expression = case expression of
-  S.Variable _ name | Just (Var _ (TAlias t _) i) <- lookupVar sc name ->
+  S.Variable _ name | Just (Var _ (TAlias t SStruct{}) i) <- lookupVar sc name ->
     pure $ ALV t
       ((
           (EMIT_BEGIN (\env_0 -> either Just (const Nothing) <$> liftIO (readIORef (ref i env_0)))
@@ -1045,10 +1069,10 @@ compileAliasLVBody sc expression = case expression of
           (CAPTURE pathOf $ \compiled_0 ->
             EMIT_BEGIN (\env_1 -> fmap (`snocP` Field (TE.encodeUtf8 field)) <$> compiled_0 env_1)
             EMIT_END)
-          (CAPTURE get $ \compiled_0 -> EMIT_BEGIN (\env_1 -> hget i <$> compiled_0 env_1)
+          (CAPTURE get $ \compiled_0 -> EMIT_BEGIN (\env_1 -> compiled_0 env_1 >>= hget ft i)
             EMIT_END)
           (CAPTURE2 get set $ \compiled_0 compiled_1 ->
-            EMIT_BEGIN (\env_2 value_3 -> compiled_0 env_2 >>= (compiled_1 env_2 . hset i value_3))
+            EMIT_BEGIN (\env_2 value_3 -> compiled_0 env_2 >>= hset ft i (compiled_1 env_2) value_3)
             EMIT_END)
       _ -> typeErr "alias member of a non-struct"
   S.IndexAccess _ parent (Just index) -> do
@@ -1113,6 +1137,9 @@ compileLVBody sc e = atLine (S.extractExpression e) $ case e of
           when (maybe False (v_2 >) hi) $ revert ("overflow: " <> T.pack (show v_2));
           compiled_0 env_1 v_2})
           EMIT_END)
+  S.Variable _ n | Just (Var _ (TAlias t SScalar{}) i) <- lookupVar sc n ->
+    pure $ LV t (EMIT_BEGIN (\env -> either (const (defaultOf t)) id <$> liftIO (readIORef (ref i env))) EMIT_END)
+                (EMIT_BEGIN (\env value -> liftIO (writeIORef (ref i env) (Right value))) EMIT_END)
   S.Variable _ n | Just (CatchVar _ t i) <- lookupVar sc n ->
     pure $ LV t (EMIT_BEGIN (\env -> readCatchArgument n (ref i env)) EMIT_END)
                 (EMIT_BEGIN (\env value -> liftIO (writeIORef (ref i env) (Just value))) EMIT_END)
@@ -1125,9 +1152,9 @@ compileLVBody sc e = atLine (S.extractExpression e) $ case e of
   -- field of a struct *value* (memory): read-modify-write the whole parent
   S.MemberAccess _ p f | Right (LV pt get set) <- valueLV p, TStruct _ fs <- pt -> do
     SomeIx t ix <- fieldIx fs f
-    pure $ LV t (CAPTURE get $ \compiled_0 -> EMIT_BEGIN (\env_1 -> hget ix <$> compiled_0 env_1)
+    pure $ LV t (CAPTURE get $ \compiled_0 -> EMIT_BEGIN (\env_1 -> compiled_0 env_1 >>= hget t ix)
       EMIT_END) (CAPTURE2 get set $ \compiled_0 compiled_1 ->
-                      EMIT_BEGIN (\env_2 v_3 -> compiled_0 env_2 >>= (compiled_1 env_2 . hset ix v_3))
+                      EMIT_BEGIN (\env_2 v_3 -> compiled_0 env_2 >>= hset t ix (compiled_1 env_2) v_3)
                       EMIT_END)
   -- element of an array / bytes *value*
   S.IndexAccess _ p (Just ix) | Right (LV pt get set) <- valueLV p, isIndexable pt -> do
@@ -1229,7 +1256,7 @@ compileStorage' :: Scope ls r -> Expression -> C (SType, Code (Env ls -> SM Stor
 compileStorage' sc = \case
   S.InlineBoundsCheck _ _ _ expression -> compileStorage sc expression
   S.Variable _ n -> case lookupVar sc n of
-    Just (Var _ (TAlias _ st) i) -> pure (st, (
+    Just (Var _ (TAlias _ st@SStruct{}) i) -> pure (st, (
                                         (EMIT_BEGIN (\env_0 -> liftIO (readIORef (ref i env_0)) >>= either pure (const (diverge "memory value used as storage pointer")))
                                         EMIT_END)))
     Just (Var _ (TRef st) i) -> pure (st, (
@@ -1333,7 +1360,7 @@ compileDestinationBody sc metered expression = case expression of
         pure $ Destination t $ (CAPTURE prepare $ \compiled_0 ->
           EMIT_BEGIN (\env_1 -> do {(_, get_2, set_3) <- compiled_0 env_1;
           when metered $ chargeGas 1;
-          pure (Nothing, hget i <$> get_2, \value_4 -> get_2 >>= (set_3 . hset i value_4))})
+          pure (Nothing, get_2 >>= hget t i, \value_4 -> get_2 >>= hset t i set_3 value_4)})
           EMIT_END)
       _ -> typeErr "destination member of a non-struct"
   S.IndexAccess _ parent (Just index) -> do
@@ -1397,7 +1424,7 @@ compileAliasDestinationBody sc metered expression = case expression of
           pure $ (case parentPath_2 of
           {Just path_5 -> let child_6 = snocP path_5 (Field (TE.encodeUtf8 field))
           in (Just child_6, readVal t child_6, writeVal t child_6);
-          Nothing -> (Nothing, hget i <$> get_3, \value_7 -> get_3 >>= (set_4 . hset i value_7))})})
+          Nothing -> (Nothing, get_3 >>= hget t i, \value_7 -> get_3 >>= hset t i set_4 value_7)})})
           EMIT_END)
       _ -> typeErr "alias member of a non-struct"
   S.IndexAccess _ parent (Just index) -> do
@@ -2592,6 +2619,16 @@ meterLocalValue action = CAPTURE action $ \compiled_run ->
 compileBlockStatements :: BlockExit r a -> Scope ls r -> [Statement] -> C (Code (Env ls -> SM a))
 compileBlockStatements exit sc [] = pure (blockEnd exit (sRet sc))
 compileBlockStatements exit sc (s : rest) = case s of
+  S.SimpleStatement (S.VariableDefinition [S.VarDefEntry (Just ty) loc n _] (Just e)) a
+    | loc /= Just S.Storage
+    , Right (SomeTy t) <- resolveTy (sC sc) ty
+    , Just copy <- scalarCopy True sc t e -> atLine a $ do
+        k <- compileBlockWith exit (pushVar n (TAlias t (SScalar (SomeTy t))) sc) rest
+        pure $ CAPTURE2 copy k $ \compiled_init compiled_next -> EMIT_BEGIN (\env -> do
+          value <- compiled_init env
+          Operations.localWrite
+          cell <- liftIO (newIORef value)
+          compiled_next (cell :& env)) EMIT_END
   S.SimpleStatement (S.VariableDefinition [S.VarDefEntry (Just ty) loc n _] mInit) a -> atLine a $
     if loc == Just S.Storage || implicitStorageAlias sc mInit
       then do
