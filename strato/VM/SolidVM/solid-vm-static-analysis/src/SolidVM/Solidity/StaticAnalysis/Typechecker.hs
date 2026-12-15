@@ -1256,7 +1256,21 @@ functionHelper ::
   Annotated FuncF ->
   Type'
 functionHelper test cc c funcName f@Func {..} =
-  let check = checkOverrides cc c funcName f
+  let check = reduceType' _funcContext $ checkOverrides cc c funcName f :
+        [ bottom $ "Unknown type: " <> name <$ (decl ^. funcContext)
+        | decl <- f : _funcOverload, isNothing (decl ^. funcContents)
+        , (_, it) <- (decl ^. funcArgs) ++ (decl ^. funcVals)
+        , name <- unknownTypes (indexedTypeType it)
+        ]
+      unknownTypes (SVMType.Array t _) = unknownTypes t
+      unknownTypes (SVMType.Mapping _ k v _ _) = unknownTypes k ++ unknownTypes v
+      unknownTypes (SVMType.UnknownLabel name) = [name | not (inScope name)]
+      unknownTypes _ = []
+      declares owner n = M.member n (_structs owner) || M.member n (_enums owner) || M.member n (_userDefined owner)
+      inScope name = case T.splitOn "." name of
+        [n] -> declares c n || M.member n (_flStructs cc) || M.member n (_flEnums cc) || M.member n (_contracts cc)
+        [owner, n] -> maybe False (\target -> declares target n) (M.lookup owner (_contracts cc))
+        _ -> False
    in unlessBottom check $ \t' -> case f ^. funcContents of
         Nothing -> t'
         Just stmts ->

@@ -6,6 +6,7 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE MultiWayIf #-}
+{-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE TupleSections #-}
 {-# LANGUAGE TypeOperators #-}
@@ -44,7 +45,7 @@ import Control.Applicative ((<|>))
 import Control.DeepSeq (force)
 import Control.Exception hiding (TypeError)
 import Control.Lens hiding (Context, assign, bimap, from, to)
-import Control.Monad (filterM, foldM)
+import Control.Monad (filterM, foldM, when)
 import qualified Control.Monad.Change.Alter as A
 import Control.Monad.IO.Class
 import Control.Monad.Trans.Class
@@ -173,17 +174,32 @@ data ParseOptions = ParseOptions
     parseCheckImportTargets :: Bool,
     -- | Refuse source that assigns or compares two variables of different
     -- types. It applies to source being created: see 'forStoredCode'.
-    parseVariablesKeepTypes :: Bool
+    parseVariablesKeepTypes :: Bool,
+    parseUpquarkBlock :: Maybe Integer
   }
   deriving (Eq, Show)
 
 defaultParseOptions :: ParseOptions
-defaultParseOptions = ParseOptions {parseLegacyOperatorPrecedence = False, parseCheckImportTargets = True, parseVariablesKeepTypes = True}
+defaultParseOptions = ParseOptions {parseLegacyOperatorPrecedence = False, parseCheckImportTargets = True, parseVariablesKeepTypes = True, parseUpquarkBlock = Nothing}
 
 -- | The options for code a chain already holds. It was accepted by the rules
 -- of its time and stays loadable, so the checks added since are left out.
 forStoredCode :: ParseOptions -> ParseOptions
 forStoredCode opts = opts {parseVariablesKeepTypes = False}
+
+-- These two Upquark deployments omitted the qualifier in IVaultPortal.
+-- Keep the original bytes for hashing and storage.
+portalVaultDeployments :: [(Keccak256, Integer)]
+portalVaultDeployments =
+  [ (keccak256FromHex "1c6a2f6dbfc1b42e013fcd0e07c97b7013d5e5f78180df608ef3e29b90564640", 850721)
+  , (keccak256FromHex "f0050edf8f7643f99ecc7e59408cee731e5df067a0e0230c3ded078ab47fda29", 951941)
+  ]
+
+qualifyPortalIntent :: Map T.Text T.Text -> Map T.Text T.Text
+qualifyPortalIntent = M.adjust (qualify "fill" . qualify "fillWithAction") T.empty
+  where
+    qualify name = T.replace ("function " <> name <> "(Intent intent, address payoutTo")
+                             ("function " <> name <> "(PortalIntent.Intent intent, address payoutTo")
 
 parserStateFor :: ParseOptions -> ParserState
 parserStateFor opts = withLegacyOperatorPrecedence (parseLegacyOperatorPrecedence opts) initialParserState
@@ -353,7 +369,11 @@ codeCollectionFromSourceWith opts isRunningTests typeCheck initCode = do
         [(t, src)] | T.null t -> encodeUtf8 src -- for backwards compatibility
         _ -> BL.toStrict $ Aeson.encode initList
       hsh = hash canonicalInitCode
-  mcc <- codeCacheLookup opts hsh
+      deployment = lookup hsh portalVaultDeployments
+      historical = deployment /= Nothing && deployment == parseUpquarkBlock opts
+      -- A later deployment must not reuse or replace the stored contract's types.
+      cacheable = deployment == Nothing || historical
+  mcc <- if cacheable then codeCacheLookup opts hsh else pure Nothing
   case mcc of
     Just cc -> do
       recordCacheEvent CacheHit
@@ -364,15 +384,16 @@ codeCollectionFromSourceWith opts isRunningTests typeCheck initCode = do
     Nothing -> do
       recordCacheEvent StorageWrite
       hsh' <- addCode canonicalInitCode
-      ecc <- compileSourceWith opts isRunningTests typeCheck initMap
+      ecc <- compileSourceWith opts isRunningTests typeCheck (if historical then qualifyPortalIntent initMap else initMap)
       let cc = case ecc of
             Right a -> a
             Left (PEx p) -> throw (ParseError "codeCollectionFromSource" (show p))
             Left (IEx p) -> throw (TypeError "codeCollectionFromSource" $ show p)
             Left (SVMEx (s, _)) -> throw s
             Left (TCEx xs) -> throw (TypeError "Typechecker" $ T.unpack (typeErrorToAnnotation xs))
-      codeCacheInsert opts hsh cc
-      codeCacheInsert (forStoredCode opts) hsh cc
+      when cacheable $ do
+        codeCacheInsert opts hsh cc
+        codeCacheInsert (forStoredCode opts) hsh cc
       return $ assert (hsh == hsh') (hsh, cc)
 
 -- | The addresses a submitted source imports that hold no SolidVM code.
@@ -448,7 +469,8 @@ codeCollectionFromHashNoCacheWith created isRunningTests mergeFuncs typeCheck hs
       let initMap = case Aeson.decode $ BL.fromStrict initCode of
             Just l -> M.fromList l
             Nothing -> M.singleton T.empty (decodeUtf8 initCode)
-      ecc <- (if mergeFuncs then compileSourceWith else compileSource'With) opts isRunningTests typeCheck initMap
+          source = if hsh `elem` map fst portalVaultDeployments then qualifyPortalIntent initMap else initMap
+      ecc <- (if mergeFuncs then compileSourceWith else compileSource'With) opts isRunningTests typeCheck source
       case ecc of
         Right a -> pure a
         Left (PEx p) -> throw (ParseError "codeCollectionFromHash" (show p))
