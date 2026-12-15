@@ -13,6 +13,7 @@ import Control.Lens
 import Control.Monad (forM_)
 import Control.Monad.Composable.Base (runEff)
 import Control.Monad.IO.Class (liftIO)
+import Data.List (isInfixOf)
 import Data.Maybe (isJust)
 import qualified Data.Text as T
 import SolidVM.Model.Value (Value (SIntegral))
@@ -38,6 +39,7 @@ probe = T.unlines
   , "}"
   , "contract Lib { struct T { uint a; } struct O { T inner; } }"
   , "contract Ctor { uint[] arr; uint public result; constructor(uint[] memory p) { arr.push(1); p = arr; arr[0] = 5; result = p[0]; } }"
+  , "contract Keyed { mapping(bytes32 => uint) public counts; mapping(Keyed => uint) public byContract; function set(bytes32 k, uint v) { counts[k] = v; } }"
   , "contract Probe {"
   , "  enum E { A, B }"
   , "  struct S { uint a; uint b; }"
@@ -110,6 +112,10 @@ probe = T.unlines
   , "  function libraryCopy() returns (uint) { g.a = 1; return Ops.snapshot(g); }"
   , "  function libraryZero() returns (uint) { g.a = 4; Ops.zeroCopy(g, g2); return g.a; }"
   , "  function emptyCopy() returns (uint) { uint[0][1000000] memory c = hollow; return 1; }"
+  , "  function _key() internal returns (bytes32) { uint n = 1; return keccak256(abi.encode(n)); }"
+  , "  function bytes32Getter() returns (uint) { Keyed k = new Keyed(); k.set(_key(), 7); return k.counts(_key()); }"
+  , "  function bytes32GetterUnset() returns (uint) { Keyed k = new Keyed(); return k.counts(_key()) + 3; }"
+  , "  function unindexableGetter() returns (uint) { Keyed k = new Keyed(); k.byContract(k); return 1; }"
   , "}"
   ]
 
@@ -118,7 +124,8 @@ returned result = case erReturnVal result of
   Just (SIntegral n) -> Just n
   _ -> Nothing
 
-data Outcome = Returns Integer | Fails
+-- 'FailsWith' names text the exception shows.
+data Outcome = Returns Integer | Fails | FailsWith String
 
 -- What each probe returns after activation, and before it.
 cases :: [(String, T.Text, Integer, Integer)]
@@ -171,12 +178,15 @@ cases =
   , ("a storage struct copied into memory in a library function", "libraryCopy", 1, 5)
   , ("a zero copied between storage structs in a library function", "libraryZero", 0, 4)
   , ("an enum field another contract declares copied into memory", "qualifiedEnum", 7, 8)
+  , ("a bytes32-keyed public getter called from another contract reads its entry", "bytes32Getter", 7, 0)
+  , ("a bytes32-keyed public getter reads an unset entry as zero", "bytes32GetterUnset", 3, 3)
   ]
 
 -- A probe that fails on one side of activation.
 failures :: [(String, T.Text, Outcome, Outcome)]
 failures =
   [ ("copying storage into memory pays gas for every member", "emptyCopy", Fails, Returns 1)
+  , ("a public getter given a key that cannot index", "unindexableGetter", FailsWith "invalid index", Returns 1)
   ]
 
 spec :: Spec
@@ -208,3 +218,4 @@ spec = describe "storage-copy activation" $ do
               erException result `shouldBe` Nothing
               returned result `shouldBe` Just n
             Fails -> erException result `shouldSatisfy` isJust
+            FailsWith text -> fmap show (erException result) `shouldSatisfy` maybe False (text `isInfixOf`)
