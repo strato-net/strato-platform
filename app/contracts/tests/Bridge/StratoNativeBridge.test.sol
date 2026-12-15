@@ -578,6 +578,97 @@ contract Describe_StratoNativeBridge {
         require(depositReverted, "Disabled token deposits should revert");
     }
 
+    function it_refuses_a_second_initialize_on_the_bridge_and_the_vault() {
+        bool reverted = false;
+        try adminRegistry.castVoteOnIssue(
+            address(nativeBridge),
+            "initialize",
+            address(tokenFactory),
+            address(custodyVault),
+            address(relayer),
+            address(this)
+        ) {
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "The bridge must not initialize twice");
+
+        reverted = false;
+        try adminRegistry.castVoteOnIssue(address(custodyVault), "initialize", address(nativeBridge), address(this)) {
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "The custody vault must not initialize twice");
+    }
+
+    function it_refuses_to_map_one_representation_to_two_tokens() {
+        address otherToken = address(0xabc1);
+        bool reverted = false;
+        try adminRegistry.castVoteOnIssue(
+            address(nativeBridge),
+            "setAsset",
+            true,
+            externalChainId,
+            externalBridge,
+            representationToken,
+            "Wrapped Native STRATO",
+            "wNST",
+            500e18,
+            100e18,
+            otherToken
+        ) {
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "A mapped representation must not be given to another token");
+        require(
+            nativeBridge.stratoTokenByRepresentation(representationToken, externalChainId) == nativeTokenAddress,
+            "The reverse mapping must be unchanged"
+        );
+
+        address newRepresentation = address(0xabc2);
+        adminRegistry.castVoteOnIssue(
+            address(nativeBridge),
+            "setAsset",
+            true,
+            externalChainId,
+            externalBridge,
+            newRepresentation,
+            "Wrapped Native STRATO",
+            "wNST",
+            500e18,
+            100e18,
+            nativeTokenAddress
+        );
+        require(
+            nativeBridge.stratoTokenByRepresentation(representationToken, externalChainId) == address(0),
+            "The replaced representation must be unmapped"
+        );
+        require(
+            nativeBridge.stratoTokenByRepresentation(newRepresentation, externalChainId) == nativeTokenAddress,
+            "The new representation must be mapped"
+        );
+    }
+
+    function it_refuses_an_early_abort_from_a_revoked_operator() {
+        user1.do(nativeTokenAddress, "approve", custodyVaultAddress, 20e18);
+        uint256 withdrawalId = user1.do(
+            nativeBridgeAddress,
+            "requestWithdrawal",
+            externalChainId,
+            externalRecipient,
+            nativeTokenAddress,
+            20e18
+        );
+        adminRegistry.castVoteOnIssue(address(adminRegistry), "revokeAllWhitelists", address(relayer));
+        bool reverted = false;
+        try relayer.do(nativeBridgeAddress, "abortWithdrawal", withdrawalId) {
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "A revoked operator must not abort a withdrawal");
+    }
+
     function it_rejects_a_withdrawal_below_the_asset_minimum() {
         bool reverted = false;
         try adminRegistry.castVoteOnIssue(address(nativeBridge), "setMinPerWithdrawal", nativeTokenAddress, externalChainId, 500e18 + 1) {

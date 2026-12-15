@@ -47,6 +47,7 @@ contract record StratoNativeCustodyVault is Ownable {
         address _bridge,
         address _guardian
     ) external onlyOwner {
+        require(guardian == address(0), "SNCV: already initialized");
         require(_guardian != address(0), "SNCV: zero guardian");
         _setGuardian(_guardian);
         _setBridge(_bridge);

@@ -352,6 +352,7 @@ contract record StratoNativeBridge is Ownable {
         address _bridgeOperator,
         address _guardian
     ) external onlyOwner {
+        require(bridgeOperator == address(0), "SNB: already initialized");
         WITHDRAWAL_ABORT_DELAY = 172800;
         INSTANT_WITHDRAWAL_DELAY_SECONDS = 900;
         require(_bridgeOperator != address(0), "SNB: zero operator");
@@ -604,6 +605,12 @@ contract record StratoNativeBridge is Ownable {
             maxPerWithdrawal == 0 || maxPerWithdrawal >= minPerWithdrawal[stratoToken][externalChainId],
             "SNB: cap below minimum"
         );
+        address mappedToken = stratoTokenByRepresentation[representationToken][externalChainId];
+        require(mappedToken == address(0) || mappedToken == stratoToken, "SNB: representation already mapped");
+        address previousRepresentation = assets[stratoToken][externalChainId].representationToken;
+        if (previousRepresentation != address(0) && previousRepresentation != representationToken) {
+            delete stratoTokenByRepresentation[previousRepresentation][externalChainId];
+        }
 
         assets[stratoToken][externalChainId] = NativeAssetConfig(
             enabled,
@@ -931,8 +938,13 @@ contract record StratoNativeBridge is Ownable {
         NativeWithdrawalInfo w = withdrawals[id];
         uint256 currentTimestamp = block.timestamp;
 
-        AdminRegistry admin = AdminRegistry(owner());
-        if (admin.whitelist(address(this), "abortWithdrawal", msg.sender)) {
+        bool isAuthorizedAbort = false;
+        try {
+            isAuthorizedAbort = AdminRegistry(owner()).isWhitelisted(address(this), "abortWithdrawal", msg.sender);
+        } catch {
+            isAuthorizedAbort = false;
+        }
+        if (isAuthorizedAbort) {
             require(
                 w.bridgeStatus == NativeBridgeStatus.INITIATED,
                 "SNB: not abortable"
