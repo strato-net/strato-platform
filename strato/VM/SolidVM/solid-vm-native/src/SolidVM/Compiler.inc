@@ -1308,6 +1308,16 @@ referenceLocal :: Ty t -> Bool
 referenceLocal TAlias{} = True
 referenceLocal t = storagePointer t
 
+compileStorageIndex :: Scope ls r -> Ty t -> Expression -> C (Code (Env ls -> SM t))
+compileStorageIndex sc t ix
+  | cStorageCopies (sC sc) = compileAs sc t ix
+  | otherwise = do
+      CE u value <- compileE sc ix
+      coerceExpression t u $ case scalarCopy False sc u ix of
+        Just copy -> CAPTURE2 copy value $ \compiled_copy compiled_value ->
+          EMIT_BEGIN (\env -> storageIndexValue (compiled_copy env) (compiled_value env)) EMIT_END
+        Nothing -> value
+
 compileStorage :: Scope ls r -> Expression -> C (SType, Code (Env ls -> SM StoragePath))
 compileStorage sc expression = do
   (st, action) <- compileStorage' sc expression
@@ -1343,14 +1353,14 @@ compileStorage' sc = \case
     (st, pp) <- compileStorage sc p
     case st of
       SMap (SomeTy k) v -> do
-        kf <- compileAs sc k ix
+        kf <- compileStorageIndex sc k ix
         pure (v, (CAPTURE2 pp kf $ \compiled_0 compiled_1 -> EMIT_BEGIN (\env_2 -> do {_ <- compiled_0 env_2;
           ps_3 <- compiled_0 env_2;
           key_4 <- compiled_1 env_2;
           pure (snocP ps_3 (encodeKey k key_4))})
           EMIT_END))
       SArray _ el -> do
-        kf <- compileAs sc TInt ix
+        kf <- compileStorageIndex sc TInt ix
         pure (el, (CAPTURE2 pp kf $ \compiled_0 compiled_1 -> EMIT_BEGIN (\env_2 -> do {_ <- compiled_0 env_2;
           ps_3 <- compiled_0 env_2;
           i_4 <- compiled_1 env_2;

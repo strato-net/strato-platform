@@ -658,6 +658,11 @@ readScalarCopy t path = do
       pure $ if forked then Right (defaultOf t) else Left path
     _ -> either diverge (pure . Right) (fromBasic t value)
 
+storageIndexValue :: SM (Either StoragePath t) -> SM t -> SM t
+storageIndexValue copy value = SM.rejectUnsetIndex >>= \case
+  True -> copy >>= either (U.throwIO . SM.invalidUnsetIndex) pure
+  False -> value
+
 readSlot :: Ty t -> StoragePath -> SM t
 readSlot t p = do
   v <- readBasic p

@@ -1172,18 +1172,15 @@ expToPath x@(CC.IndexAccess _ parent mIndex) = do
       _ -> expToPath parent
 
   idx <- getVar =<< maybe (throw (TypeError "empty index is only valid at type level" $ unparseExpression x)) expToVar mIndex
-  currentBlockNum <- BlockHeader.number . Env.blockHeader <$> getEnv
-  -- Helium network ID = 114784819836269
-  -- Blocks before 25000 on helium have TXs that relied on the buggy behavior, so preserve it there
-  let isHeliumPreFork = Conf.networkID (networkConfig ethConf) == 114784819836269 && currentBlockNum < 25000
+  isHeliumPreFork <- rejectUnsetIndex
   pure . MS.snoc parPath $ case idx of
     SAddress a _ -> MS.Index . BC.pack $ show a
     SIntegral i -> MS.Index . BC.pack $ show i
     SBool b -> MS.Index $ bool "false" "true" b
     SString s -> MS.Index . DT.encodeUtf8 $ T.pack s
     SBytes bs -> MS.Index bs  -- bytes32 keys in mappings
-    SReference _
-      | isHeliumPreFork -> throw (TypeError "invalid index" $ T.unpack (renderValueShallow idx))  -- Preserve old buggy behavior for pre-fork blocks
+    SReference path
+      | isHeliumPreFork -> throw (invalidUnsetIndex path)  -- Preserve old buggy behavior for pre-fork blocks
       | otherwise -> MS.Index . BC.pack $ "0"  -- Uninitialized storage defaults to 0
     _ -> throw (TypeError "invalid index" $ T.unpack (renderValueShallow idx))
 expToPath (CC.MemberAccess _ parent field) = do

@@ -26,6 +26,8 @@ module Blockchain.SolidVM.SM
     rlpForkValues,
     memoryReferenceForkActive,
     storageCopyForkActive,
+    rejectUnsetIndex,
+    invalidUnsetIndex,
     recursiveDeleteForkActive,
     CallInfo (..),
     SState (..),
@@ -102,7 +104,7 @@ import Blockchain.EthConf (ethConf)
 import qualified Blockchain.EthConf.Model as Conf
 import qualified Blockchain.SolidVM.Environment as Env
 import Blockchain.SolidVM.CodeCollectionDB
-import Blockchain.Forks (isOperatorPrecedenceForkActive, isConstructorPublicationForkActive, isRlpEncodeForkActive, isCaughtFailureForkActive, isArgReferenceForkActive, isCodelessImportForkActive, isMemoryReferenceForkActive, isStorageCopyForkActive, isRecursiveDeleteForkActive, isVariableTypeForkActive, isTypedHashesForkActive, upquarkNetworkID)
+import Blockchain.Forks (isOperatorPrecedenceForkActive, isConstructorPublicationForkActive, isRlpEncodeForkActive, isCaughtFailureForkActive, isArgReferenceForkActive, isCodelessImportForkActive, isMemoryReferenceForkActive, isStorageCopyForkActive, isRecursiveDeleteForkActive, isVariableTypeForkActive, isTypedHashesForkActive, heliumNetworkID, upquarkNetworkID)
 import Blockchain.SolidVM.Exception
 import Blockchain.Data.VmTrace
 import Blockchain.SolidVM.GasInfo
@@ -1298,6 +1300,16 @@ rlpForkValues vs = do
 memoryReferenceForkActive :: (Functor m, Mod.Accessible Env.Environment m) => m Bool
 memoryReferenceForkActive =
   isMemoryReferenceForkActive . blockHeaderBlockNumber . Env.blockHeader <$> Mod.access (Mod.Proxy @Env.Environment)
+
+-- Blocks before 25000 on helium have TXs that relied on the buggy behavior, so preserve it there
+rejectUnsetIndex :: MonadSM m => m Bool
+rejectUnsetIndex
+  | Conf.networkID (Conf.networkConfig ethConf) == heliumNetworkID =
+      (< 25000) . blockHeaderBlockNumber . Env.blockHeader <$> getEnv
+  | otherwise = pure False
+
+invalidUnsetIndex :: MS.StoragePath -> SolidException
+invalidUnsetIndex path = TypeError "invalid index" $ T.unpack (renderValueShallow (SReference path))
 
 -- | Whether data is copied by Solidity's rules at the block being executed.
 -- See 'isStorageCopyForkActive'.
