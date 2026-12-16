@@ -2014,20 +2014,13 @@ compileDynArg _ (S.ArrayExpression _ []) = pure $ CE TWireArray (functionAfter 1
 compileDynArg sc x = compileE sc x
 
 compileDynArgs :: Scope ls r -> [Expression] -> C (Code (Env ls -> SM [Dyn]))
-compileDynArgs sc [x] = do
-  CE t f <- compileDynArg sc x
-  pure $ case t of
-    TVariadic -> f
-    TRaw -> (CAPTURE f $ \compiled_0 ->
-      EMIT_BEGIN (\env_1 -> compiled_0 env_1 >>= (\values_2 -> pure $ (case values_2 of
-      {[Dyn (TVariadic)
-      remaining_3] -> remaining_3;
-      _ -> [Dyn TRaw values_2]})))
-      EMIT_END)
-    _ -> (CAPTURE f $ \compiled_0 -> EMIT_BEGIN (\env_1 -> ((: []) . Dyn t) <$> compiled_0 env_1)
-      EMIT_END)
 compileDynArgs sc xs = do
-  fs <- forM xs $ \x -> do CE t f <- compileDynArg sc x; pure (functionMap (primitiveCode (DynPrimitive t)) f)
+  fs <- forM xs $ \x -> do
+    CE t f <- compileDynArg sc x
+    pure $ case t of
+      -- A variadic index returns one value. Keep multiple results together.
+      TRaw -> functionMap (EMIT_BEGIN (\case {[value] -> value; values -> Dyn TRaw values}) EMIT_END) f
+      _ -> functionMap (primitiveCode (DynPrimitive t)) f
   pure $ combineDynArgs fs
 
 -- | Arguments of keccak256 and derive, evaluated as by 'compileDynArgs' except
