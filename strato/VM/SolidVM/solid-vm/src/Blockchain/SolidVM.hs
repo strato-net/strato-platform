@@ -887,7 +887,7 @@ runStatement s@(CC.SimpleStatement (CC.VariableDefinition entries maybeExpressio
         forked <- storageCopyForkActive
         -- A storage variable declared without a value names no place yet.
         if forked && maybeLoc == Just CC.Storage
-          then pure SNULL
+          then pure SUnboundStorage
           else createDefaultValueWith (decrementGas 1) cc ctract singleType
       Just e -> do
         source <- expToVar e

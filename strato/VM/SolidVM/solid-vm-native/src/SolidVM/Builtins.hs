@@ -123,8 +123,8 @@ keccakRLP ds = Runtime.hashInput (flatten ds) >>= Metered.keccak256RLP . either 
 ecPoint :: (Natural, Natural) -> HL '[Natural, Natural]
 ecPoint (x, y) = x :* y :* HNil
 
-ecPairing :: Seq Natural -> SM Bool
-ecPairing = Crypto.ecPairing . map toInteger . toList
+ecPairing :: Seq (Cell Natural) -> SM Bool
+ecPairing xs = Crypto.ecPairing . map toInteger =<< traverse (readCell TUInt) (toList xs)
 
 addmodValue, mulmodValue :: Integer -> Integer -> Integer -> SM Integer
 addmodValue = Metered.addmod
@@ -241,7 +241,7 @@ abiEncoder packed t = case t of
   TArr element ->
     let encodeElement = abiEncoder packed element
     in encodeElement `seq` \values -> do
-      fields <- traverse encodeElement $ toList values
+      fields <- traverse (\cell -> readCell element cell >>= encodeElement) $ toList values
       let encoded = if packed then ABI.abiEncodePacked (map snd fields) else ABI.abiEncode fields
       pure (not packed, if packed then encoded else ABI.encodeDynamicArray (length fields) encoded)
   TRaw -> unknown t
@@ -279,4 +279,4 @@ arguments _ FNil = const $ pure []
 arguments convert (FCons _ t fields) =
   let first = convert t
       remaining = arguments convert fields
-  in first `seq` remaining `seq` \(value :* values) -> (:) <$> first value <*> remaining values
+  in first `seq` remaining `seq` \(HCons cell values) -> (:) <$> (readCell t cell >>= first) <*> remaining values

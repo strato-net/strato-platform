@@ -146,6 +146,8 @@ setMemory t var val = do
   liftIO . writeIORef var =<< case (held, val) of
     (SReference _, SReference _) -> pure val
     -- A storage variable declared without a value is given its place.
+    (SUnboundStorage, SReference _) -> pure val
+    (SUnboundStorage, _) -> throw (TypeError "a storage reference can only be given another place in storage" $ T.unpack (renderValueShallow val))
     (SNULL, SReference _) | names -> pure val
     (SReference _, _) | names -> throw (TypeError "a storage reference can only be given another place in storage" $ T.unpack (renderValueShallow val))
     (_, SReference _) | forked, t /= undeterminedType -> toMemory t val
@@ -414,6 +416,7 @@ toMemory t = \case
 -- is being put into, when that is known.
 inMemory :: MonadSM m => Maybe SVMType.Type -> Value -> m Value
 inMemory into value = case value of
+  SUnboundStorage -> throw (Require (Just "unbound storage reference"))
   SReference path -> storageCopyForkActive >>= \case
     False -> pure value
     True -> (<|> mfilter (/= undeterminedType) into) <$> storageValueType path >>= maybe (pure value) (`toMemory` value)

@@ -32,11 +32,12 @@ stypeTy :: SType -> C SomeTy
 stypeTy = \case
   SScalar t -> pure t
   SMap{} -> typeErr "a mapping has no value type"
-  SArray e -> do SomeTy t <- stypeTy e; pure (SomeTy (TArr t))
+  SArray size e -> do SomeTy t <- stypeTy e; pure (SomeTy (TArray size t))
   SStruct n fs -> do SomeFields flds <- fieldsOf fs; pure (SomeTy (TStruct n flds))
   where
     fieldsOf :: [(T.Text, SType)] -> C SomeFields
     fieldsOf [] = pure (SomeFields FNil)
+    fieldsOf ((_, SMap{}) : rest) = fieldsOf rest
     fieldsOf ((n, st) : rest) = do SomeTy t <- stypeTy st; SomeFields fs <- fieldsOf rest; pure (SomeFields (FCons n t fs))
 
 data SomeFields = forall ts. SomeFields (Fields ts)
@@ -47,12 +48,17 @@ data SomeSig = forall args r. SomeSig (Sig args r)
 
 data SomeFunction = forall args r. SomeFunction (Sig args r) (Code (Fn args r))
 
-data FunEntry = FunEntry (C SomeSig) (C Fun)
+data FunEntry = FunEntry
+  { entrySignature :: C SomeSig
+  , entryFunction :: C Fun
+  , referenceEntry :: Maybe FunEntry
+  }
 
 data CCtx = CCtx
   { cName :: T.Text
   , cVariablesKeepTypes :: Bool
   , cTypedHashes :: Bool
+  , cStorageCopies :: Bool
   , cCC :: CodeCollection
   , cContract :: Contract
   , cStorage :: M.Map T.Text SType
@@ -106,14 +112,14 @@ resolveTy c = \case
   Ty.Bool -> pure (SomeTy TBool)
   Ty.Address{} -> pure (SomeTy TAddr)
   Ty.String{} -> pure (SomeTy TStr)
-  Ty.Bytes{} -> pure (SomeTy TBytes)
+  Ty.Bytes _ size -> pure (SomeTy (TByteString (fromIntegral <$> size)))
   Ty.Variadic -> pure (SomeTy TRaw)
   Ty.Enum{Ty.typedef = n} -> enumTy c n
   Ty.Contract{Ty.typedef = n} -> pure (SomeTy (TContract n))
   Ty.UserDefined _ actual -> resolveTy c actual
   Ty.UnknownLabel n -> resolveName c n
   Ty.Struct{Ty.typedef = n} -> stypeTy =<< storageTy c (Ty.UnknownLabel n)
-  Ty.Array{Ty.entry = e} -> do SomeTy t <- resolveTy c e; pure (SomeTy (TArr t))
+  Ty.Array e size -> do SomeTy t <- resolveTy c e; pure (SomeTy (TArray (fromIntegral <$> size) t))
   Ty.Mapping{} -> typeErr "mapping used as a value type"
   Ty.Decimal -> pure (SomeTy TDecimal)
   Ty.Error{} -> unsupported "error type as value"
@@ -133,9 +139,10 @@ lookupStruct :: CCtx -> T.Text -> Maybe (CCtx, T.Text, [(T.Text, FieldType, SA.S
 lookupStruct c n = case T.splitOn "." n of
   [lib, name] -> do
     owner <- M.lookup lib (cCC c ^. contracts)
-    guard (owner ^. contractType == LibraryType)
     fields <- M.lookup name (owner ^. structs)
-    pure (resolve owner name fields)
+    pure $ if owner ^. contractType == LibraryType
+      then resolve owner name fields
+      else (inContract c owner, n, fields)
   _ | Just fields <- M.lookup n (cContract c ^. structs) -> Just (resolve (cContract c) n fields)
     | otherwise -> (c, n,) <$> M.lookup n (cCC c ^. flStructs)
   where
@@ -160,7 +167,7 @@ enumTy c n = maybe (unknown ("enum " <> n)) (pure . SomeTy . TEnum n) (lookupEnu
 storageTy :: CCtx -> Ty.Type -> C SType
 storageTy c = \case
   Ty.Mapping{Ty.key = k, Ty.value = v} -> SMap <$> resolveTy c k <*> storageTy c v
-  Ty.Array{Ty.entry = e} -> SArray <$> storageTy c e
+  Ty.Array e size -> SArray (fromIntegral <$> size) <$> storageTy c e
   Ty.Struct{Ty.typedef = n} -> structTy n
   Ty.UnknownLabel n | Just _ <- lookupStruct c n -> structTy n
   t -> SScalar <$> resolveTy c t
@@ -182,13 +189,18 @@ compileAs sc t e = typedCode (scopeTypes sc) t <$> compileAsBody sc t e
 
 compileAsBody :: Scope ls r -> Ty t -> Expression -> C (Code (Env ls -> SM t))
 compileAsBody sc t e = atLine (S.extractExpression e) $ case (t, e) of
+  (TAlias u SScalar{}, _) -> case scalarCopy False sc u e of
+    Just copy -> pure copy
+    Nothing -> functionMap (EMIT_BEGIN Right EMIT_END) <$> compileAs sc u e
   -- a tuple/struct literal is typed by its context
   (TTuple fs, S.TupleExpression _ xs) | all isJust xs -> do k <- compileFields sc fs (catMaybes xs); pure (functionAfter 1 k)
   (TStruct _ fs, S.TupleExpression _ xs) | all isJust xs -> do k <- compileFields sc fs (catMaybes xs); pure (functionAfter 1 k)
-  (TArr et, S.ArrayExpression _ xs) -> do
-    fs <- mapM (compileAs sc et) xs
-    pure (functionAfter 1 (functionMap (primitiveCode FromListPrimitive) (functionTraverse fs)))
+  (TArr et, S.ArrayExpression _ xs) ->
+    functionAfter 1 <$> compileArray sc et xs
   -- storage pointer: the expression must be a storage location of the same layout
+  (TAlias _ st, _) | aggregateLayout st, Right _ <- compileStorage sc e ->
+    functionMap (EMIT_BEGIN Left EMIT_END) <$> compileAs sc (TRef st) e
+  (TMaybe refTy@TRef{}, _) -> functionMap (EMIT_BEGIN Just EMIT_END) <$> compileAs sc refTy e
   (TRef st, _) -> do
     (st', pathOf) <- compileStorage sc e
     when (showST st /= showST st') $ typeErr ("storage pointer layout mismatch: " <> showST st <> " vs " <> showST st')
@@ -219,6 +231,7 @@ coerceExpression t t' f = case (t, t') of
 -- A scalar copied from storage used to retain the slot only when it was unset.
 -- Carry that choice through locals and struct constructors until a value is needed.
 scalarCopy :: Bool -> Scope ls r -> Ty t -> Expression -> Maybe (Code (Env ls -> SM (Either StoragePath t)))
+scalarCopy _ sc _ _ | cStorageCopies (sC sc) = Nothing
 scalarCopy intoLocal sc TUInt (S.InlineBoundsCheck _ lo hi x) = do
   copy <- scalarCopy intoLocal sc TUInt x
   pure $ functionAfter 1 $ functionUnary
@@ -230,12 +243,23 @@ scalarCopy intoLocal sc t (S.Variable _ n)
        in Just $ if intoLocal
             then functionUnary (EMIT_BEGIN (either (readScalarCopy t) (pure . Right)) EMIT_END) held
             else held
+scalarCopy _ _ _ S.FunctionCall{} = Nothing
 scalarCopy _ sc t e
   | S.InlineBoundsCheck{} <- e = Nothing
   | Right _ <- compileAliasLV sc e = Nothing
   | Right (SScalar (SomeTy u), path) <- compileStorage sc e
   , Just Refl <- tyEq t u = Just (functionUnary (EMIT_BEGIN (readScalarCopy t) EMIT_END) path)
   | otherwise = Nothing
+
+compileArray :: Scope ls r -> Ty t -> [Expression] -> C (Code (Env ls -> SM (Seq.Seq (Cell t))))
+compileArray sc t expressions = do
+  items <- forM expressions $ \e -> case compileStorage sc e of
+    Right (SScalar (SomeTy u), path) | Just Refl <- tyEq t u ->
+      pure $ functionUnary (EMIT_BEGIN (arraySlot t) EMIT_END) path
+    _ | Just copy <- scalarCopy False sc t e ->
+      pure $ functionMap (EMIT_BEGIN (either (storedCell t) plainCell) EMIT_END) copy
+    _ -> functionMap (EMIT_BEGIN plainCell EMIT_END) <$> compileAs sc t e
+  pure (functionMap (primitiveCode FromListPrimitive) (functionTraverse items))
 
 compileFields :: Scope ls r -> Fields ts -> [Expression] -> C (Code (Env ls -> SM (HL ts)))
 compileFields sc fs expressions = typedCode (scopeTypes sc) (TTuple fs) <$> compileFieldsBody sc fs expressions
@@ -361,9 +385,8 @@ compileExpressionBody sc chargeDestination e = case e of
   S.TupleExpression{} -> typeErr "tuple with holes used as a value"
   S.ArrayExpression _ [] -> typeErr "empty array literal needs a typed context"
   S.ArrayExpression _ (x : xs) -> do
-    CE et f <- compileE sc x
-    fs <- mapM (compileAs sc et) xs
-    pure $ CE (TArr et) (functionMap (primitiveCode FromListPrimitive) (functionTraverse (f : fs)))
+    CE et _ <- compileE sc x
+    CE (TArr et) <$> compileArray sc et (x : xs)
   S.ObjectLiteral{} -> typeErr "object literal needs a typed context"
   S.FunctionCall _ (S.NewExpression _ Ty.Bytes{} Nothing) [n] -> do
     lf <- compileAs sc TInt n
@@ -376,7 +399,7 @@ compileExpressionBody sc chargeDestination e = case e of
       TArr et -> do
         lf <- compileAs sc TInt n
         pure $ CE t (CAPTURE lf $ \compiled_0 ->
-          EMIT_BEGIN (\env_1 -> do {k_2 <- compiled_0 env_1; Operations.allocate k_2; pure (Seq.replicate (fromIntegral k_2) (defaultOf et))})
+          EMIT_BEGIN (\env_1 -> do {k_2 <- compiled_0 env_1; Operations.allocate k_2; pure (Seq.replicate (fromIntegral k_2) (plainCell (defaultOf et)))})
           EMIT_END)
       _ -> err Internal "array new"
   S.NewExpression _ ty mLen -> do
@@ -387,7 +410,7 @@ compileExpressionBody sc chargeDestination e = case e of
                               (constantFunction (pureAction (EMIT_BEGIN (0)
                               EMIT_END)))))) (compileAs sc TInt) mLen
         pure $ CE t (CAPTURE lf $ \compiled_0 ->
-          EMIT_BEGIN (\env_1 -> do {n_2 <- compiled_0 env_1; Operations.allocate n_2; pure (Seq.replicate (fromIntegral n_2) (defaultOf et))})
+          EMIT_BEGIN (\env_1 -> do {n_2 <- compiled_0 env_1; Operations.allocate n_2; pure (Seq.replicate (fromIntegral n_2) (plainCell (defaultOf et)))})
           EMIT_END)
       TContract _ -> unsupported "contract creation (new)"
       _ -> typeErr ("new " <> showTy t)
@@ -417,8 +440,7 @@ compileExpressionBody sc chargeDestination e = case e of
                                         EMIT_END))))
   S.Variable _ n -> case lookupVar sc n of
     Just CatchVar{} -> do LV t g _ <- compileLV sc e; pure (CE t g)
-    Just (Var _ (TAlias _ _) _) -> do LV t g _ <- compileLV sc e; pure (CE t g)
-    Just (Var _ (TRef _) _) -> do LV t g _ <- compileLV sc e; pure (CE t g)
+    Just (Var _ ty _) | referenceLocal ty -> do LV t g _ <- compileLV sc e; pure (CE t g)
     Just (Var _ t i) -> pure $ CE t (actionFunction (referenceAction i))
     Just (ValueVar _ t _ (Just value)) -> pure $ CE t (constantCode t value)
     Just (ValueVar _ t i _) -> pure $ CE t (valueFunction i)
@@ -490,7 +512,7 @@ compileExpressionBody sc chargeDestination e = case e of
             Nothing -> fromIntegral . Seq.length <$> get)
         EMIT_END)
       _ -> err Internal "alias array length"
-  S.MemberAccess _ x "length" | Right (SArray _, _) <- compileStorage sc x -> do
+  S.MemberAccess _ x "length" | Right (SArray _ _, _) <- compileStorage sc x -> do
     LV t get _ <- compileLV sc e
     Refl <- sameTy TInt t
     pure (CE TInt get)
@@ -534,11 +556,12 @@ compileExpressionBody sc chargeDestination e = case e of
         _ -> do
           integer <- coerceExpression TInt t f
           pure $ CE TInt (CAPTURE integer $ \compiled_0 -> EMIT_BEGIN (fmap complement . compiled_0) EMIT_END)
-    "delete" -> do
-      (_, pathF) <- compileStorage sc x
-      pure $ CE TUnit $ (CAPTURE pathF $ \compiled_0 -> EMIT_BEGIN (\env_1 -> do {path_2 <- compiled_0 env_1;
-        writeBasic path_2 BDefault})
-        EMIT_END)
+    "delete" -> case compileStorage sc x of
+      Right (layout, pathF) -> pure $ CE TUnit $ functionUnary (EMIT_BEGIN (deleteStorage layout) EMIT_END) pathF
+      Left _ -> do
+        LV t _ set <- compileLV sc x
+        pure $ CE TUnit $ CAPTURE set $ \compiled_set ->
+          EMIT_BEGIN (\env -> chargeGas 1 >> deleteLocal t (compiled_set env)) EMIT_END
     _ -> unsupported ("unary " <> T.pack op)
   S.PlusPlus _ x -> incr False x 1
   S.MinusMinus _ x -> incr False x (-1)
@@ -571,7 +594,16 @@ compileExpressionBody sc chargeDestination e = case e of
     -- (a, b) = rhs : assign through each l-value (holes skip)
     compileTupleAssignment sc False lhss r
   S.Binary _ "=" (S.Variable _ n) r
-    | Just (Var _ (TAlias t _) i) <- lookupVar sc n -> do
+    | Just (Var _ alias@(TAlias t SScalar{}) i) <- lookupVar sc n -> do
+        copy <- compileAs sc alias r
+        pure $ CE t $ CAPTURE copy $ \compiled_copy -> EMIT_BEGIN (\env -> do
+          value <- compiled_copy env
+          when chargeDestination $ chargeGas 1
+          Operations.localWrite
+          liftIO $ writeIORef (ref i env) value
+          pure (either (const (defaultOf t)) id value)) EMIT_END
+  S.Binary _ "=" (S.Variable _ n) r
+    | Just (Var _ (TAlias t _) i) <- lookupVar sc n, Left _ <- compileStorage sc r -> do
         valueF <- compileAs sc t r
         pure $ CE t $ (CAPTURE valueF $ \compiled_0 -> EMIT_BEGIN (\env_1 -> do {value_2 <- compiled_0 env_1;
           when chargeDestination $ chargeGas 1;
@@ -580,14 +612,13 @@ compileExpressionBody sc chargeDestination e = case e of
           pure value_2})
           EMIT_END)
   S.Binary _ "=" (S.Variable _ n) r
-    | Just (Var _ (TRef st) i) <- lookupVar sc n -> do
-        (other, pathF) <- compileStorage sc r
-        when (showST st /= showST other) $ typeErr "storage alias type mismatch"
-        pure $ CE TUnit $ (CAPTURE pathF $ \compiled_0 -> EMIT_BEGIN (\env_1 -> do {path_2 <- compiled_0 env_1;
-          when chargeDestination $ chargeGas 1;
-          Operations.localWrite;
-          liftIO $ writeIORef (ref i env_1) path_2})
-          EMIT_END)
+    | Just (Var _ t i) <- lookupVar sc n, canBindStorage t -> do
+        path <- compileAs sc t r
+        pure $ CE TUnit $ CAPTURE path $ \compiled_path -> EMIT_BEGIN (\env -> do
+          value <- compiled_path env
+          when chargeDestination $ chargeGas 1
+          Operations.localWrite
+          liftIO $ writeIORef (ref i env) value) EMIT_END
   S.Binary _ "=" l r -> compileAssignment sc False chargeDestination l r
   S.Binary _ op l r | Just bop <- T.stripSuffix "=" (T.pack op), bop `elem` ["+", "-", "*", "/", "%", "|", "&", "^", "<<", ">>"] -> do
     LV t get set <- compileLV sc l
@@ -887,9 +918,10 @@ inferredType structName sc = expressionType (cCC c) (cContract c) locals
       TContract name -> Ty.Contract name
       TAlias t _ -> sourceType t
       TRef st -> storageType st
+      TMaybe (TRef st) -> storageType st
       _ -> Ty.Variadic
     storageType (SScalar (SomeTy t)) = sourceType t
-    storageType (SArray t) = Ty.Array (storageType t) Nothing
+    storageType (SArray _ t) = Ty.Array (storageType t) Nothing
     storageType (SStruct name _) = Ty.UnknownLabel (structName name)
     storageType (SMap (SomeTy k) v) = Ty.Mapping Nothing (sourceType k) (storageType v) Nothing Nothing
 
@@ -949,12 +981,21 @@ tupleOf (CE t f : rest) = do
 
 compileTupleAssignment :: forall ls r. Scope ls r -> Bool -> [Maybe Expression] -> Expression -> C (CE ls)
 compileTupleAssignment sc destinationFirst lhss rhs = do
-  CE t valueF <- compileE sc rhs
+  CE t valueF <- case rhs of
+    S.TupleExpression _ items | length items == length lhss, all isJust items -> do
+      fields <- zipWithM component lhss (catMaybes items)
+      SomeTuple fs values <- tupleOf fields
+      pure (CE (TTuple fs) (functionAfter 1 values))
+    _ -> compileE sc rhs
   case t of
     TStruct _ fs -> assignment fs valueF
     TTuple fs -> assignment fs valueF
     _ -> typeErr ("destructuring a non-tuple " <> showTy t)
   where
+    component (Just (S.Variable _ name)) e
+      | Just (Var _ t _) <- lookupVar sc name, canBindStorage t, Right _ <- compileStorage sc e = CE t <$> compileAs sc t e
+    component _ e = compileE sc e
+
     assignment :: Fields ts -> (Code (Env ls -> SM (HL ts))) -> C (CE ls)
     assignment fs valueF = do
       prepare <- tupleSetters sc fs lhss
@@ -980,6 +1021,9 @@ tupleSettersBody sc (FCons _ t rest) (mx : xs) = do
     Nothing -> pure ((
                         (constantFunction (pureAction (EMIT_BEGIN ((\_ -> pure ()))
                         EMIT_END)))))
+    Just (S.Variable _ name) | canBindStorage t, Just (Var _ target i) <- lookupVar sc name -> do
+      Refl <- sameTy t target
+      pure (EMIT_BEGIN (\env -> chargeGas 1 >> pure (\path -> Operations.localWrite >> liftIO (writeIORef (ref i env) path))) EMIT_END)
     Just x -> do
       Destination lt location <- compileDestination sc True x
       case (lt, t) of
@@ -993,7 +1037,7 @@ tupleSettersBody sc (FCons _ t rest) (mx : xs) = do
   pure $ (CAPTURE2 prepare remaining $ \compiled_0 compiled_1 -> EMIT_BEGIN (\env_2 -> do {set_3 <- compiled_0 env_2;
     next_4 <- compiled_1 env_2;
     pure (\hl_5 -> case hl_5 of
-    {v_6 :* vs_7 -> set_3 v_6 >> next_4 vs_7})})
+    {HCons cell vs_7 -> (readCell t cell >>= set_3) >> next_4 vs_7})})
     EMIT_END)
 tupleSettersBody _ _ _ = typeErr "destructuring arity mismatch"
 
@@ -1047,15 +1091,20 @@ compileAliasLV sc e = do
   ALV t path get set <- compileAliasLVBody sc e
   pure (ALV t (typedPath (scopeTypes sc) path) (typedCode (scopeTypes sc) t get) (typedSetter (scopeTypes sc) t set))
 
+aggregateLayout :: SType -> Bool
+aggregateLayout SStruct{} = True
+aggregateLayout SArray{} = True
+aggregateLayout _ = False
+
 compileAliasLVBody :: Scope ls r -> Expression -> C (ALV ls)
 compileAliasLVBody sc expression = case expression of
-  S.Variable _ name | Just (Var _ (TAlias t SStruct{}) i) <- lookupVar sc name ->
+  S.Variable _ name | Just (Var _ (TAlias t st) i) <- lookupVar sc name, aggregateLayout st ->
     pure $ ALV t
       ((
           (EMIT_BEGIN (\env_0 -> either Just (const Nothing) <$> liftIO (readIORef (ref i env_0)))
           EMIT_END)))
       ((
-          (EMIT_BEGIN (\env_0 -> liftIO (readIORef (ref i env_0)) >>= either (readVal t) pure)
+          (EMIT_BEGIN (\env_0 -> liftIO (readIORef (ref i env_0)) >>= either (readMemory t) pure)
           EMIT_END)))
       ((
           (EMIT_BEGIN (\env_0 value_1 -> liftIO $ writeIORef (ref i env_0) (Right value_1))
@@ -1087,13 +1136,14 @@ compileAliasLVBody sc expression = case expression of
           EMIT_END)
         (CAPTURE2 get indexF $ \compiled_0 compiled_1 -> EMIT_BEGIN (\env_2 -> do {values_3 <- compiled_0 env_2;
           i_4 <- compiled_1 env_2;
-          maybe (revert "alias array index out of bounds") pure (Seq.lookup (fromIntegral i_4) values_3)})
+          checkIndex (Seq.length values_3) i_4;
+          arrayGet et (fromIntegral i_4) values_3})
           EMIT_END)
         (CAPTURE3 get indexF set $ \compiled_0 compiled_1 compiled_2 ->
           EMIT_BEGIN (\env_3 value_4 -> do {values_5 <- compiled_0 env_3;
           i_6 <- compiled_1 env_3;
           when ((i_6 < 0) || (i_6 >= fromIntegral (Seq.length values_5))) $ revert "alias array index out of bounds";
-          compiled_2 env_3 (Seq.update (fromIntegral i_6) value_4 values_5)})
+          arraySet et (fromIntegral i_6) (compiled_2 env_3) value_4 values_5})
           EMIT_END)
       _ -> typeErr "alias index into a non-array"
   _ -> typeErr "not an aggregate alias"
@@ -1164,13 +1214,13 @@ compileLVBody sc e = atLine (S.extractExpression e) $ case e of
         pure $ LV et (CAPTURE2 get kf $ \compiled_0 compiled_1 -> EMIT_BEGIN (\env_2 -> do {xs_3 <- compiled_0 env_2;
           i_4 <- compiled_1 env_2;
           checkIndex (Seq.length xs_3) i_4;
-          pure (Seq.index xs_3 (fromIntegral i_4))})
+          arrayGet et (fromIntegral i_4) xs_3})
           EMIT_END)
                     (CAPTURE3 get kf set $ \compiled_0 compiled_1 compiled_2 ->
                       EMIT_BEGIN (\env_3 v_4 -> do {xs_5 <- compiled_0 env_3;
                       i_6 <- compiled_1 env_3;
                       checkIndex (Seq.length xs_5) i_6;
-                      compiled_2 env_3 (Seq.update (fromIntegral i_6) v_4 xs_5)})
+                      arraySet et (fromIntegral i_6) (compiled_2 env_3) v_4 xs_5})
                       EMIT_END)
       TBytes -> do
         pure $ LV TInt (CAPTURE2 get kf $ \compiled_0 compiled_1 -> EMIT_BEGIN (\env_2 -> do {bs_3 <- compiled_0 env_2;
@@ -1201,14 +1251,14 @@ compileLVBody sc e = atLine (S.extractExpression e) $ case e of
         SomeTy t <- stypeTy st
         pure $ LV t
           (functionUnary
-            (EMIT_BEGIN (readVal t)
+            (EMIT_BEGIN (readMemory t)
               EMIT_END) pathOf)
           (CAPTURE pathOf $ \compiled_path ->
             EMIT_BEGIN (\env value -> compiled_path env >>= (\path -> writeVal t path value))
             EMIT_END)
   where
     notRef :: Ty t -> Bool
-    notRef = \case TRef _ -> False; _ -> True
+    notRef = not . storagePointer
     isIndexable :: Ty t -> Bool
     isIndexable = \case TArr _ -> True; TBytes -> True; _ -> False
     -- the parent as a *value*: a local, or any r-value (call result...) which is then read-only
@@ -1228,7 +1278,7 @@ compileLVBody sc e = atLine (S.extractExpression e) $ case e of
     isStorageRooted :: Expression -> Bool
     isStorageRooted = \case
       S.Variable _ n -> case lookupVar sc n of
-        Just (Var _ (TRef _) _) -> True
+        Just (Var _ ty _) -> storagePointer ty
         Just _ -> False
         Nothing -> M.member n (cStorage (sC sc))
       fc@S.FunctionCall{} -> case compileE sc fc of Right (CE (TRef _) _) -> True; _ -> False
@@ -1245,6 +1295,19 @@ fieldIx (FCons n t rest) f
   | n == f = pure (SomeIx t IZ)
   | otherwise = do SomeIx t' i <- fieldIx rest f; pure (SomeIx t' (IS i))
 
+storagePointer :: Ty t -> Bool
+storagePointer TRef{} = True
+storagePointer (TMaybe TRef{}) = True
+storagePointer _ = False
+
+canBindStorage :: Ty t -> Bool
+canBindStorage (TAlias _ st) = aggregateLayout st
+canBindStorage t = storagePointer t
+
+referenceLocal :: Ty t -> Bool
+referenceLocal TAlias{} = True
+referenceLocal t = storagePointer t
+
 compileStorage :: Scope ls r -> Expression -> C (SType, Code (Env ls -> SM StoragePath))
 compileStorage sc expression = do
   (st, action) <- compileStorage' sc expression
@@ -1259,6 +1322,8 @@ compileStorage' sc = \case
     Just (Var _ (TAlias _ st@SStruct{}) i) -> pure (st, (
                                         (EMIT_BEGIN (\env_0 -> liftIO (readIORef (ref i env_0)) >>= either pure (const (diverge "memory value used as storage pointer")))
                                         EMIT_END)))
+    Just (Var _ (TMaybe (TRef st)) i) -> pure (st,
+      EMIT_BEGIN (\env -> liftIO (readIORef (ref i env)) >>= maybe (revert "unbound storage reference") pure) EMIT_END)
     Just (Var _ (TRef st) i) -> pure (st, (
                                         (EMIT_BEGIN (\env_0 -> liftIO (readIORef (ref i env_0)))
                                         EMIT_END)))
@@ -1284,7 +1349,7 @@ compileStorage' sc = \case
           key_4 <- compiled_1 env_2;
           pure (snocP ps_3 (encodeKey k key_4))})
           EMIT_END))
-      SArray el -> do
+      SArray _ el -> do
         kf <- compileAs sc TInt ix
         pure (el, (CAPTURE2 pp kf $ \compiled_0 compiled_1 -> EMIT_BEGIN (\env_2 -> do {_ <- compiled_0 env_2;
           ps_3 <- compiled_0 env_2;
@@ -1300,7 +1365,7 @@ compileStorage' sc = \case
         EMIT_BEGIN (\env_1 -> (`snocP` Field (TE.encodeUtf8 f)) <$> compiled_0 env_1)
         EMIT_END))
                    | otherwise -> unknown ("struct field " <> f)
-      SArray _ | f == "length" -> pure (SScalar (SomeTy TInt), (CAPTURE pp $ \compiled_0 ->
+      SArray _ _ | f == "length" -> pure (SScalar (SomeTy TInt), (CAPTURE pp $ \compiled_0 ->
         EMIT_BEGIN (\env_1 -> (`snocP` Field "length") <$> compiled_0 env_1)
         EMIT_END))
       _ -> typeErr ("member " <> f <> " of a non-struct storage value")
@@ -1341,7 +1406,7 @@ compileDestinationBody sc metered expression = case expression of
           when metered $ chargeGas 1;
           pure (path_2, pure value_4, set_3)})
           EMIT_END)
-  S.Variable _ n | Just (Var _ t i) <- lookupVar sc n, notReference t ->
+  S.Variable _ n | Just (Var _ t i) <- lookupVar sc n, not (referenceLocal t) ->
     pure $ Destination t $ EMIT_BEGIN (\env_0 -> do {when metered $ chargeGas 1;
       pure (Nothing, liftIO (readIORef (ref i env_0)), liftIO . writeIORef (ref i env_0))})
       EMIT_END
@@ -1373,8 +1438,8 @@ compileDestinationBody sc metered expression = case expression of
         values_6 <- get_3;
         when ((i_5 < 0) || (i_5 >= fromIntegral (Seq.length values_6))) $ revert "index out of bounds";
         when metered $ chargeGas 1;
-        pure (Nothing, (maybe (revert "index out of bounds") pure . Seq.lookup (fromIntegral i_5)) =<< get_3,
-        \value_7 -> get_3 >>= (set_4 . Seq.update (fromIntegral i_5) value_7))})
+        pure (Nothing, get_3 >>= arrayGet t (fromIntegral i_5),
+        \value_7 -> get_3 >>= arraySet t (fromIntegral i_5) set_4 value_7)})
         EMIT_END)
       TBytes -> pure $ Destination TInt $ (CAPTURE2 prepare indexF $ \compiled_0 compiled_1 ->
         EMIT_BEGIN (\env_2 -> do {(_, get_3, set_4) <- compiled_0 env_2;
@@ -1393,9 +1458,6 @@ compileDestinationBody sc metered expression = case expression of
       EMIT_BEGIN (\env_2 -> do {when metered $ chargeGas 1;
       pure (Nothing, compiled_0 env_2, compiled_1 env_2)})
       EMIT_END)
-  where
-    notReference :: Ty t -> Bool
-    notReference = \case TRef _ -> False; TAlias{} -> False; _ -> True
 
 compileAliasDestination :: forall ls r. Scope ls r -> Bool -> Expression -> C (Destination ls)
 compileAliasDestination sc metered e = do
@@ -1409,7 +1471,7 @@ compileAliasDestinationBody sc metered expression = case expression of
                               (EMIT_BEGIN (\env_0 -> do {value_1 <- liftIO $ readIORef (ref i env_0);
                               when metered $ chargeGas 1;
                               pure $ (case value_1 of
-                              {Left path_2 -> (Just path_2, readVal t path_2, writeVal t path_2);
+                              {Left path_2 -> (Just path_2, readMemory t path_2, writeVal t path_2);
                               Right current_3 -> (Nothing, pure current_3,
                               liftIO . (writeIORef (ref i env_0) . Right))})})
                               EMIT_END))
@@ -1441,8 +1503,8 @@ compileAliasDestinationBody sc metered expression = case expression of
         Nothing -> do {values_12 <- get_6;
         when ((i_8 < 0) || (i_8 >= fromIntegral (Seq.length values_12))) $ revert "alias array index out of bounds";
         pure (Nothing,
-        (maybe (revert "alias array index out of bounds") pure . Seq.lookup (fromIntegral i_8)) =<< get_6,
-        \value_13 -> get_6 >>= (set_7 . Seq.update (fromIntegral i_8) value_13))}};
+        get_6 >>= arrayGet t (fromIntegral i_8),
+        \value_13 -> get_6 >>= arraySet t (fromIntegral i_8) set_7 value_13)}};
         when metered $ chargeGas 1;
         pure location_9})
         EMIT_END)
@@ -1454,9 +1516,9 @@ compileAssignment sc destinationFirst metered l r
   | S.Variable _ name <- l
   , not scalarSource
   , Just (Var _ t i) <- lookupVar sc name
-  , plainLocal t = do
+  , not (referenceLocal t) = do
       valueF <- compileAs sc t r
-      let chargedValue = meterLocalValue valueF
+      let chargedValue = meterLocalValue (bindMemory t valueF)
           evaluateValue = if not metered then chargedValue
             else if destinationFirst
               then (
@@ -1483,8 +1545,6 @@ compileAssignment sc destinationFirst metered l r
   | otherwise = compileGeneralAssignment sc destinationFirst metered l r
   where
     scalarSource = case compileStorage sc r of Right (SScalar{}, _) -> True; _ -> False
-    plainLocal :: Ty t -> Bool
-    plainLocal = \case TRef{} -> False; TAlias{} -> False; _ -> True
 
 
 functionStore :: Bool -> Code (StoragePath -> a -> SM ()) -> Code (env -> SM StoragePath) -> Code (env -> SM a) -> Code (env -> SM a)
@@ -1546,11 +1606,20 @@ compileGeneralAssignment sc destinationFirst metered l r = do
         pure (dst_15, src_14)};
         case location_10 of
         {(Just destination_16, _, _) -> case basic_12 of
-        {BDefault -> Runtime.copyStorage destination_16 path_11;
+        {BDefault -> copyUnsetSlot Runtime.copyStorage t destination_16 path_11 value_13;
         _ -> writeBasic destination_16 basic_12};
         (_, _, set_19) -> set_19 value_13};
         pure value_13})
         EMIT_END)
+    Right (sourceLayout, sourceF) | Right _ <- compileStorage sc l -> do
+      SomeTy sourceType <- stypeTy sourceLayout
+      Refl <- sameTy t sourceType
+      pure $ CE t $ CAPTURE2 prepare sourceF $ \compiled_dest compiled_source ->
+        EMIT_BEGIN (\env -> do
+          ((location, _, set), path) <- if destinationFirst
+            then (,) <$> compiled_dest env <*> compiled_source env
+            else flip (,) <$> compiled_source env <*> compiled_dest env
+          copyStorageValue Runtime.copyStorage t location set path) EMIT_END
     _ -> do
       valueF <- compileAs sc t r
       let addressValue :: Bool
@@ -1617,7 +1686,7 @@ compileCall sc callee args = case callee of
   S.Variable _ n | Just _ <- lookupStruct c n -> do
     SomeTy t <- resolveName c n
     case t of
-      TStruct _ fs -> do f <- compileFields sc fs args; pure (CE t f)
+      TStruct _ fs -> CE t . functionUnary (EMIT_BEGIN constructedStruct EMIT_END) <$> compileFields sc fs args
       _ -> err Internal "struct type"
   S.Variable _ n | M.member n (cCC c ^. contracts) -> case args of
     [x] -> do CE t f <- compileE sc x
@@ -1631,7 +1700,7 @@ compileCall sc callee args = case callee of
     _ -> typeErr "contract conversion takes one argument"
   S.Variable _ n | Just fe <- findFun (cFuns c) n (length args) -> linkCall fe
   S.Variable _ n | Just f <- M.lookup n (cCC c ^. flFuncs), length (f ^. funcArgs) == length args ->
-    linkCall (FunEntry (funSig c f) (compileFunction c n f))
+    linkCall (functionEntry c n f)
   S.Variable _ n -> unknown ("function " <> key n)
   S.MemberAccess _ (S.Variable _ "super") n -> linkCall =<< superEntry c n (length args)
   S.MemberAccess _ (S.Variable _ lib) n
@@ -1641,7 +1710,7 @@ compileCall sc callee args = case callee of
   S.MemberAccess _ target "call" -> lowLevel RawCall target
   S.MemberAccess _ target "delegatecall" -> lowLevel DelegateCall target
   S.MemberAccess _ target "push" -> case compileStorage sc target of
-    Right (SArray el, pp) -> do
+    Right (SArray _ el, pp) -> do
         SomeTy et <- stypeTy el
         vf <- case args of
           [] -> pure (constantCode et (defaultOf et))
@@ -1671,7 +1740,7 @@ compileCall sc callee args = case callee of
             chargeGas 1;
             xs_5 <- chargeAfter 1 (compiled_1 env_3);
             Operations.memoryPush (Seq.length xs_5);
-            compiled_2 env_3 (xs_5 Seq.|> v_4);
+            compiled_2 env_3 (xs_5 Seq.|> plainCell v_4);
             pure (fromIntegral (Seq.length xs_5 + 1))})
             EMIT_END)
         _ -> typeErr ("push on " <> showTy tt)
@@ -1690,13 +1759,14 @@ compileCall sc callee args = case callee of
       _ -> case usingLib tt m of
         Just (lib, fe) -> do
           -- `using L for T`: x.f(args) == L.f(x, args)
-          SomeSig sig <- (\(FunEntry es _) -> es) fe
+          let selected = selectEntry sc (target : args) fe
+          SomeSig sig <- entrySignature selected
           case sig of
             SigCons t0 rest -> do
-              Refl <- sameTy t0 tt
-              let FunEntry _ efun = fe
+              firstArg <- compileAs sc t0 target
+              let efun = entryFunction selected
               CE rt' k <- applyCall sc rest (
-                CAPTURE tf $ \compiled_0 -> EMIT_BEGIN (\env_1 -> do {x_2 <- compiled_0 env_1;
+                CAPTURE firstArg $ \compiled_0 -> EMIT_BEGIN (\env_1 -> do {x_2 <- compiled_0 env_1;
                 chargeGas 1;
                 pure (link sig efun x_2)})
                 EMIT_END) args
@@ -1722,8 +1792,10 @@ compileCall sc callee args = case callee of
     key n = n <> "/" <> T.pack (show (length args))
 
     linkCall :: FunEntry -> C (CE ls)
-    linkCall (FunEntry esig efun) = do
-      SomeSig sig <- esig
+    linkCall entry = do
+      let selected = selectEntry sc args entry
+          efun = entryFunction selected
+      SomeSig sig <- entrySignature selected
       let getter = case callee of
             S.Variable _ n -> M.member n (cStorage c) && not (M.member n (cContract c ^. functions))
             _ -> False
@@ -1747,7 +1819,7 @@ compileCall sc callee args = case callee of
       | u <- cContract c ^. usings ++ cCC c ^. flUsings
       , let lib = u ^. usingContract
       , Just libC <- [M.lookup lib (cCC c ^. contracts)]
-      , Just fe@(FunEntry (Right (SomeSig (SigCons t0 _))) _) <- [M.lookup (m <> "/" <> T.pack (show (1 + length args))) (cFuns (inContract c libC))]
+      , Just fe@(FunEntry (Right (SomeSig (SigCons t0 _))) _ _) <- [M.lookup (m <> "/" <> T.pack (show (1 + length args))) (cFuns (inContract c libC))]
       , isJust (tyEq t0 tt) ]
 
     requireLike :: T.Text -> C (CE ls)
@@ -2010,7 +2082,7 @@ findSig m n k = M.lookup (n <> "/" <> T.pack (show k)) m `mplus` listToMaybe
 
 findFun :: M.Map T.Text FunEntry -> T.Text -> Int -> Maybe FunEntry
 findFun m n k = M.lookup (n <> "/" <> T.pack (show k)) m `mplus` listToMaybe
-  [fe | (key', fe@(FunEntry (Right (SomeSig sig)) _)) <- M.toList m, T.takeWhile (/= '/') key' == n, variadicTail sig, sigArity sig - 1 <= k]
+  [fe | (key', fe@(FunEntry (Right (SomeSig sig)) _ _)) <- M.toList m, T.takeWhile (/= '/') key' == n, variadicTail sig, sigArity sig - 1 <= k]
 
 variadicTail :: Sig args r -> Bool
 variadicTail (SigCons TVariadic (SigNil _)) = True
@@ -2174,7 +2246,7 @@ superEntry c n arity = do
   case cands of
     ((parent, f) : _) ->
       let parentCtx = inContract c parent
-       in pure (FunEntry (funSig parentCtx f) (compileFunction parentCtx ("super." <> n) f))
+       in pure (functionEntry parentCtx ("super." <> n) f)
     [] -> unknown ("super." <> n)
 
 -- ---------------------------------------------------------------- functions
@@ -2218,8 +2290,39 @@ paramScope c (SigCons t rest) (n : ns) = pushVar n t (paramScope c rest ns)
 paramScope c (SigCons t rest) [] = pushVar "" t (paramScope c rest [])
 
 compileFunction :: CCtx -> T.Text -> Func -> C Fun
-compileFunction c name f = inFun (cName c <> "." <> name) $ do
-  SomeSig sig <- funSig c f
+compileFunction c name f = compileBody c name f "" (funSig c f)
+
+-- A call which can carry an unset slot needs an argument of type Either
+-- StoragePath t. Keep the ordinary signature for all other calls and the ABI.
+functionEntry :: CCtx -> T.Text -> Func -> FunEntry
+functionEntry c name f = FunEntry sig (compileFunction c name f) (if cStorageCopies c then Nothing else Just withSlots)
+  where
+    sig = funSig c f
+    withSlots = FunEntry slots (compileBody c name f "$slots" slots) Nothing
+    slots = sig >>= \(SomeSig s) -> pure (withReferences s)
+    withReferences :: Sig args r -> SomeSig
+    withReferences (SigNil t) = SomeSig (SigNil t)
+    withReferences (SigCons t rest) = case withReferences rest of
+      SomeSig more -> case bindingType c t of SomeTy boundTy -> SomeSig (SigCons boundTy more)
+
+bindingType :: CCtx -> Ty t -> SomeTy
+bindingType c t | cStorageCopies c = SomeTy t
+bindingType _ t | scalarLocal t = SomeTy (TAlias t (SScalar (SomeTy t)))
+bindingType _ TUInt = SomeTy (TAlias TUInt (SScalar (SomeTy TUInt)))
+bindingType _ t = SomeTy t
+
+selectEntry :: Scope ls r -> [Expression] -> FunEntry -> FunEntry
+selectEntry sc args entry = case (referenceEntry entry, entrySignature entry) of
+  (Just other, Right (SomeSig sig)) | carriesSlot sig args -> other
+  _ -> entry
+  where
+    carriesSlot :: Sig as ret -> [Expression] -> Bool
+    carriesSlot (SigCons t rest) (x:xs) = isJust (scalarCopy False sc t x) || carriesSlot rest xs
+    carriesSlot _ _ = False
+
+compileBody :: CCtx -> T.Text -> Func -> T.Text -> C SomeSig -> C Fun
+compileBody c name f suffix signature = inFun (cName c <> "." <> name) $ do
+  SomeSig sig <- signature
   body <- maybe (unsupported "function without a body") pure (f ^. funcContents)
   let argNames = [fromMaybe "" n | (n, _) <- f ^. funcArgs]
       sc0 = paramScope c sig argNames
@@ -2238,10 +2341,13 @@ compileFunction c name f = inFun (cName c <> "." <> name) $ do
         inner <- case (r, names) of
           -- a single named return value is a local initialised to its default
           (_, [rn]) | [_] <- f ^. funcVals -> do
-            k <- withModifiers (pushVar rn r sc0) { sNamedRet = [rn] } (f ^. funcModifiers) body
-            pure $ (CAPTURE k $ \compiled_0 -> EMIT_BEGIN (\env_1 -> do {rr_2 <- liftIO (newIORef (defaultOf r));
+            SomeTy boundTy <- pure (bindingType c r)
+            let scope = (pushVar rn boundTy sc0) { sNamedRet = [rn] }
+            k <- withModifiers scope (f ^. funcModifiers) body
+            get <- readNamed scope rn r
+            pure $ (CAPTURE2 k get $ \compiled_0 compiled_get -> EMIT_BEGIN (\env_1 -> do {rr_2 <- liftIO (newIORef (defaultOf boundTy));
               compiled_0 (rr_2 :& env_1) >>= (\case
-              {Next -> Ret <$> liftIO (readIORef rr_2);
+              {Next -> Ret <$> compiled_get (rr_2 :& env_1);
               flow_3 -> pure flow_3})})
               EMIT_END)
           -- several named return values: locals, gathered by a bare `return`
@@ -2257,7 +2363,7 @@ compileFunction c name f = inFun (cName c <> "." <> name) $ do
     SigNil TUnit | null (f ^. funcModifiers), null names,
       Just compiled <- compileLinearInteger c body -> pure compiled
     _ -> ordinary
-  pure $ makeFun name sig $ namedFunction (cName c <> "." <> name <> "/" <> T.pack (show (sigArity sig))) f action
+  pure $ makeFun name sig $ namedFunction (cName c <> "." <> name <> "/" <> T.pack (show (sigArity sig)) <> suffix) f action
 
 -- Parameters which need no mutable frame use values throughout their body. The
 -- signature is consumed here; execution contains ordinary argument lambdas.
@@ -2307,8 +2413,9 @@ namedReturns sc0 fs0 names mods body = go sc0 fs0 names
         flow_3 -> pure flow_3}))
         EMIT_END)
     go sc (FCons _ t rest) (n : ns) = do
-      k <- go (pushVar n t sc) rest ns
-      pure $ (CAPTURE k $ \compiled_0 -> EMIT_BEGIN (\env_1 -> do {rr_2 <- liftIO (newIORef (defaultOf t));
+      SomeTy boundTy <- pure (bindingType (sC sc) t)
+      k <- go (pushVar n boundTy sc) rest ns
+      pure $ (CAPTURE k $ \compiled_0 -> EMIT_BEGIN (\env_1 -> do {rr_2 <- liftIO (newIORef (defaultOf boundTy));
         compiled_0 (rr_2 :& env_1)})
         EMIT_END)
     go _ _ _ = typeErr "named return arity"
@@ -2317,15 +2424,20 @@ namedReturns sc0 fs0 names mods body = go sc0 fs0 names
 gatherNamed :: Scope ls r -> Fields ts -> [T.Text] -> C (Code (Env ls -> SM (HL ts)))
 gatherNamed _ FNil [] = pure (constantFunction (pureAction (primitiveCode HNilPrimitive)))
 gatherNamed sc (FCons _ t rest) (n : ns) = do
-  case lookupVar sc n of
-    Just (Var _ vt i) -> do
-      Refl <- sameTy t vt
-      k <- gatherNamed sc rest ns
-      pure (CAPTURE k $ \compiled_0 ->
-        EMIT_BEGIN (\env_1 -> ((:*) <$> liftIO (readIORef (ref i env_1))) <*> compiled_0 env_1)
-        EMIT_END)
-    _ -> unknown ("named return " <> n)
+  get <- readNamed sc n t
+  k <- gatherNamed sc rest ns
+  pure (functionPair hlistFunction get k)
 gatherNamed _ _ _ = typeErr "named return arity"
+
+readNamed :: Scope ls r -> T.Text -> Ty t -> C (Code (Env ls -> SM t))
+readNamed sc n t = case lookupVar sc n of
+  Just (Var _ (TAlias u SScalar{}) i) -> do
+    Refl <- sameTy t u
+    pure (EMIT_BEGIN (\env -> liftIO (readIORef (ref i env)) >>= either (readSlot t) pure) EMIT_END)
+  Just (Var _ u i) -> do
+    Refl <- sameTy t u
+    pure (actionFunction (referenceAction i))
+  _ -> unknown ("named return " <> n)
 
 -- Modifiers apply left to right, the first being outermost.
 withModifiers :: Scope ls r -> [(T.Text, [Expression])] -> [Statement] -> C (Code (Env ls -> SM (Flow r)))
@@ -2439,6 +2551,7 @@ valueLocalTail sc name = all safeStatement
       S.TupleExpression _ es -> any (maybe False localDestination) es
       _ -> True
     readOnly = \case
+      S.Unitary _ "delete" _ -> False
       S.FunctionCall _ (S.MemberAccess _ target method) args
         | method `elem` ["push", "pop"] -> not (localDestination target) && readOnly target && all readOnly args
       S.FunctionCall _ callee args -> readOnly callee && all readOnly args
@@ -2616,65 +2729,76 @@ meterLocalValue action = CAPTURE action $ \compiled_run ->
     pure value)
   EMIT_END
 
-compileBlockStatements :: BlockExit r a -> Scope ls r -> [Statement] -> C (Code (Env ls -> SM a))
+-- Returning a retained scalar resolves its slot at the call boundary.
+compileReturn :: Scope ls r -> Expression -> C (Code (Env ls -> SM r))
+compileReturn sc e
+  | Just copy <- scalarCopy False sc (sRet sc) e =
+      pure $ functionUnary (EMIT_BEGIN (either (readSlot result) pure) EMIT_END) copy
+  | otherwise = compileAs sc result e
+  where result = sRet sc
+
+bindMemory :: Ty t -> Code (Env ls -> SM t) -> Code (Env ls -> SM t)
+bindMemory t = case t of
+  TArr{} -> functionUnary (EMIT_BEGIN (memoryLocal t) EMIT_END)
+  TStruct{} -> functionUnary (EMIT_BEGIN (memoryLocal t) EMIT_END)
+  _ -> id
+
+compileBlockStatements :: forall ls r a. BlockExit r a -> Scope ls r -> [Statement] -> C (Code (Env ls -> SM a))
 compileBlockStatements exit sc [] = pure (blockEnd exit (sRet sc))
 compileBlockStatements exit sc (s : rest) = case s of
-  S.SimpleStatement (S.VariableDefinition [S.VarDefEntry (Just ty) loc n _] (Just e)) a
-    | loc /= Just S.Storage
-    , Right (SomeTy t) <- resolveTy (sC sc) ty
-    , Just copy <- scalarCopy True sc t e -> atLine a $ do
-        k <- compileBlockWith exit (pushVar n (TAlias t (SScalar (SomeTy t))) sc) rest
-        pure $ CAPTURE2 copy k $ \compiled_init compiled_next -> EMIT_BEGIN (\env -> do
-          value <- compiled_init env
-          Operations.localWrite
-          cell <- liftIO (newIORef value)
-          compiled_next (cell :& env)) EMIT_END
-  S.SimpleStatement (S.VariableDefinition [S.VarDefEntry (Just ty) loc n _] mInit) a -> atLine a $
-    if loc == Just S.Storage || implicitStorageAlias sc mInit
+  S.SimpleStatement (S.VariableDefinition [S.VarDefEntry (Just ty) loc n _] mInit) a -> atLine a $ do
+    let c = sC sc
+        bind :: Ty t -> Code (Env ls -> SM t) -> C (Code (Env ls -> SM a))
+        bind t initial = do
+          k <- compileBlockWith exit (pushVar n t sc) rest
+          pure $ CAPTURE2 initial k $ \compiled_init compiled_next -> EMIT_BEGIN (\env -> do
+            value <- compiled_init env
+            Operations.localWrite
+            cell <- liftIO (newIORef value)
+            compiled_next (cell :& env)) EMIT_END
+    if loc == Just S.Storage || implicitStorageAlias sc loc mInit
       then do
-        st <- storageTy (sC sc) ty
-        initE <- maybe (typeErr "storage pointer needs an initialiser") pure mInit
-        (st', pathOf) <- compileStorage sc initE
-        when (showST st /= showST st') $ typeErr ("storage pointer type mismatch: " <> showST st <> " vs " <> showST st')
-        case st of
-          SStruct{} | loc /= Just S.Storage -> do
+        st <- storageTy c ty
+        case mInit of
+          -- Before the fork an unbound struct held an ordinary local value.
+          Nothing | not (cStorageCopies c), aggregateLayout st -> do
             SomeTy t <- stypeTy st
-            k <- compileBlockWith exit (pushVar n (TAlias t st) sc) rest
-            pure $ (CAPTURE2 pathOf k $ \compiled_0 compiled_1 -> EMIT_BEGIN (\env_2 -> do {
-              p_3 <- compiled_0 env_2;
-              Operations.localWrite;
-              rr_4 <- liftIO (newIORef (Left p_3));
-              compiled_1 (rr_4 :& env_2)})
-              EMIT_END)
-          _ -> do
-            k <- compileBlockWith exit (pushVar n (TRef st) sc) rest
-            pure $ (CAPTURE2 pathOf k $ \compiled_0 compiled_1 -> EMIT_BEGIN (\env_2 -> do {
-              p_3 <- compiled_0 env_2;
-              Operations.localWrite;
-              rr_4 <- liftIO (newIORef p_3);
-              compiled_1 (rr_4 :& env_2)})
-              EMIT_END)
+            bind (TAlias t st) (constantCode (TAlias t st) (Right (defaultOf t)))
+          Nothing -> bind (TMaybe (TRef st)) (constantCode (TMaybe (TRef st)) Nothing)
+          Just e | not (cStorageCopies c), loc /= Just S.Storage, aggregateLayout st -> do
+            SomeTy t <- stypeTy st
+            bind (TAlias t st) =<< compileAs sc (TAlias t st) e
+          Just e -> bind (TRef st) =<< compileAs sc (TRef st) e
       else do
-        SomeTy t <- resolveTy (sC sc) ty
-        initF <- meterLocalValue <$> maybe (pure (constantCode t (defaultOf t))) (compileAs sc t) mInit
-        if valueLocal t && valueLocalTail sc n rest
-          then do
+        SomeTy t <- resolveTy c ty
+        let initial = maybe (pure (constantCode t (defaultOf t))) (compileAs sc t) mInit
+            immutable = valueLocalTail sc n rest
+        case mInit >>= scalarCopy True sc t of
+          Just copy -> bind (TAlias t (SScalar (SomeTy t))) copy
+          Nothing | valueLocal t && immutable -> do
             let known = maybe (Just (defaultOf t)) (knownValue sc t) mInit
                 sc' = Scope (ValueVar n t IZ known : map weaken (sVars sc)) (sRet sc) (sNamedRet sc)
                   (fmap (\f -> (dropEnvironment f)) (sInner sc)) (sC sc)
             k <- compileBlockWith exit sc' rest
+            initF <- meterLocalValue . bindMemory t <$> initial
             pure (bindEnvironment initF k)
-          else do
-            k <- compileBlockWith exit (pushVar n t sc) rest
-            pure $ (CAPTURE2 initF k $ \compiled_0 compiled_1 -> EMIT_BEGIN (\env_2 -> do {
-              v_3 <- compiled_0 env_2;
-              rr_4 <- liftIO (newIORef v_3);
-              compiled_1 (rr_4 :& env_2)})
-              EMIT_END)
+          Nothing | not immutable, SomeTy alias@(TAlias u SScalar{}) <- bindingType c t -> do
+            Refl <- sameTy u t
+            bind alias =<< functionMap (EMIT_BEGIN Right EMIT_END) <$> initial
+          Nothing -> bind t =<< bindMemory t <$> initial
   S.SimpleStatement (S.VariableDefinition [S.VarDefEntry Nothing _ _ _] _) a -> atLine a (unsupported "untyped `var` declaration")
   S.SimpleStatement (S.VariableDefinition entries (Just initE)) a -> atLine a $ do
     -- (T1 a, T2 b) = rhs
-    CE rt' rf <- compileE sc initE
+    CE rt' rf <- case initE of
+      S.TupleExpression _ items | all isJust items -> do
+        values <- forM (catMaybes items) $ \expr -> do
+          ce@(CE t _) <- compileE sc expr
+          pure $ case scalarCopy False sc t expr of
+            Just copy -> CE (TAlias t (SScalar (SomeTy t))) copy
+            Nothing -> ce
+        SomeTuple fields action <- tupleOf values
+        pure (CE (TTuple fields) (functionAfter 1 action))
+      _ -> compileE sc initE
     case rt' of
       TStruct _ fs -> do
         k <- destructure sc fs entries rest
@@ -2695,7 +2819,7 @@ compileBlockStatements exit sc (s : rest) = case s of
             updateKnown (v : vs) = v : updateKnown vs
             updateKnown [] = []
         k <- compileBlockWith exit sc' rest
-        pure (functionBefore 1 (functionReplace i (meterLocalValue valueF) k))
+        pure (functionBefore 1 (functionReplace i (meterLocalValue (bindMemory t valueF)) k))
   S.SimpleStatement (S.ExpressionStatement e) a -> atLine a $ do
     CE _ action <- compileStatementExpression sc e
     case rest of
@@ -2715,7 +2839,7 @@ compileBlockStatements exit sc (s : rest) = case s of
           compiled_0 env_1 >>= (liftIO . (throwIO . ForwardReturn))})
           EMIT_END)
       _ -> do
-        action <- compileAs sc (sRet sc) expression
+        action <- compileReturn sc expression
         pure action
   S.Return Nothing annotation | ReturnValue <- exit, TUnit <- sRet sc -> atLine annotation $ do
     _ <- compileBlockWith exit sc rest
@@ -2741,13 +2865,13 @@ compileBlockStatements exit sc (s : rest) = case s of
              _ -> pure (defaultOf result)})})
              EMIT_END)
 
-implicitStorageAlias :: Scope ls r -> Maybe Expression -> Bool
-implicitStorageAlias sc (Just expression) = case compileStorage sc expression of
-  Right (SStruct{}, _) -> True
-  Right (SArray{}, _) -> True
+implicitStorageAlias :: Scope ls r -> Maybe S.Location -> Maybe Expression -> Bool
+implicitStorageAlias sc loc (Just expression) = case compileStorage sc expression of
+  Right (SStruct{}, _) -> loc /= Just S.Memory
+  Right (SArray{}, _) -> loc /= Just S.Memory || not (cStorageCopies (sC sc))
   Right (SMap{}, _) -> True
   _ -> False
-implicitStorageAlias _ Nothing = False
+implicitStorageAlias _ _ Nothing = False
 
 -- Declare each tuple component as a typed local (blank entries are skipped), then continue.
 destructure :: Scope ls r -> Fields ts -> [VarDefEntry] -> [Statement] -> C (Code (Env ls -> HL ts -> SM (Flow r)))
@@ -2764,14 +2888,19 @@ destructureBody sc (FCons _ t fs) (en : ens) rest = case en of
       {_ :* vs_3 -> compiled_0 env_1 vs_3})
       EMIT_END)
   S.VarDefEntry mty _ n _ -> do
-    SomeTy declared <- maybe (pure $ SomeTy t) (resolveTy $ sC sc) mty
+    SomeTy declared <- case t of
+      TAlias u SScalar{} -> do
+        SomeTy actual <- maybe (pure $ SomeTy u) (resolveTy $ sC sc) mty
+        Refl <- sameTy u actual
+        pure (SomeTy t)
+      _ -> maybe (pure $ SomeTy t) (resolveTy $ sC sc) mty
     case (declared, t) of
       (TUInt, TInt) -> pure ()
       (TInt, TUInt) -> pure ()
       _ -> void (sameTy declared t)
     k <- destructure (pushVar n declared sc) fs ens rest
     pure (CAPTURE k $ \compiled_0 -> EMIT_BEGIN (\env_1 hl_2 -> case hl_2 of
-      {v_3 :* vs_4 -> do {Operations.localWrite; value_5 <- fromDyn declared (Dyn t v_3);
+      {HCons cell vs_4 -> do {Operations.localWrite; v_3 <- readCell t cell; value_5 <- fromDyn declared (Dyn t v_3);
       rr_6 <- liftIO (newIORef value_5);
       compiled_0 (rr_6 :& env_1) vs_4}}) EMIT_END)
 destructureBody _ _ _ _ = typeErr "destructuring arity mismatch"
@@ -2806,14 +2935,9 @@ compileStatementExpression :: Scope ls r -> Expression -> C (CE ls)
 compileStatementExpression sc e = case e of
   S.Binary _ "=" l r -> case l of
     S.TupleExpression _ lhss -> compileTupleAssignment sc True lhss r
-    S.Variable _ n | Just (Var _ (TRef _) _) <- lookupVar sc n -> do
-      CE t action <- compileExpression sc False e
-      pure (CE t ((
-                                        functionBefore 1 action)))
-    S.Variable _ n | Just (Var _ (TAlias _ _) _) <- lookupVar sc n -> do
-      CE t action <- compileExpression sc False e
-      pure (CE t ((
-                                        functionBefore 1 action)))
+    S.Variable _ n | Just (Var _ t _) <- lookupVar sc n, referenceLocal t -> do
+      CE ty action <- compileExpression sc False e
+      pure (CE ty (functionBefore 1 action))
     S.IndexAccess{} -> compileAssignment sc False True l r
     _ -> compileAssignment sc True True l r
   _ -> compileE sc e
@@ -2914,11 +3038,7 @@ compileStmtBody sc s = atLine (S.extractStatement s) $ case s of
     (TUnit, _) -> pure ((
                            (constantFunction (pureAction (EMIT_BEGIN ((Ret ()))
                            EMIT_END)))))
-    (r, [rn]) | Just (Var _ t i) <- lookupVar sc rn -> do
-      Refl <- sameTy r t
-      pure $ (
-                (EMIT_BEGIN (\env_0 -> Ret <$> liftIO (readIORef (ref i env_0)))
-                EMIT_END))
+    (r, [rn]) -> functionMap (primitiveCode ReturnPrimitive) <$> readNamed sc rn r
     (TTuple fs, names@(_ : _ : _)) -> do
       g <- gatherNamed sc fs names
       pure $ functionMap (primitiveCode ReturnPrimitive) g
@@ -2934,7 +3054,7 @@ compileStmtBody sc s = atLine (S.extractStatement s) $ case s of
           ds_3 -> pure $ RetDynamic [Dyn TVariadic ds_3]}))
           EMIT_END)
       _ -> do
-        f <- compileAs sc (sRet sc) e
+        f <- compileReturn sc e
         pure $ functionMap (primitiveCode ReturnPrimitive) f
   S.Throw (S.FunctionCall _ (S.Variable _ name) args) _ -> compileCustomError sc "Custom user error thrown" name args
   S.Throw _ _ -> pure ((
@@ -3059,15 +3179,15 @@ data CompiledContract = CompiledContract
 newtype CompiledCollection = CompiledCollection { colContracts :: M.Map T.Text CompiledContract }
 
 mkCtx :: CodeCollection -> Contract -> CCtx
-mkCtx = mkCtxWith True False
+mkCtx = mkCtxWith True False True
 
 inContract :: CCtx -> Contract -> CCtx
-inContract c = mkCtxWith (cVariablesKeepTypes c) (cTypedHashes c) (cCC c)
+inContract c = mkCtxWith (cVariablesKeepTypes c) (cTypedHashes c) (cStorageCopies c) (cCC c)
 
-mkCtxWith :: Bool -> Bool -> CodeCollection -> Contract -> CCtx
-mkCtxWith keepTypes typed cc c = ctx
+mkCtxWith :: Bool -> Bool -> Bool -> CodeCollection -> Contract -> CCtx
+mkCtxWith keepTypes typed copies cc c = ctx
   where
-    ctx0 = CCtx (c ^. contractName) keepTypes typed cc c M.empty M.empty M.empty
+    ctx0 = CCtx (c ^. contractName) keepTypes typed copies cc c M.empty M.empty M.empty
     storageE = M.map (storageTy ctx0 . (^. varType)) (c ^. storageDefs)
     ctx = ctx0 { cStorage = M.mapMaybe (either (const Nothing) Just) storageE, cFuns = funs, cSigs = sigs }
     key n f = n <> "/" <> T.pack (show (length (f ^. funcArgs)))
@@ -3078,19 +3198,19 @@ mkCtxWith keepTypes typed cc c = ctx
                , f' <- f : (f ^. funcOverload)]
     getters = M.fromList [(n <> "/" <> T.pack (show (getterArity st)), getterEntry ctx n st) | (n, vd) <- M.toList (c ^. storageDefs), vd ^. varVisibility == Just Public, Right st <- [storageTy ctx0 (vd ^. varType)]]
     -- declarations without a body (interfaces, abstract) have a signature but no code
-    funs = M.union (M.fromList [(key n f, FunEntry (funSig scope f) (compileFunction scope n f)) | (n, f, scope) <- allFuncs, isJust (f ^. funcContents)]) getters
-    sigs = M.union (M.fromList [(key n f, funSig scope f) | (n, f, scope) <- allFuncs]) (M.map (\(FunEntry es _) -> es) getters)
+    funs = M.union (M.fromList [(key n f, functionEntry scope n f) | (n, f, scope) <- allFuncs, isJust (f ^. funcContents)]) getters
+    sigs = M.union (M.fromList [(key n f, funSig scope f) | (n, f, scope) <- allFuncs]) (M.map entrySignature getters)
 
 -- Solidity auto-getter for a public state variable: one argument per mapping key / array index.
 getterArity :: SType -> Int
 getterArity (SMap _ v) = 1 + getterArity v
-getterArity (SArray v) = 1 + getterArity v
+getterArity (SArray _ v) = 1 + getterArity v
 getterArity _ = 0
 
 data Getter = forall args r. Getter (Sig args r) (Code (StoragePath -> Env (RefTypes args) -> SM r))
 
 getterEntry :: CCtx -> T.Text -> SType -> FunEntry
-getterEntry c n st = FunEntry (fst <$> g) (snd <$> g)
+getterEntry c n st = FunEntry (fst <$> g) (snd <$> g) Nothing
   where
     g = inFun (cName c <> "." <> n) $ do
       Getter sig body <- build st
@@ -3105,7 +3225,7 @@ getterEntry c n st = FunEntry (fst <$> g) (snd <$> g)
         {r_3 :& envPrime_2 -> do {key_4 <- liftIO (readIORef r_3);
         compiled_0 (snocP p_1 (encodeKey k key_4)) envPrime_2}})
         EMIT_END))
-    build (SArray v) = do
+    build (SArray _ v) = do
       Getter sig body <- build v
       pure $ Getter (SigCons TInt sig) (typedGetter (SigCons TInt sig) (CAPTURE body $ \compiled_0 ->
         EMIT_BEGIN (\p_1 env_2 -> case env_2 of
@@ -3140,14 +3260,14 @@ hasDuplicateArities c = any duplicateArities (M.elems (c ^. functions))
        in length arities /= M.size (M.fromList [(a, ()) | a <- arities])
 
 compileContract :: CodeCollection -> Contract -> CompiledContract
-compileContract = compileContractWith True False
+compileContract = compileContractWith True False True
 
-compileContractWith :: Bool -> Bool -> CodeCollection -> Contract -> CompiledContract
-compileContractWith keepTypes typed cc c = CompiledContract (c ^. contractName) storageE funsE constructorE
+compileContractWith :: Bool -> Bool -> Bool -> CodeCollection -> Contract -> CompiledContract
+compileContractWith keepTypes typed copies cc c = CompiledContract (c ^. contractName) storageE funsE constructorE
   where
-    ctx = mkCtxWith keepTypes typed cc c
+    ctx = mkCtxWith keepTypes typed copies cc c
     storageE = M.map (storageTy ctx . (^. varType)) (c ^. storageDefs)
-    funsE = M.map (\(FunEntry _ ef) -> ef) (cFuns ctx)
+    funsE = M.map entryFunction (cFuns ctx)
     constructorE = do
       SomeFunction sig action <- compileConstructor ctx
       pure $ makeFun "constructor" sig $ namedCode (cName ctx <> ".constructor/" <> T.pack (show (sigArity sig))) action
@@ -3179,7 +3299,7 @@ compileConstructor ctx = inFun (cName ctx <> ".constructor") $ do
         when (base ^. contractType /= AbstractType) $ do
           when (hasDuplicateArities base) $ typeErr "overloads with the same arity"
           mapM_ (storageTy baseCtx . (^. varType)) (base ^. storageDefs)
-          mapM_ (\(FunEntry _ code) -> code) (cFuns baseCtx)
+          mapM_ entryFunction (cFuns baseCtx)
         SomeFunction baseSig action <- compileConstructor baseCtx
         let target = CAPTURE2 (constructorScope base) action $ \compiled_scope compiled_action ->
               EMIT_BEGIN (Blockchain.constructorFrame compiled_scope baseSig compiled_action)
@@ -3212,8 +3332,11 @@ compileContractChecked :: CodeCollection -> Contract -> Either [(T.Text, Err)] C
 compileContractChecked = compileContractCheckedWith True False
 
 compileContractCheckedWith :: Bool -> Bool -> CodeCollection -> Contract -> Either [(T.Text, Err)] CompiledContract
-compileContractCheckedWith keepTypes typed cc c =
-  let compiled = compileContractWith keepTypes typed cc c
+compileContractCheckedWith keepTypes typed = compileForBlock keepTypes typed True
+
+compileForBlock :: Bool -> Bool -> Bool -> CodeCollection -> Contract -> Either [(T.Text, Err)] CompiledContract
+compileForBlock keepTypes typed copies cc c =
+  let compiled = compileContractWith keepTypes typed copies cc c
    in case collectionErrors (CompiledCollection (M.singleton (ccName compiled) compiled)) of
         [] -> Right compiled
         failures -> Left failures

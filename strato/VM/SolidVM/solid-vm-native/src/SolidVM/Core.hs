@@ -50,11 +50,11 @@ data Ty t where
   TBool     :: Ty Bool
   TAddr     :: Ty Address
   TStr      :: Ty T.Text
-  TBytes    :: Ty B.ByteString
+  TByteString :: Maybe Int -> Ty B.ByteString
   TEnum     :: T.Text -> [T.Text] -> Ty EnumValue -- distinct from TInt in tyEq
   TContract :: T.Text -> Ty Address               -- distinct from TAddr in tyEq
   TUnit     :: Ty ()
-  TArr      :: Ty t -> Ty (Seq.Seq t)
+  TArray    :: Maybe Int -> Ty t -> Ty (Seq.Seq (Cell t))
   TStruct   :: T.Text -> Fields ts -> Ty (HL ts)
   TTuple    :: Fields ts -> Ty (HL ts)
   TVariadic :: Ty [Dyn]                   -- the only dynamic type: tx args / `variadic` / `.call` results
@@ -65,15 +65,24 @@ data Ty t where
   TMaybe    :: Ty t -> Ty (Maybe t)       -- internal: modifier return slot
   TRef      :: SType -> Ty StoragePath    -- `storage` pointer (local, parameter or return value) with its layout
 
+pattern TArr :: () => (a ~ Seq.Seq (Cell t)) => Ty t -> Ty a
+pattern TArr t <- TArray _ t where
+  TArr t = TArray Nothing t
+
+pattern TBytes :: () => (a ~ B.ByteString) => Ty a
+pattern TBytes <- TByteString _ where
+  TBytes = TByteString Nothing
+{-# COMPLETE TInt, TUInt, TDecimal, TBool, TAddr, TStr, TBytes, TEnum, TContract, TUnit, TArr, TStruct, TTuple, TVariadic, TRaw, TWireArray, TWireEnum, TAlias, TMaybe, TRef #-}
+
 -- storage layout of a state variable / storage pointer
-data SType = SScalar SomeTy | SMap SomeTy SType | SStruct T.Text [(T.Text, SType)] | SArray SType
+data SType = SScalar SomeTy | SMap SomeTy SType | SStruct T.Text [(T.Text, SType)] | SArray (Maybe Int) SType
 
 showST :: SType -> T.Text
 showST = \case
   SScalar (SomeTy t) -> showTy t
   SMap (SomeTy k) v -> "mapping(" <> showTy k <> "=>" <> showST v <> ")"
   SStruct n _ -> "struct " <> n
-  SArray e -> showST e <> "[]"
+  SArray _ e -> showST e <> "[]"
 
 data Fields (ts :: [Type]) where
   FNil  :: Fields '[]
@@ -82,11 +91,22 @@ data Fields (ts :: [Type]) where
 -- typed record / tuple
 data HL (ts :: [Type]) where
   HNil :: HL '[]
-  HCons :: t -> Maybe StoragePath -> HL ts -> HL (t ': ts)
+  HCons :: Cell t -> HL ts -> HL (t ': ts)
+
+-- A field or array element can still name a storage slot on historical blocks.
+-- Shared memory has its own cell, independent of the contract's storage.
+data Location t = Slot StoragePath | Shared (IORef t) | ConstantField
+data Cell t = Cell t (Maybe (Location t))
+
+plainCell :: t -> Cell t
+plainCell x = Cell x Nothing
+
+storedCell :: Ty t -> StoragePath -> Cell t
+storedCell t path = Cell (defaultOf t) (Just (Slot path))
 
 pattern (:*) :: () => (ts ~ (t ': rest)) => t -> HL rest -> HL ts
-pattern x :* xs <- HCons x _ xs where
-  x :* xs = HCons x Nothing xs
+pattern x :* xs <- HCons (Cell x _) xs where
+  x :* xs = HCons (plainCell x) xs
 {-# COMPLETE HNil, (:*) #-}
 infixr 5 :*
 
@@ -164,7 +184,7 @@ formatValue t v = case t of
   TInt -> T.pack (show v); TBool -> T.pack (show v); TAddr -> T.pack (show v); TStr -> v
   TBytes -> T.pack (format v); TEnum n ns -> let i = enumNumber v in n <> "." <> (if i >= 0 && fromIntegral i < length ns then ns !! fromIntegral i else T.pack (show i))
   TContract n -> n <> "(" <> T.pack (show v) <> ")"; TUnit -> "()"
-  TArr et -> "[" <> T.intercalate "," (map (formatValue et) (F.toList v)) <> "]"
+  TArr et -> "[" <> T.intercalate "," [formatValue et x | Cell x _ <- F.toList v] <> "]"
   TStruct n fs -> n <> "{" <> T.intercalate "," (showFields fs v) <> "}"
   TTuple fs -> "(" <> T.intercalate "," (showFields fs v) <> ")"
   TVariadic -> "[" <> T.intercalate "," (map showDyn v) <> "]"; TMaybe _ -> "<maybe>"; TRef _ -> T.pack (format v)
@@ -230,8 +250,8 @@ defaultOf :: Ty t -> t
 defaultOf = \case
   TDecimal -> 0
   TUInt -> 0
-  TInt -> 0; TBool -> False; TAddr -> Address 0; TStr -> ""; TBytes -> ""
-  TEnum _ _ -> enumValue 0; TContract _ -> Address 0; TUnit -> (); TArr _ -> Seq.empty
+  TInt -> 0; TBool -> False; TAddr -> Address 0; TStr -> ""; TByteString size -> B.replicate (maybe 0 id size) 0
+  TEnum _ _ -> enumValue 0; TContract _ -> Address 0; TUnit -> (); TArray _ _ -> Seq.empty
   TStruct _ fs -> defaults fs; TTuple fs -> defaults fs
   TVariadic -> []; TMaybe _ -> Nothing; TRef _ -> StoragePath []
   TAlias t _ -> Right (defaultOf t)
@@ -244,19 +264,78 @@ defaultOf = \case
     defaults (FCons _ t rest) = defaultOf t :* defaults rest
 
 -- field access on typed records
--- Before the storage-copy fork an unset scalar could stay live in a memory field.
 copiedField :: Ty t -> Either StoragePath t -> HL ts -> HL (t ': ts)
-copiedField t (Left path) = HCons (defaultOf t) (Just path)
-copiedField _ (Right x) = (x :*)
+copiedField t = HCons . either (storedCell t) plainCell
+
+readCell :: Ty t -> Cell t -> SM t
+readCell t (Cell _ (Just (Slot path))) = readMemory t path
+readCell _ (Cell _ (Just (Shared refCell))) = liftIO (readIORef refCell)
+readCell _ (Cell x _) = pure x
+
+writeCell :: Ty t -> Cell t -> (Cell t -> SM ()) -> t -> SM ()
+writeCell t (Cell _ (Just (Slot path))) _ = writeVal t path
+writeCell _ (Cell _ (Just (Shared refCell))) _ = liftIO . writeIORef refCell
+writeCell t (Cell old (Just ConstantField)) _ = \value ->
+  let display x = case t of TBool -> if x then "true" else "false"; _ -> T.unpack (formatValue t x)
+      immutable :: SM ()
+      immutable = U.throwIO (Exception.ImmutableError "Cannot assign immutable or constants after assigned ->" (display old))
+   in case t of
+        TInt -> immutable
+        TUInt -> immutable
+        _ -> U.throwIO (Exception.TypeError "unknown case called in setVal (Probably tried to change the value of a constant):"
+               ("src = " ++ display value ++ ", dst = " ++ display old))
+writeCell _ (Cell _ Nothing) set = set . plainCell
+
+-- A struct constructor used to retain constant fields. Default-initialized
+-- structs have writable fields on both sides of the fork.
+constructedStruct :: HL ts -> SM (HL ts)
+constructedStruct fields = SM.storageCopyForkActive >>= \case
+  True -> pure fields
+  False -> pure (constants fields)
+  where
+    constants :: HL us -> HL us
+    constants HNil = HNil
+    constants (HCons (Cell x Nothing) xs) = HCons (Cell x (Just ConstantField)) (constants xs)
+    constants (HCons x xs) = HCons x (constants xs)
 
 hget :: Ty t -> Ix ts t -> HL ts -> SM t
-hget t IZ (HCons x path _) = maybe (pure x) (readSlot t) path
+hget t IZ (HCons x _) = readCell t x
 hget t (IS i) (_ :* xs) = hget t i xs
 
 hset :: Ty t -> Ix ts t -> (HL ts -> SM ()) -> t -> HL ts -> SM ()
-hset t IZ _ v (HCons _ (Just path) _) = writeSlot t path v
-hset _ IZ set v (_ :* xs) = set (v :* xs)
-hset t (IS i) set v (HCons x path xs) = hset t i (set . HCons x path) v xs
+hset t IZ set v (HCons x xs) = writeCell t x (set . (`HCons` xs)) v
+hset t (IS i) set v (HCons x xs) = hset t i (set . HCons x) v xs
+
+arrayGet :: Ty t -> Int -> Seq.Seq (Cell t) -> SM t
+arrayGet t i xs = maybe (revert "index out of bounds") (readCell t) (Seq.lookup i xs)
+
+arraySet :: Ty t -> Int -> (Seq.Seq (Cell t) -> SM ()) -> t -> Seq.Seq (Cell t) -> SM ()
+arraySet t i set v xs = case Seq.lookup i xs of
+  Nothing -> revert "index out of bounds"
+  Just x -> writeCell t x (\x' -> set (Seq.update i x' xs)) v
+
+-- Internal calls share the caller's memory. Before the memory-reference fork,
+-- assigning an array to a different local instead copied its elements.
+memoryLocal :: Ty t -> t -> SM t
+memoryLocal (TArr t) xs = do
+  share <- SM.memoryReferenceForkActive
+  traverse (shareCell share t) xs
+memoryLocal (TStruct _ fs) xs = shareFields fs xs
+memoryLocal _ x = pure x
+
+shareCell :: Bool -> Ty t -> Cell t -> SM (Cell t)
+shareCell _ _ cell@(Cell _ (Just ConstantField)) = pure cell
+shareCell _ _ cell@(Cell _ (Just (Slot _))) = pure cell
+shareCell True _ cell@(Cell _ (Just (Shared _))) = pure cell
+shareCell _ t cell = do
+  v <- readCell t cell >>= memoryLocal t
+  location <- liftIO (newIORef v)
+  pure (Cell v (Just (Shared location)))
+
+shareFields :: Fields ts -> HL ts -> SM (HL ts)
+shareFields FNil HNil = pure HNil
+shareFields (FCons _ t fs) (HCons x xs) =
+  HCons <$> shareCell True t x <*> shareFields fs xs
 
 -- Storage decoding uses the *declared* type; the stored tag is only checked for gross mismatch.
 fromBasic :: Ty t -> BasicValue -> Either T.Text t
@@ -530,9 +609,10 @@ blockTimestamp :: SM Integer
 blockTimestamp = round . utcTimeToPOSIXSeconds . BlockHeader.timestamp . ExecutionEnv.blockHeader <$> SM.getEnv
 
 readBasic :: StoragePath -> SM BasicValue
-readBasic path = do
-  address <- SM.getCurrentAddress
-  Metered.storageRead path basicSize (getSolidStorageKeyVal' address path)
+readBasic path = SM.getCurrentAddress >>= (\address -> readBasicAt address path)
+
+readBasicAt :: Address -> StoragePath -> SM BasicValue
+readBasicAt address path = Metered.storageRead path basicSize (getSolidStorageKeyVal' address path)
 
 writeBasic :: StoragePath -> BasicValue -> SM ()
 writeBasic path value = do
@@ -549,6 +629,26 @@ revert = liftIO . throwIO . Revert
 diverge :: T.Text -> SM a
 diverge = liftIO . throwIO . Divergence
 
+arraySlot :: Ty t -> StoragePath -> SM (Cell t)
+arraySlot t path = SM.storageCopyForkActive >>= \case
+  True -> plainCell <$> readSlot t path
+  False -> pure (storedCell t path)
+
+copyUnsetSlot :: (StoragePath -> StoragePath -> SM ()) -> Ty t -> StoragePath -> StoragePath -> t -> SM ()
+copyUnsetSlot legacy t destination source value = SM.storageCopyForkActive >>= \case
+  False -> legacy destination source
+  True -> writeSlot t destination value
+
+copyStorageValue :: (StoragePath -> StoragePath -> SM ()) -> Ty t -> Maybe StoragePath -> (t -> SM ()) -> StoragePath -> SM t
+copyStorageValue legacy t location set path = do
+  forked <- SM.storageCopyForkActive
+  case location of
+    Just destination | not forked -> legacy destination path >> readMemory t path
+    _ -> do
+      v <- readMemory t path
+      set v
+      pure v
+
 readScalarCopy :: Ty t -> StoragePath -> SM (Either StoragePath t)
 readScalarCopy t path = do
   value <- readBasic path
@@ -561,7 +661,9 @@ readScalarCopy t path = do
 readSlot :: Ty t -> StoragePath -> SM t
 readSlot t p = do
   v <- readBasic p
-  either diverge pure (fromBasic t v)
+  case (t, v) of
+    (TByteString (Just _), BDefault) -> SM.storageCopyForkActive >>= \active -> pure (if active then defaultOf t else B.empty)
+    _ -> either diverge pure (fromBasic t v)
 
 writeSlot :: Ty t -> StoragePath -> t -> SM ()
 writeSlot t p v = do
@@ -572,35 +674,105 @@ snocP (StoragePath ps) p = StoragePath (ps ++ [p])
 
 -- Whole values in storage: scalars are one slot; arrays are `length` + indexed slots; structs are fields.
 readVal :: Ty t -> StoragePath -> SM t
-readVal = readValWith readBasic
+readVal t path = do
+  forked <- SM.storageCopyForkActive
+  readValWith forked readBasic t path
 
-readValWith :: forall m t. MonadIO m => (StoragePath -> m BasicValue) -> Ty t -> StoragePath -> m t
-readValWith getSlot t p = case t of
-  TArr et -> do
-    n <- readSlotWith TInt (snocP p (Field "length"))
-    Seq.fromList <$> mapM (\i -> readValWith getSlot et (snocP p (Index (BC.pack (show i))))) [0 .. n - 1]
+readValAt :: Address -> Ty t -> StoragePath -> SM t
+readValAt addr t path = do
+  forked <- SM.storageCopyForkActive
+  readValWith forked (if forked then readBasicAt addr else getSolidStorageKeyVal' addr) t path
+
+indexPath :: StoragePath -> Integer -> StoragePath
+indexPath p i = snocP p (Index (BC.pack (show i)))
+
+fieldPath :: StoragePath -> T.Text -> StoragePath
+fieldPath p n = snocP p (Field (TE.encodeUtf8 n))
+
+arraySize :: Maybe Int -> StoragePath -> SM Integer
+arraySize size p = maybe (readSlot TInt (snocP p (Field "length"))) (pure . fromIntegral) size
+
+-- A pre-fork storage aggregate remained tied to its original members.
+readMemory :: Ty t -> StoragePath -> SM t
+readMemory t p = SM.storageCopyForkActive >>= \case
+  True -> readValWith True readBasic t p
+  False -> case t of
+    TStruct _ fs -> pure (references fs)
+    TArray size et -> do
+      n <- arraySize size p
+      pure $ Seq.fromFunction (fromInteger n) (storedCell et . indexPath p . fromIntegral)
+    _ -> readSlot t p
+  where
+    references :: Fields ts -> HL ts
+    references FNil = HNil
+    references (FCons n ft rest) = HCons (storedCell ft (fieldPath p n)) (references rest)
+
+deleteLocal :: Ty t -> (t -> SM ()) -> SM ()
+deleteLocal t set = SM.storageCopyForkActive >>= \case
+  False -> U.throwIO (Exception.UnsupportedFeature "delete of a local variable" "variable")
+  True -> memoryLocal t (defaultOf t) >>= set
+
+deleteStorage :: SType -> StoragePath -> SM ()
+deleteStorage st path = SM.storageCopyForkActive >>= \case
+  False -> writeBasic path BDefault
+  True -> clearStorage st path
+
+clearStorage :: SType -> StoragePath -> SM ()
+clearStorage st p = case st of
+  SMap{} -> pure ()
+  SStruct _ fields -> forM_ fields $ \(n, ft) -> clearStorage ft (fieldPath p n)
+  SArray size et -> do
+    count <- arraySize size p
+    forM_ [0 .. count - 1] $ \i -> chargeGas 1 >> clearStorage et (indexPath p i)
+    when (size == Nothing) $ writeBasic (snocP p (Field "length")) BDefault
+  SScalar _ -> writeBasic p BDefault
+
+readValWith :: Bool -> (StoragePath -> SM BasicValue) -> Ty t -> StoragePath -> SM t
+readValWith forked getSlot t p = case t of
+  TArray size et -> do
+    n <- maybe (readSlotWith TInt (snocP p (Field "length"))) (pure . fromIntegral) size
+    Seq.fromList <$> forM [0 .. n - 1] (\i -> do
+      when forked (chargeGas 1)
+      plainCell <$> readValWith forked getSlot et (indexPath p i))
   TStruct _ fs -> readFields fs
   TTuple fs -> readFields fs
   _ -> readSlotWith t p
   where
-    readSlotWith :: Ty a -> StoragePath -> m a
-    readSlotWith ty path = getSlot path >>= either (liftIO . throwIO . Divergence) pure . fromBasic ty
-    readFields :: Fields ts -> m (HL ts)
+    readSlotWith :: Ty a -> StoragePath -> SM a
+    readSlotWith ty path = getSlot path >>= either diverge pure . fromBasic ty
+    readFields :: Fields ts -> SM (HL ts)
     readFields FNil = pure HNil
-    readFields (FCons n ft rest) = (:*) <$> readValWith getSlot ft (snocP p (Field (TE.encodeUtf8 n))) <*> readFields rest
+    readFields (FCons n ft rest) = (:*) <$> readValWith forked getSlot ft (fieldPath p n) <*> readFields rest
 
 writeVal :: Ty t -> StoragePath -> t -> SM ()
 writeVal t p v = case t of
-  TArr et -> do
-    writeSlot TInt (snocP p (Field "length")) (fromIntegral (Seq.length v))
-    F.forM_ (zip [0 :: Integer ..] (F.toList v)) $ \(i, x) -> writeVal et (snocP p (Index (BC.pack (show i)))) x
+  TArray size et -> do
+    forked <- SM.storageCopyForkActive
+    let count = fromIntegral (Seq.length v)
+    before <- if forked then arraySize size p else pure 0
+    when (not forked || size == Nothing) $ writeSlot TInt (snocP p (Field "length")) count
+    forM_ (zip [0..] (F.toList v)) $ \(i, x) -> do
+      when forked (chargeGas 1)
+      writeVal et (indexPath p i) =<< readCell et x
+    forM_ [count .. before - 1] $ \i -> chargeGas 1 >> clearStorage (valueLayout et) (indexPath p i)
   TStruct _ fs -> writeFields fs v
   TTuple fs -> writeFields fs v
   _ -> writeSlot t p v
   where
     writeFields :: Fields ts -> HL ts -> SM ()
     writeFields FNil HNil = pure ()
-    writeFields (FCons n ft rest) (x :* xs) = writeVal ft (snocP p (Field (TE.encodeUtf8 n))) x >> writeFields rest xs
+    writeFields (FCons n ft rest) (HCons x xs) = do
+      writeVal ft (fieldPath p n) =<< readCell ft x
+      writeFields rest xs
+
+valueLayout :: Ty t -> SType
+valueLayout (TArray size et) = SArray size (valueLayout et)
+valueLayout (TStruct n fs) = SStruct n (fields fs)
+  where
+    fields :: Fields ts -> [(T.Text, SType)]
+    fields FNil = []
+    fields (FCons name t rest) = (name, valueLayout t) : fields rest
+valueLayout t = SScalar (SomeTy t)
 
 -- ---------------------------------------------------------------- functions with exact signatures
 
@@ -716,9 +888,9 @@ fromDyn t (Dyn t' v) = case tyEq t t' of
     (TInt, TWireEnum _ _) -> pure v
     (TBytes, TStr) -> pure (TE.encodeUtf8 v)
     (TStr, TBytes) -> pure (TE.decodeUtf8 v)
-    (TArr et, TArr et') -> mapM (fromDyn et . Dyn et') v
-    (TArr et, TVariadic) -> Seq.fromList <$> mapM (fromDyn et) v
-    (TArr et, TWireArray) -> Seq.fromList <$> mapM (fromDyn et) v
+    (TArr et, TArr et') -> mapM (fmap plainCell . (fromDyn et . Dyn et' <=< readCell et')) v
+    (TArr et, TVariadic) -> Seq.fromList <$> mapM (fmap plainCell . fromDyn et) v
+    (TArr et, TWireArray) -> Seq.fromList <$> mapM (fmap plainCell . fromDyn et) v
     (TTuple fs, TVariadic) -> fromDyns fs v
     (TStruct _ fs, TVariadic) -> fromDyns fs v
     (TVariadic, _) -> pure [Dyn t' v]

@@ -43,7 +43,7 @@ getCodeAndCollection :: Address -> SM (CC.Contract, Keccak256, CC.CodeCollection
 getCodeAndCollection = getCodeAndCollectionWithTypeCheck False
 
 {-# NOINLINE compilationCache #-}
-compilationCache :: IORef (LRU.LRU (Keccak256, Bool, Bool, Bool, T.Text) (StableName CC.CodeCollection, Either SolidException N.CompiledContract))
+compilationCache :: IORef (LRU.LRU (Keccak256, Bool, Bool, Bool, Bool, T.Text) (StableName CC.CodeCollection, Either SolidException N.CompiledContract))
 compilationCache = unsafePerformIO $ newIORef $ LRU.newLRU (Just 128)
 
 -- Admit the whole contract before executing any entry. Cache failures as well.
@@ -56,9 +56,10 @@ compiledContract = compiledContractFor False
 compiledContractFor :: Bool -> Address -> Keccak256 -> CC.CodeCollection -> CC.Contract -> SM N.CompiledContract
 compiledContractFor creating codeAddress hsh cc contract = do
   typed <- usesTypedHashes codeAddress
+  copies <- storageCopyForkActive
   opts <- parseOptionsForCurrentBlock
   let keepTypes = creating && parseVariablesKeepTypes opts
-      key = (hsh, parseLegacyOperatorPrecedence opts, keepTypes, typed, contract ^. CC.contractName)
+      key = (hsh, parseLegacyOperatorPrecedence opts, keepTypes, typed, copies, contract ^. CC.contractName)
       context = T.unpack $ contract ^. CC.contractName
       compilationFailure errors =
         let details = T.unpack $ T.intercalate "; " $ map (N.showErr . snd) errors
@@ -72,7 +73,7 @@ compiledContractFor creating codeAddress hsh cc contract = do
     _ -> do
       let value = if N.hasDuplicateArities contract
             then Left $ InvalidArguments context "overloads with the same arity"
-            else either (Left . compilationFailure) Right (N.compileContractCheckedWith keepTypes typed cc contract)
+            else either (Left . compilationFailure) Right (N.compileForBlock keepTypes typed copies cc contract)
       liftIO $ atomicModifyIORef' compilationCache $ \cache -> (LRU.insert key (collection, value) cache, ())
       pure value
   either throwIO pure result
@@ -143,6 +144,8 @@ internalFrame name sig fun = go sig fun []
   where
     callName = maybe name id (T.stripPrefix "super." name)
     go :: N.Sig as result -> N.Fn as result -> [N.Dyn] -> N.Fn as result
+    go (N.SigCons (N.TAlias ty st) rest) action args = \value ->
+      go rest (action value) (either (N.Dyn (N.TRef st)) (N.Dyn ty) value : args)
     go (N.SigCons ty rest) action args = \value -> go rest (action value) (N.Dyn ty value : args)
     go signature@(N.SigNil _) action args = do
       values <- traverse toValue (reverse args)

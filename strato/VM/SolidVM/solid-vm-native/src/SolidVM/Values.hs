@@ -10,7 +10,6 @@
 module SolidVM.Values where
 
 import Blockchain.SolidVM.Exception (SolidException (TypeError, InvalidArguments))
-import Blockchain.DB.SolidStorageDB
 import qualified Blockchain.Data.BlockHeader as BlockHeader
 import qualified Blockchain.SolidVM.Environment as Env
 import SolidVM.Storage
@@ -208,11 +207,11 @@ valueAsAt addr ctx t v = case (t, v) of
   (N.TStr, SString s) -> pure $ T.pack s
   (N.TUnit, SNULL) -> pure ()
   (N.TRef _, SReference p) -> pure p
-  (_, SReference p) -> N.readValWith (getSolidStorageKeyVal' addr) t p
+  (_, SReference p) -> N.readValAt addr t p
   (N.TVariadic, SVariadic vs) -> traverse (valueDynAt addr ctx) vs
   (N.TVariadic, STuple vs) -> traverse (valueDynAt addr ctx <=< weakGetVar) (V.toList vs)
   (N.TVariadic, _) -> (: []) <$> valueDynAt addr ctx v
-  (N.TArr et, SArray _ vs) -> Q.fromList <$> traverse (valueAsAt addr ctx et <=< weakGetVar) (V.toList vs)
+  (N.TArr et, SArray _ vs) -> Q.fromList <$> traverse (fmap N.plainCell . (valueAsAt addr ctx et <=< weakGetVar)) (V.toList vs)
   (N.TTuple fields, STuple vs) -> valuesAs addr ctx fields =<< traverse weakGetVar (V.toList vs)
   (N.TTuple fields, SVariadic vs) -> valuesAs addr ctx fields vs
   (N.TStruct _ fields, SStruct _ vs) -> structAs addr ctx fields vs
@@ -276,8 +275,8 @@ referenceType ctx (StoragePath (Field name : rest)) = do
   where
     descend st [] = Right st
     descend (N.SMap _ v) (Index _ : ps) = descend v ps
-    descend (N.SArray v) (Index _ : ps) = descend v ps
-    descend (N.SArray _) [Field "length"] = Right $ N.SScalar $ N.SomeTy N.TInt
+    descend (N.SArray _ v) (Index _ : ps) = descend v ps
+    descend (N.SArray _ _) [Field "length"] = Right $ N.SScalar $ N.SomeTy N.TInt
     descend (N.SStruct _ fs) (Field n : ps) =
       maybe (Left "native storage field missing") (\v -> descend v ps) $ lookup (TE.decodeUtf8 n) fs
     descend _ _ = Left "native storage path does not match its declaration"
@@ -300,7 +299,7 @@ toValue (N.Dyn t v) = case t of
   N.TWireEnum name label -> pure $ SEnumVal name label (fromIntegral v)
   N.TUnit -> pure SNULL
   N.TRef _ -> pure $ SReference v
-  N.TArr et -> SArray undeterminedType . V.fromList . map Constant <$> traverse (toValue . N.Dyn et) (toList v)
+  N.TArr et -> SArray undeterminedType . V.fromList . map Constant <$> traverse (toValue . N.Dyn et <=< N.readCell et) (toList v)
   N.TTuple fields -> STuple . V.fromList . map (Constant . snd) <$> fieldsToValues fields v
   N.TStruct name fields -> SStruct name . M.fromList . map (fmap Constant) <$> fieldsToValues fields v
   N.TVariadic -> SVariadic <$> traverse toValue v
@@ -314,4 +313,4 @@ toValue (N.Dyn t v) = case t of
 
 fieldsToValues :: N.Fields ts -> N.HL ts -> SM [(T.Text, Value)]
 fieldsToValues N.FNil N.HNil = pure []
-fieldsToValues (N.FCons name t rest) (v N.:* vs) = (:) <$> ((,) name <$> toValue (N.Dyn t v)) <*> fieldsToValues rest vs
+fieldsToValues (N.FCons name t rest) (N.HCons v vs) = (:) <$> ((,) name <$> (toValue . N.Dyn t =<< N.readCell t v)) <*> fieldsToValues rest vs

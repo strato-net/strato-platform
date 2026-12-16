@@ -107,7 +107,7 @@ renderAccepted selection cc collection = do
         (n, declaration) <- M.toList (cc ^. flFuncs),
         Right f <- [compileFunction (mkCtx cc contract) n declaration]]
         ++ [f | base <- M.elems (getTopLevelAbstracts cc),
-          FunEntry _ (Right f) <- M.elems (cFuns (mkCtx cc base))]
+          FunEntry _ (Right f) _ <- M.elems (cFuns (mkCtx cc base))]
         ++ [f | contract <- M.elems (cc ^. contracts),
           (n, declaration) <- M.toList (contract ^. functions),
           variant <- declaration : (declaration ^. funcOverload),
