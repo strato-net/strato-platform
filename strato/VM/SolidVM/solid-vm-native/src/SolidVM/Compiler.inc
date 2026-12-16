@@ -246,6 +246,12 @@ scalarCopy intoLocal sc t (S.Variable _ n)
 scalarCopy _ _ _ S.FunctionCall{} = Nothing
 scalarCopy _ sc t e
   | S.InlineBoundsCheck{} <- e = Nothing
+  | S.IndexAccess{} <- e
+  , Left _ <- compileStorage sc e
+  , scalarLocal t || isJust (tyEq t TUInt)
+  , Right (Destination u prepare) <- compileDestinationUnmetered sc True e
+  , Just Refl <- tyEq t u =
+      Just $ functionUnary (EMIT_BEGIN (\(path, get, _) -> maybe (Right <$> get) (readScalarCopy t) path) EMIT_END) prepare
   | Right _ <- compileAliasLV sc e = Nothing
   | Right (SScalar (SomeTy u), path) <- compileStorage sc e
   , Just Refl <- tyEq t u = Just (functionUnary (EMIT_BEGIN (readScalarCopy t) EMIT_END) path)
@@ -1448,7 +1454,8 @@ compileDestinationBody sc metered expression = case expression of
         values_6 <- get_3;
         when ((i_5 < 0) || (i_5 >= fromIntegral (Seq.length values_6))) $ revert "index out of bounds";
         when metered $ chargeGas 1;
-        pure (Nothing, get_3 >>= arrayGet t (fromIntegral i_5),
+        let {cell = Seq.index values_6 (fromIntegral i_5)};
+        pure (cellSlot cell, get_3 >>= arrayGet t (fromIntegral i_5),
         \value_7 -> get_3 >>= arraySet t (fromIntegral i_5) set_4 value_7)})
         EMIT_END)
       TBytes -> pure $ Destination TInt $ (CAPTURE2 prepare indexF $ \compiled_0 compiled_1 ->
@@ -1541,7 +1548,8 @@ compileAssignment sc destinationFirst metered l r
         EMIT_END)
   | S.Variable{} <- l
   , not scalarSource
-  , Right (SScalar (SomeTy t), pathOf) <- compileStorage' sc l = do
+  , Right (SScalar (SomeTy t), pathOf) <- compileStorage' sc l
+  , Nothing <- scalarCopy False sc t r = do
       valueF <- compileAs sc t r
       let pathF = if metered
             then (functionAfter 1 pathOf)
@@ -1601,6 +1609,18 @@ compileGeneralAssignment sc destinationFirst metered l r = do
         EMIT_END)
     _ -> pure (constantFunction (pureAction unitCode))
   case compileStorage sc r of
+    Left _ | Just copy <- scalarCopy False sc t r ->
+      pure $ CE t $ CAPTURE3 copy prepare extraParent $ \compiled_copy compiled_dest compiled_parent ->
+        EMIT_BEGIN (\env -> do
+          ((location, _, set), held) <- if destinationFirst
+            then (,) <$> compiled_dest env <*> compiled_copy env
+            else flip (,) <$> compiled_copy env <*> (compiled_parent env >> compiled_dest env)
+          case (location, held) of
+            (Just dst, Left src) -> Runtime.copyReference dst src >> pure (defaultOf t)
+            _ -> do
+              let value = either (const (defaultOf t)) id held
+              set value
+              pure value) EMIT_END
     Right (SScalar (SomeTy sourceTy), sourceF) -> do
       _ <- compileAs sc t r
       pure $ CE t $ (CAPTURE3 sourceF prepare extraParent $ \compiled_0 compiled_1 compiled_2 ->

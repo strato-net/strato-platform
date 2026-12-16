@@ -5,7 +5,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
-module SolidVM.Runtime (compiledContract, compiledFunction, compiledConstructor, withCallArguments, runAction, getCodeAndCollection, internalFrame, messageSignature, messageArguments, callContract, encodeArguments, hashInput, createCode, derive, createContract, copyStorage, emitContractEvent, previousBlock, proposer) where
+module SolidVM.Runtime (compiledContract, compiledFunction, compiledConstructor, withCallArguments, runAction, getCodeAndCollection, internalFrame, messageSignature, messageArguments, callContract, encodeArguments, hashInput, createCode, derive, createContract, copyStorage, copyReference, emitContractEvent, previousBlock, proposer) where
 
 import SolidVM.Model.Storable (StoragePath)
 import Blockchain.Data.RLP (RLPObject)
@@ -218,6 +218,10 @@ createContract name salt args = unwindLegacy $
 
 copyStorage :: StoragePath -> StoragePath -> SM ()
 copyStorage destination source = setVar (Constant $ SReference destination) =<< getVar (Constant $ SReference source)
+
+-- A retained reference is already the result of a read. Do not read the slot again.
+copyReference :: StoragePath -> StoragePath -> SM ()
+copyReference destination source = setVar (Constant $ SReference destination) (SReference source)
 
 emitContractEvent :: T.Text -> T.Text -> [(T.Text, N.Dyn)] -> SM ()
 emitContractEvent contractName event fields = do

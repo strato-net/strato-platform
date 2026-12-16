@@ -267,6 +267,10 @@ defaultOf = \case
 copiedField :: Ty t -> Either StoragePath t -> HL ts -> HL (t ': ts)
 copiedField t = HCons . either (storedCell t) plainCell
 
+cellSlot :: Cell t -> Maybe StoragePath
+cellSlot (Cell _ (Just (Slot path))) = Just path
+cellSlot _ = Nothing
+
 readCell :: Ty t -> Cell t -> SM t
 readCell t (Cell _ (Just (Slot path))) = readMemory t path
 readCell _ (Cell _ (Just (Shared refCell))) = liftIO (readIORef refCell)
