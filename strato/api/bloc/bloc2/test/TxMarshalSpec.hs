@@ -10,11 +10,16 @@ import BlockApps.Solidity.ArgValue
 import BlockApps.Solidity.Type
 import BlockApps.Solidity.Value
 import Blockchain.Strato.Model.Address (Address (..))
+import qualified Data.Aeson as A
 import Data.Either (isLeft)
 import qualified Data.Map.Strict as M
 import Data.Source.Map (SourceMap (..))
 import qualified Data.Vector as V
 import Test.Hspec
+
+-- | The largest uint256, the conventional "unlimited" ERC-20 approval.
+maxUint256 :: Integer
+maxUint256 = 2 ^ (256 :: Int) - 1
 
 spec :: Spec
 spec = do
@@ -96,6 +101,32 @@ spec = do
         `shouldBe` (SimpleType TypeString, ArgString "string(hello)")
     it "still infers ints for bare numeric strings (legacy)" $
       argValueToType (ArgString "123") `shouldBe` (SimpleType typeInt, ArgInt 123)
+
+  describe "max uint256 (unlimited approve) is marshaled exactly" $ do
+    it "the decimal text is 2^256-1" $
+      show maxUint256 `shouldBe` "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+    it "infers an exact int from the bare decimal string" $
+      argValueToType (ArgString "115792089237316195423570985008687907853269984665640564039457584007913129639935")
+        `shouldBe` (SimpleType typeInt, ArgInt maxUint256)
+    it "keeps a bare JSON number exact" $
+      A.decode "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+        `shouldBe` Just (ArgInt maxUint256)
+    it "marshals SMD's typed {type: uint256, value: \"<max>\"} argument exactly" $
+      case A.eitherDecode "{\"type\":\"uint256\",\"value\":\"115792089237316195423570985008687907853269984665640564039457584007913129639935\"}" of
+        Left err -> expectationFailure err
+        Right arg -> do
+          let (ty, av) = argValueToType arg
+          ty `shouldBe` SimpleType (TypeInt False (Just 32))
+          argValueToValue Nothing ty av
+            `shouldBe` Right (SimpleValue (ValueInt False (Just 32) maxUint256))
+          fmap valueToTexts (argValueToValue Nothing ty av)
+            `shouldBe` Right ["115792089237316195423570985008687907853269984665640564039457584007913129639935"]
+    it "types the uint(<max>) cast literal exactly" $
+      argValueToType (ArgString "uint(115792089237316195423570985008687907853269984665640564039457584007913129639935)")
+        `shouldBe` (SimpleType typeUInt, ArgInt maxUint256)
+    it "parses the decimal string against a declared uint256" $
+      argValueToValue Nothing (SimpleType (TypeInt False (Just 32))) (ArgString "115792089237316195423570985008687907853269984665640564039457584007913129639935")
+        `shouldBe` Right (SimpleValue (ValueInt False (Just 32) maxUint256))
 
   describe "numeric-string coercion (client sends big numbers as strings)" $ do
     it "parses an exact big integer string against TypeInt" $

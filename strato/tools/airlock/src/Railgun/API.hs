@@ -456,7 +456,7 @@ getTreeNumber = do
 -- | Get the user's Ethereum address from the vault key endpoint
 getUserAddress :: IO (Either Text Text)
 getUserAddress = do
-  vaultUrl <- fromMaybe "https://vault.blockapps.net:8093" <$> lookupEnv "VAULT_URL"
+  vaultUrl <- fromMaybe "https://vault.strato.nexus" <$> lookupEnv "VAULT_URL"
   let url = vaultUrl ++ "/strato/v2.3/key"
   request <- HTTP.parseRequest url
   let requestWithHeaders = request { HTTP.requestHeaders = [("Accept", "application/json")] }
