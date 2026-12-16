@@ -3,6 +3,7 @@
 module SolidVM.Builtins where
 
 import Blockchain.SolidVM.SM (SM)
+import Blockchain.Forks (heliumNetworkID)
 import Text.Format (format)
 import Blockchain.Data.RLP (rlpEncode)
 import qualified Blockchain.SolidVM.Exception as E
@@ -52,6 +53,15 @@ modular op ds = case flatten ds of
 
 invalidCast :: T.Text -> Ty a -> a -> SM b
 invalidCast name t value = liftIO $ throwIO $ E.InvalidArguments (T.unpack name) (format [formatValue t value])
+
+-- Helium did not recognize bytes32() before block 31000.
+checkBytes32Cast :: a -> SM a
+checkBytes32Cast value = do
+  network <- blockChainId
+  height <- blockNumber
+  if network == heliumNetworkID && height < 31000
+    then liftIO $ throwIO $ E.UnknownVariable "getVariableOfName" "bytes32"
+    else pure value
 
 parseInteger :: T.Text -> Integer -> SM Integer
 parseInteger value base = MeteredCasts.int (value, base)

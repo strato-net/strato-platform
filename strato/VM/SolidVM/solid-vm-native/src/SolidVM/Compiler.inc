@@ -1904,7 +1904,10 @@ compileCall sc callee args = case callee of
     castValue :: T.Text -> Maybe Int -> C (CE ls)
     castValue k size = case args of
       [x] -> do
-        CE t raw <- compileE sc x
+        CE t arg <- compileE sc x
+        let raw = case callee of
+              S.Variable _ "bytes32" -> functionUnary (EMIT_BEGIN Builtins.checkBytes32Cast EMIT_END) arg
+              _ -> arg
         case (k, t) of
           ("address", TAddr) -> pure $ CE TAddr (functionUnary (typedUnary t TAddr (EMIT_BEGIN MeteredCasts.address EMIT_END)) raw)
           ("address", TContract _) -> pure $ CE TAddr (functionUnary (typedUnary t TAddr (EMIT_BEGIN MeteredCasts.address EMIT_END)) raw)
