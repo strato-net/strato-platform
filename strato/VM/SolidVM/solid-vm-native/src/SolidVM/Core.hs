@@ -713,7 +713,7 @@ deleteLocal t set = SM.storageCopyForkActive >>= \case
   True -> memoryLocal t (defaultOf t) >>= set
 
 deleteStorage :: SType -> StoragePath -> SM ()
-deleteStorage st path = SM.storageCopyForkActive >>= \case
+deleteStorage st path = SM.recursiveDeleteForkActive >>= \case
   False -> writeBasic path BDefault
   True -> clearStorage st path
 

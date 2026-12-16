@@ -26,6 +26,7 @@ module Blockchain.SolidVM.SM
     rlpForkValues,
     memoryReferenceForkActive,
     storageCopyForkActive,
+    recursiveDeleteForkActive,
     CallInfo (..),
     SState (..),
     SM,
@@ -101,7 +102,7 @@ import Blockchain.EthConf (ethConf)
 import qualified Blockchain.EthConf.Model as Conf
 import qualified Blockchain.SolidVM.Environment as Env
 import Blockchain.SolidVM.CodeCollectionDB
-import Blockchain.Forks (isOperatorPrecedenceForkActive, isConstructorPublicationForkActive, isRlpEncodeForkActive, isCaughtFailureForkActive, isArgReferenceForkActive, isCodelessImportForkActive, isMemoryReferenceForkActive, isStorageCopyForkActive, isVariableTypeForkActive, isTypedHashesForkActive, upquarkNetworkID)
+import Blockchain.Forks (isOperatorPrecedenceForkActive, isConstructorPublicationForkActive, isRlpEncodeForkActive, isCaughtFailureForkActive, isArgReferenceForkActive, isCodelessImportForkActive, isMemoryReferenceForkActive, isStorageCopyForkActive, isRecursiveDeleteForkActive, isVariableTypeForkActive, isTypedHashesForkActive, upquarkNetworkID)
 import Blockchain.SolidVM.Exception
 import Blockchain.Data.VmTrace
 import Blockchain.SolidVM.GasInfo
@@ -1303,6 +1304,10 @@ memoryReferenceForkActive =
 storageCopyForkActive :: (Functor m, Mod.Accessible Env.Environment m) => m Bool
 storageCopyForkActive =
   isStorageCopyForkActive . blockHeaderBlockNumber . Env.blockHeader <$> Mod.access (Mod.Proxy @Env.Environment)
+
+recursiveDeleteForkActive :: (Functor m, Mod.Accessible Env.Environment m) => m Bool
+recursiveDeleteForkActive =
+  isRecursiveDeleteForkActive . blockHeaderBlockNumber . Env.blockHeader <$> Mod.access (Mod.Proxy @Env.Environment)
 
 -- The code address owns the version, even under delegatecall. A storage
 -- field starting with a digit cannot be declared by a SolidVM contract.

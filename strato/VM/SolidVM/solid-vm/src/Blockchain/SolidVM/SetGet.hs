@@ -759,13 +759,15 @@ deleteByType :: MonadSM m => Variable -> m ()
 deleteByType variable = do
   contract <- getCurrentContract
   (_, cc) <- getCurrentCodeCollection
+  let deleteStorage path fallback = do
+        recursive <- recursiveDeleteForkActive
+        declared <- storageValueType path
+        case declared <|> fallback of
+          Just t | recursive -> clearStorage cc contract t path
+          _ -> writeSlot path MS.BDefault
   case variable of
-    Constant (SReference path) -> storageValueType path >>= \case
-      Just t -> clearStorage cc contract t path
-      Nothing -> writeSlot path MS.BDefault
-    TypedVariable t (Constant (SReference path)) -> (<|> Just t) <$> storageValueType path >>= \case
-      Just declared -> clearStorage cc contract declared path
-      Nothing -> writeSlot path MS.BDefault
+    Constant (SReference path) -> deleteStorage path Nothing
+    TypedVariable t (Constant (SReference path)) -> deleteStorage path (Just t)
     TypedVariable t inner -> notAPlace inner >> (setVar inner =<< createDefaultValueWith visit cc contract t)
     Variable t _ | t /= undeterminedType -> notAPlace variable >> (setVar variable =<< createDefaultValueWith visit cc contract t)
     Variable _ _ -> notAPlace variable >> (setVar variable . defaultOfKind =<< getVar variable)
