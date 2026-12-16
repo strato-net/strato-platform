@@ -55,9 +55,90 @@ spec = describe "caught-failure activation" $ do
     isCaughtFailureForkActive activation `shouldBe` True
     isCaughtFailureForkActive (activation + 1) `shouldBe` True
 
+  it "charges for failed calls and each bound catch parameter" $ runContext $ do
+    deploy activation $ T.unlines
+      [ "contract Probe { error Fail(string reason, uint code);"
+      , "  function fail() internal returns (uint) { require(false, \"bad\"); return 0; }"
+      , "  function one() returns (uint) { try fail() returns (uint x) { return 0; } catch Error(string memory reason) { return 1; } }"
+      , "  function two() returns (uint) { try { revert Fail(\"bad\", 42); } catch Fail(reason, code) { return 1; } return 0; }"
+      , "}"
+      ]
+    forM_ [("one", 18), ("two", 10)] $ \(name, cost) -> do
+      let run budget = call $ def & callCodeAddress .~ 0x2000 & callFuncName .~ name
+            & callArgs %~ atHeight activation & callArgs . argsGas .~ Gas budget
+      short <- run (cost - 1)
+      enough <- run cost
+      liftIO $ do
+        case erException short of
+          Just (Left TooMuchGas{}) -> pure ()
+          other -> expectationFailure $ "expected out of gas, got " ++ show other
+        returnedInteger enough `shouldBe` Just 1
+
+  it "matches a custom error named Error before choosing the fallback" $ runContext $ do
+    deploy activation $ T.unlines
+      [ "contract Probe { error Error(string message);"
+      , "  function fail() internal returns (uint) { revert Error(\"custom\"); return 0; }"
+      , "  function probe() returns (string) { try fail() returns (uint n) { return \"ok\"; }"
+      , "    catch Error(string memory reason) { return reason; } catch { return \"fallback\"; } }"
+      , "}"
+      ]
+    result <- invoke activation "probe"
+    liftIO $ show (erReturnVal result) `shouldBe` "Just (SString \"custom\")"
+
+  it "distinguishes a file-level error from one declared on the contract" $ runContext $ do
+    deploy activation $ T.unlines
+      [ "error Denied(string message); contract Probe {"
+      , "  function probe() returns (string) { try { revert Denied(\"bad\"); } catch Denied(reason) { return reason; } return \"ok\"; }"
+      , "}"
+      ]
+    result <- invoke activation "probe"
+    liftIO $ erException result `shouldBe` Just (Left (RevertError "REVERT: to initial state" "Denied"))
+
+  it "checks a caught string when read and permits overwriting it" $ runContext $ do
+    deploy activation $ T.unlines
+      [ "contract Target { error Denied(uint code); error Empty(); error Other(uint code);"
+      , "  function fail() external { revert Denied(42); }"
+      , "  function empty() external { revert Empty(); }"
+      , "  function other() external { revert Other(42); } }"
+      , "contract Probe { error Denied(string message); error Empty(string message); Target target; constructor() { target = new Target(); }"
+      , "  function probe() returns (uint) { try { target.fail(); } catch Denied(reason) { return 1; } return 0; }"
+      , "  function readArg() returns (string) { try { target.fail(); } catch Denied(reason) { return reason; } return \"ok\"; }"
+      , "  function absent() returns (string) { try { target.empty(); } catch Empty(reason) { return reason; } return \"ok\"; }"
+      , "  function overwrite() returns (string) { try { target.fail(); } catch Denied(reason) { reason = \"assigned\"; return reason; } return \"ok\"; }"
+      , "  function missing() returns (uint) { try { target.other(); } catch Other(code) { return 1; } return 0; }"
+      , "}"
+      ]
+    result <- invoke activation "probe"
+    liftIO $ returnedInteger result `shouldBe` Just 1
+    forM_ ["readArg", "absent"] $ \method -> do
+      invalid <- invoke activation method
+      liftIO $ erException invalid `shouldBe` Just (Left (TypeError "invalid catch argument" "reason"))
+    overwritten <- invoke activation "overwrite"
+    liftIO $ show (erReturnVal overwritten) `shouldBe` "Just (SString \"assigned\")"
+    missing <- invoke activation "missing"
+    liftIO $ erException missing `shouldBe` Just (Left (InvalidArguments "Invalid error type." "Other"))
+
   let boundaries = [("before", activation - 1, False), ("at", activation, True), ("after", activation + 1, True)]
       historical = [("historical block 355722", 355722, False) | activation > 355722]
   forM_ (filter (\(_, height, _) -> height >= 0) (historical ++ boundaries)) $ \(label, height, atomic) -> do
+    it (label ++ " preserves a caught reason through a custom error") $ runContext $ do
+      deploy height $ T.unlines
+        [ "contract Probe { error Denied(string reason);"
+        , "  function fail() internal returns (uint) { require(false, \"denied\"); return 0; }"
+        , "  function probe() returns (string) {"
+        , "    try {"
+        , "      try fail() returns (uint value) { return \"success\"; }"
+        , "      catch Error(string memory reason) { revert Denied(reason); }"
+        , "      catch { return \"fallback\"; }"
+        , "    } catch Denied(message) { return message; }"
+        , "  }"
+        , "}"
+        ]
+      result <- invoke height "probe"
+      liftIO $ do
+        erException result `shouldBe` Nothing
+        show (erReturnVal result) `shouldBe` "Just (SString \"denied\")"
+
     it (label ++ ": replays approval followed by a caught failure") $ runContext $ do
       deploy height $ T.unlines
         [ "contract Token {"

@@ -121,6 +121,7 @@ test-suite caught-failure-fork-check
   main-is: ForkMain.hs
   other-modules:
       CaughtFailureForkSpec
+      TypedHashesForkSpec
   hs-source-dirs:
       fork-test
       tests
@@ -180,6 +181,7 @@ test-suite solid-vm-spec
       StaticAnalysisSpec
       StorageCopyForkSpec
       TypecheckerSpec
+      TypedHashesForkSpec
       Paths_solid_vm
   hs-source-dirs:
       tests/
