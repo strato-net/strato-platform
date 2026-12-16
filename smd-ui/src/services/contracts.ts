@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import { env } from "@/lib/env";
 import { runtime } from "@/lib/env";
+import { explainTxError } from "@/lib/txErrors";
 import { strip0x } from "@/services/userWallets";
 
 export interface XabiFunc {
@@ -370,7 +371,7 @@ async function pollTransactionResult(hash: string, maxAttempts = 30): Promise<an
     const result = Array.isArray(data) ? data[0] : data;
     if (result?.status === "Success") return result;
     if (result?.status === "Failure") {
-      throw new Error(result.txResult?.message || "Transaction failed");
+      throw new Error(explainTxError(result.txResult?.message || "Transaction failed"));
     }
     await new Promise((r) => setTimeout(r, 2000));
   }
@@ -409,7 +410,7 @@ export async function submitStratoTx(
     return pollTransactionResult(result.hash);
   }
   if (result.status === "Failure") {
-    throw new Error(result.txResult?.message || "Transaction failed");
+    throw new Error(explainTxError(result.txResult?.message || "Transaction failed"));
   }
   return result;
 }

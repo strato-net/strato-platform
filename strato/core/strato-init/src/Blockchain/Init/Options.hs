@@ -46,7 +46,7 @@ defineFlag "nodeHost" ("" :: String) "The node's public host name, from which th
 
 defineFlag "svmTrace" (False :: Bool) "Enable verbose logging in SolidVM"
 
-defineFlag "vaultUrl" "https://vault.blockapps.net:8093/strato/v2.3" "URL of the shared vault service"
+defineFlag "vaultUrl" "https://vault.strato.nexus/strato/v2.3" "URL of the shared vault service"
 
 defineFlag "vaultTimeoutSec" (12 :: Int) "HTTP response timeout (seconds) for vault-wrapper signature / key requests"
 

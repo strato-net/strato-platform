@@ -126,6 +126,7 @@ Staking activation is set per network in `ethconf.yaml` (`networkConfig`), with 
 |---|---|
 | `app.strato.nexus`, `app.testnet.strato.nexus` | STRATO app and public node APIs |
 | `noderpc.strato.nexus/rpc` | Public mainnet JSON-RPC |
+| `vault.strato.nexus` | Shared Vault, the node default (`--vaultUrl`) |
 | `stratoscan.strato.nexus`, `stratoscan.testnet.strato.nexus` | Block explorer |
 | `monitor.strato.nexus`, `monitor.testnet.strato.nexus` | Network monitor |
 | `docs.strato.nexus` | This documentation |
@@ -134,5 +135,5 @@ Staking activation is set per network in `ethconf.yaml` (`networkConfig`), with 
 Shared services still run on `blockapps.net`:
 
 - **`keycloak.blockapps.net`:** the OIDC provider, realm `mercata`.
-- **`vault.blockapps.net:8093`:** the shared Vault and the node default.
+- **`vault.blockapps.net:8093`:** the old address of the shared Vault, still used by nodes set up with an older default. It is being retired; move those nodes to `vault.strato.nexus`.
 - **`support.blockapps.net`:** where you request OAuth client credentials.

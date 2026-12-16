@@ -1,4 +1,4 @@
-module Blockchain.SolidVM.Builtins.Hashing (keccak256, keccak256Hex, sha256, ripemd160, base64encode, base64urlencode, hashHex, base64String) where
+module Blockchain.SolidVM.Builtins.Hashing (keccak256, keccak256RLP, sha256, ripemd160, base64encode, base64urlencode, hashHex, base64String) where
 
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as BC
@@ -15,8 +15,8 @@ import qualified Data.ByteString.Base64.URL as B64URL
 keccak256 :: B.ByteString -> B.ByteString
 keccak256 = keccak256ToByteString . hash
 
-keccak256Hex :: RLPObject -> String
-keccak256Hex = keccak256ToHex . hash . rlpSerialize
+keccak256RLP :: RLPObject -> B.ByteString
+keccak256RLP = keccak256 . rlpSerialize
 
 sha256, ripemd160, base64encode, base64urlencode :: B.ByteString -> B.ByteString
 sha256 = SHA256.hash

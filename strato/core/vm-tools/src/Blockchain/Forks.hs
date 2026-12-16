@@ -39,8 +39,12 @@ module Blockchain.Forks
     codelessImportForkBlock,
     isCodelessImportForkActive,
     storageCopyForkBlock,
+    recursiveDeleteForkBlock,
+    isRecursiveDeleteForkActive,
     variableTypeForkBlock,
     isVariableTypeForkActive,
+    typedHashesForkBlock,
+    isTypedHashesForkActive,
     isStorageCopyForkActive,
     forkNotScheduled,
     heliumNetworkID,
@@ -375,6 +379,7 @@ isCodelessImportForkActive blockNum =
 -- local names its place; what passes between contracts is a copy; delete
 -- clears everything inside. It needs 'isMemoryReferenceForkActive' at the same
 -- height or earlier.
+-- On Upquark, recursive deletion has its own activation at 'recursiveDeleteForkBlock'.
 storageCopyForkBlock :: Integer -> Integer
 storageCopyForkBlock net
   | net == heliumNetworkID = 1265000
@@ -385,6 +390,17 @@ storageCopyForkBlock net
 isStorageCopyForkActive :: Integer -> Bool
 isStorageCopyForkActive blockNum =
   blockNum >= storageCopyForkBlock (Conf.networkID $ networkConfig ethConf)
+
+-- Upquark activated storage copying without recursive delete. At block
+-- 1107105, deleting orders[58] cleared one slot and left its fields intact.
+recursiveDeleteForkBlock :: Integer -> Integer
+recursiveDeleteForkBlock net
+  | net == upquarkNetworkID = forkNotScheduled
+  | otherwise = storageCopyForkBlock net
+
+isRecursiveDeleteForkActive :: Integer -> Bool
+isRecursiveDeleteForkActive blockNum =
+  blockNum >= recursiveDeleteForkBlock (Conf.networkID $ networkConfig ethConf)
 
 -- | Block from which source is refused when it assigns one variable to
 -- another of a different type, or compares the two with @==@ or @!=@.
@@ -404,6 +420,17 @@ variableTypeForkBlock net
 isVariableTypeForkActive :: Integer -> Bool
 isVariableTypeForkActive blockNum =
   blockNum >= variableTypeForkBlock (Conf.networkID $ networkConfig ethConf)
+
+-- New code collections on the fork rehearsal network use typed hashes.
+-- No activation is scheduled on a live network.
+typedHashesForkBlock :: Integer -> Integer
+typedHashesForkBlock net
+  | net == forktestNetworkID = forktestForkBlock
+  | otherwise = forkNotScheduled
+
+isTypedHashesForkActive :: Integer -> Bool
+isTypedHashesForkActive blockNum =
+  blockNum >= typedHashesForkBlock (Conf.networkID $ networkConfig ethConf)
 
 -- | Publish SolidVM runtime code only after construction succeeds.
 constructorPublicationForkBlock :: Integer -> Integer

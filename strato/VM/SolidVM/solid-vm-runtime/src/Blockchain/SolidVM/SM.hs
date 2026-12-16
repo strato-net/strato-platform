@@ -26,6 +26,9 @@ module Blockchain.SolidVM.SM
     rlpForkValues,
     memoryReferenceForkActive,
     storageCopyForkActive,
+    rejectUnsetIndex,
+    invalidUnsetIndex,
+    recursiveDeleteForkActive,
     CallInfo (..),
     SState (..),
     SM,
@@ -39,6 +42,8 @@ module Blockchain.SolidVM.SM
     getCurrentCodeAddress,
     withCallInfo,
     withContractConstruction,
+    setHashVersion,
+    usesTypedHashes,
     assertNotConstructing,
     getCodeHashForDerivation,
     withStaticCallInfo,
@@ -99,7 +104,7 @@ import Blockchain.EthConf (ethConf)
 import qualified Blockchain.EthConf.Model as Conf
 import qualified Blockchain.SolidVM.Environment as Env
 import Blockchain.SolidVM.CodeCollectionDB
-import Blockchain.Forks (isOperatorPrecedenceForkActive, isConstructorPublicationForkActive, isRlpEncodeForkActive, isCaughtFailureForkActive, isArgReferenceForkActive, isCodelessImportForkActive, isMemoryReferenceForkActive, isStorageCopyForkActive, isVariableTypeForkActive)
+import Blockchain.Forks (isOperatorPrecedenceForkActive, isConstructorPublicationForkActive, isRlpEncodeForkActive, isCaughtFailureForkActive, isArgReferenceForkActive, isCodelessImportForkActive, isMemoryReferenceForkActive, isStorageCopyForkActive, isRecursiveDeleteForkActive, isVariableTypeForkActive, isTypedHashesForkActive, heliumNetworkID, upquarkNetworkID)
 import Blockchain.SolidVM.Exception
 import Blockchain.Data.VmTrace
 import Blockchain.SolidVM.GasInfo
@@ -612,6 +617,7 @@ toMaybe False _ = Nothing
 
 getVariableOfName :: MonadSM m => SolidString -> m Variable
 getVariableOfName name = do
+  rlpBuiltin <- if name == "keccak256RLP" then getCurrentCodeAddress >>= usesTypedHashes else pure False
   cStack <- Mod.get (Mod.Proxy @[CallInfo])
   let currentCallInfo =
         case cStack of
@@ -663,7 +669,7 @@ getVariableOfName name = do
       maybeBuiltinFunction :: Maybe Variable
       maybeBuiltinFunction =
         toMaybe
-          ( name
+          ( rlpBuiltin || name
               `elem` [ "address",
                        "account",
                        "uint",
@@ -1263,7 +1269,9 @@ parseOptionsForCurrentBlock = do
   pure defaultParseOptions
     { parseLegacyOperatorPrecedence = not (isOperatorPrecedenceForkActive blockNum),
       parseCheckImportTargets = isCodelessImportForkActive blockNum,
-      parseVariablesKeepTypes = isVariableTypeForkActive blockNum
+      parseVariablesKeepTypes = isVariableTypeForkActive blockNum,
+      parseTypedHashes = isTypedHashesForkActive blockNum,
+      parseUpquarkBlock = if Conf.networkID (Conf.networkConfig ethConf) == upquarkNetworkID then Just blockNum else Nothing
     }
 
 -- | Values as 'rlpEncodeValue' should see them at the current block: before
@@ -1293,11 +1301,39 @@ memoryReferenceForkActive :: (Functor m, Mod.Accessible Env.Environment m) => m 
 memoryReferenceForkActive =
   isMemoryReferenceForkActive . blockHeaderBlockNumber . Env.blockHeader <$> Mod.access (Mod.Proxy @Env.Environment)
 
+-- Blocks before 25000 on helium have TXs that relied on the buggy behavior, so preserve it there
+rejectUnsetIndex :: MonadSM m => m Bool
+rejectUnsetIndex
+  | Conf.networkID (Conf.networkConfig ethConf) == heliumNetworkID =
+      (< 25000) . blockHeaderBlockNumber . Env.blockHeader <$> getEnv
+  | otherwise = pure False
+
+invalidUnsetIndex :: MS.StoragePath -> SolidException
+invalidUnsetIndex path = TypeError "invalid index" $ T.unpack (renderValueShallow (SReference path))
+
 -- | Whether data is copied by Solidity's rules at the block being executed.
 -- See 'isStorageCopyForkActive'.
 storageCopyForkActive :: (Functor m, Mod.Accessible Env.Environment m) => m Bool
 storageCopyForkActive =
   isStorageCopyForkActive . blockHeaderBlockNumber . Env.blockHeader <$> Mod.access (Mod.Proxy @Env.Environment)
+
+recursiveDeleteForkActive :: (Functor m, Mod.Accessible Env.Environment m) => m Bool
+recursiveDeleteForkActive =
+  isRecursiveDeleteForkActive . blockHeaderBlockNumber . Env.blockHeader <$> Mod.access (Mod.Proxy @Env.Environment)
+
+-- The code address owns the version, even under delegatecall. A storage
+-- field starting with a digit cannot be declared by a SolidVM contract.
+versionSlot :: MS.StoragePath
+versionSlot = MS.singleton "0solidvmVersion"
+
+setHashVersion :: MonadSM m => Address -> Bool -> m ()
+setHashVersion address typed =
+  when typed $ putSolidStorageKeyVal' address versionSlot (MS.BInteger 1)
+
+usesTypedHashes :: MonadSM m => Address -> m Bool
+usesTypedHashes address = do
+  active <- isTypedHashesForkActive . blockHeaderBlockNumber . Env.blockHeader <$> getEnv
+  if active then (== MS.BInteger 1) <$> getSolidStorageKeyVal' address versionSlot else pure False
 
 getCodeAndCollection :: MonadSM m => Address -> m (CC.Contract, Keccak256, CC.CodeCollection)
 getCodeAndCollection = getCodeAndCollectionWithTypeCheck True
@@ -1307,7 +1343,8 @@ getCodeAndCollectionWithTypeCheck typeCheck address' = do
   (contractName', ch) <- getContractNameAndHash address'
   isRunningTests <- Env.runningTests <$> getEnv
   opts <- parseOptionsForCurrentBlock
-  cc <- codeCollectionFromHashWith opts isRunningTests typeCheck ch
+  typed <- usesTypedHashes address'
+  cc <- codeCollectionFromHashWith (opts {parseTypedHashes = typed}) isRunningTests typeCheck ch
   let !contract' = fromMaybe (throw (MissingType "getCodeAndCollection" (labelToString contractName'))) $ M.lookup contractName' $ cc ^. CC.contracts
   return (contract', ch, cc)
 
