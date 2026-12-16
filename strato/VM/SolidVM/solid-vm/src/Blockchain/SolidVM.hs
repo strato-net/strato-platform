@@ -37,7 +37,7 @@ import qualified Blockchain.Data.BlockHeader as BlockHeader
 import Blockchain.Data.VmTrace
 import Blockchain.Data.ExecResults
 import qualified Control.Monad.Composable.StateDB as MP
-import Blockchain.Forks (isArgumentTypeForkActive, isEmitArgForkActive)
+import Blockchain.Forks (isArgumentTypeForkActive, isEmitArgForkActive, isOverloadDispatchForkActive)
 import Blockchain.SolidVM.Builtins.ABI.Values.Metered (abiDecode)
 import qualified Blockchain.SolidVM.Builtins as Builtins
 import qualified Blockchain.SolidVM.Builtins.Casts as Casts
@@ -478,6 +478,8 @@ call' from to' fnCalltype functionName valList = do
         else pure to'
   let shouldPushSender = bool False (fnCalltype /= CC.DelegateCall) isExternal
       currentReadOnly = maybe False readOnly currentCall
+  -- Consensus-visible: see 'isOverloadDispatchForkActive'.
+  overloadDispatch <- isOverloadDispatchForkActive . BlockHeader.number . Env.blockHeader <$> getEnv
   (contract, hsh, cc) <- getCodeAndCollection codeAddress
 
   unless (maybe False ((storageAddress ==) . currentAddress) currentCall) $
@@ -527,10 +529,13 @@ call' from to' fnCalltype functionName valList = do
       -- The functions of a name that this caller may run: from another
       -- contract, the public and external ones. The first stands for the
       -- name and carries the rest as its overloads.
+      -- Before the fork only the first one's visibility counts, and it keeps
+      -- every overload.
       callable candidate = not isExternal || candidate ^. CC.funcVisibility `notElem` [Just CC.Private, Just CC.Internal]
       reachable declared = case filter callable (declared : CC._funcOverload declared) of
-        [] -> throw (UnknownFunction "logFunctionCall" (labelToString functionName))
-        first : others -> pure first {CC._funcOverload = others}
+        first : others | overloadDispatch -> pure first {CC._funcOverload = others}
+        _ | not overloadDispatch && callable declared -> pure declared
+        _ -> throw (UnknownFunction "logFunctionCall" (labelToString functionName))
 
       -- A delegatecall shares the caller's storage, so array, struct and
       -- mapping references stay live. A value-typed reference is read now.
@@ -556,7 +561,7 @@ call' from to' fnCalltype functionName valList = do
         resolvedValList <- resolveArgs shouldPushSender theFunction valList
         -- An overloaded name runs the function that matches the arguments.
         (matched, vals, validation) <-
-          if null (CC._funcOverload theFunction)
+          if not overloadDispatch || null (CC._funcOverload theFunction)
             then pure (theFunction, resolvedValList, NeedsValidation)
             else validateFunctionArguments cc contract theFunction resolvedValList >>= \case
               Just (overload, vals') -> pure (overload, vals', validatedCallMode overload vals')
