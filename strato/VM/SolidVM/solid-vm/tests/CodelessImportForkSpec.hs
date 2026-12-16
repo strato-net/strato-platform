@@ -93,18 +93,18 @@ spec = describe "codeless-import activation" $ do
         Just (SIntegral n) -> Just (n :: Integer)
         _ -> Nothing
       library n = T.concat ["contract Library { function answer() public returns (uint) { return ", n, "; } function kill() public { selfdestruct(msg.sender); } }"]
-      redeployed from = do
-        first <- deploy from 0xdead "Library" $ library "1"
-        created <- deploy from 0x2000 "Probe" "import <dead>; contract Probe is Library {}"
-        earlier <- invoke from 0x2000 "answer"
-        destroyed <- invoke from 0xdead "kill"
-        second <- deploy from 0xdead "Library" $ library "2"
-        _ <- invoke from 0x2000 "answer"
+      redeployed start = do
+        first <- deploy start 0xdead "Library" $ library "1"
+        created <- deploy start 0x2000 "Probe" "import <dead>; contract Probe is Library {}"
+        earlier <- invoke start 0x2000 "answer"
+        destroyed <- invoke start 0xdead "kill"
+        second <- deploy start 0xdead "Library" $ library "2"
+        _ <- invoke start 0x2000 "answer"
         later <- invoke activation 0x2000 "answer"
         liftIO $ do
           (first, created, erException destroyed, second) `shouldBe` (True, True, Nothing, True)
           -- Before activation the first answer is whatever this node has cached.
-          (if from < activation then Just 1 else answer earlier, answer later) `shouldBe` (Just 1, Just 2)
+          (if start < activation then Just 1 else answer earlier, answer later) `shouldBe` (Just 1, Just 2)
   it "runs the code an imported address holds now" $ runContext $ redeployed activation
   when (activation > 0) $
     it "runs the code an imported address holds now, changed before activation" $ runContext $ redeployed (activation - 1)

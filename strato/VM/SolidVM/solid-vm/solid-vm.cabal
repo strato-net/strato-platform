@@ -95,6 +95,7 @@ test-suite arg-reference-fork-check
   other-modules:
       ArgReferenceForkSpec
       CodelessImportForkSpec
+      OverloadDispatchForkSpec
       StorageCopyForkSpec
   hs-source-dirs:
       fork-test
@@ -176,6 +177,7 @@ test-suite solid-vm-spec
       CodelessImportForkSpec
       ErrorHandlingSpec
       OptimizerSpec
+      OverloadDispatchForkSpec
       SolidVMSpec
       Spec
       StaticAnalysisSpec
