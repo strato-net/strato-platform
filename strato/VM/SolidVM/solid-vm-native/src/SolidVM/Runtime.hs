@@ -5,7 +5,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
-module SolidVM.Runtime (compiledContract, compiledFunction, constructorStage, runAction, getCodeAndCollection, internalFrame, messageSignature, messageArguments, callContract, encodeArguments, hashInput, createCode, derive, createContract, copyStorage, emitContractEvent, previousBlock, proposer) where
+module SolidVM.Runtime (compiledContract, compiledFunction, compiledConstructor, withCallArguments, runAction, getCodeAndCollection, internalFrame, messageSignature, messageArguments, callContract, encodeArguments, hashInput, createCode, derive, createContract, copyStorage, copyReference, emitContractEvent, previousBlock, proposer) where
 
 import SolidVM.Model.Storable (StoragePath)
 import Blockchain.Data.RLP (RLPObject)
@@ -43,19 +43,23 @@ getCodeAndCollection :: Address -> SM (CC.Contract, Keccak256, CC.CodeCollection
 getCodeAndCollection = getCodeAndCollectionWithTypeCheck False
 
 {-# NOINLINE compilationCache #-}
-compilationCache :: IORef (LRU.LRU (Keccak256, Bool, T.Text) (StableName CC.CodeCollection, Either SolidException N.CompiledContract))
+compilationCache :: IORef (LRU.LRU (Keccak256, Bool, Bool, Bool, Bool, T.Text) (StableName CC.CodeCollection, Either SolidException N.CompiledContract))
 compilationCache = unsafePerformIO $ newIORef $ LRU.newLRU (Just 128)
 
 -- Admit the whole contract before executing any entry. Cache failures as well.
 -- An entry is used only for the collection it was compiled from: once the
 -- collection is recompiled, for a changed import say, so is the contract.
-compiledContract :: Keccak256 -> CC.CodeCollection -> CC.Contract -> SM N.CompiledContract
-compiledContract hsh cc contract = do
+compiledContract :: Address -> Keccak256 -> CC.CodeCollection -> CC.Contract -> SM N.CompiledContract
+compiledContract = compiledContractFor False
+
+-- The variable type fork applies at creation. Stored contracts remain callable.
+compiledContractFor :: Bool -> Address -> Keccak256 -> CC.CodeCollection -> CC.Contract -> SM N.CompiledContract
+compiledContractFor creating codeAddress hsh cc contract = do
+  typed <- usesTypedHashes codeAddress
+  copies <- storageCopyForkActive
   opts <- parseOptionsForCurrentBlock
-  let key = (hsh, parseLegacyOperatorPrecedence opts, contract ^. CC.contractName)
-      duplicateArities f =
-        let arities = map (length . CC._funcArgs) (f : CC._funcOverload f)
-         in length arities /= M.size (M.fromList [(a, ()) | a <- arities])
+  let keepTypes = creating && parseVariablesKeepTypes opts
+      key = (hsh, parseLegacyOperatorPrecedence opts, keepTypes, typed, copies, contract ^. CC.contractName)
       context = T.unpack $ contract ^. CC.contractName
       compilationFailure errors =
         let details = T.unpack $ T.intercalate "; " $ map (N.showErr . snd) errors
@@ -67,32 +71,28 @@ compiledContract hsh cc contract = do
   result <- case cached of
     Just (compiledFrom, value) | compiledFrom == collection -> pure value
     _ -> do
-      let value = if any duplicateArities (M.elems (contract ^. CC.functions))
+      let value = if N.hasDuplicateArities contract
             then Left $ InvalidArguments context "overloads with the same arity"
-            else either (Left . compilationFailure) Right (N.compileContractChecked cc contract)
+            else either (Left . compilationFailure) Right (N.compileForBlock keepTypes typed copies cc contract)
       liftIO $ atomicModifyIORef' compilationCache $ \cache -> (LRU.insert key (collection, value) cache, ())
       pure value
   either throwIO pure result
 
-compiledFunction :: Keccak256 -> CC.CodeCollection -> CC.Contract -> T.Text -> CC.Func -> SM N.Fun
-compiledFunction hsh cc contract name selected = do
-  compiled <- compiledContract hsh cc contract
+compiledFunction :: Address -> Keccak256 -> CC.CodeCollection -> CC.Contract -> T.Text -> CC.Func -> SM N.Fun
+compiledFunction address hsh cc contract name selected = do
+  compiled <- compiledContract address hsh cc contract
   let entryName = if M.member name (contract ^. CC.functions) then name else "fallback"
       key = entryName <> "/" <> T.pack (show (length (CC._funcArgs selected)))
   case M.lookup key (N.ccFuns compiled) of
     Just (Right fun) -> pure fun
     _ -> throwIO $ InternalError ("compiled function unavailable: " ++ T.unpack key)
 
-constructorStage :: Keccak256 -> CC.CodeCollection -> CC.Contract -> T.Text -> SM N.Fun
-constructorStage hsh cc contract stage = do
-  compiled <- compiledContract hsh cc contract
-  let selected = case stage of
-        "<initializers>" -> Just (N.ccInitializers compiled)
-        "<constructor>" -> N.ccConstructor compiled
-        parent -> M.lookup parent (N.ccParentArguments compiled)
-  case selected of
-    Just (Right fun) -> pure fun
-    _ -> throwIO $ InternalError ("compiled constructor stage unavailable: " ++ T.unpack stage)
+compiledConstructor :: Address -> Keccak256 -> CC.CodeCollection -> CC.Contract -> SM N.Fun
+compiledConstructor address hsh cc contract = do
+  compiled <- compiledContractFor True address hsh cc contract
+  case N.ccConstructor compiled of
+    Right fun -> pure fun
+    Left _ -> throwIO $ InternalError "compiled constructor unavailable"
 
 runAction ::
   CC.CodeCollection -> CC.Contract -> T.Text -> N.Fun -> ValList -> SM (Maybe Value)
@@ -144,6 +144,8 @@ internalFrame name sig fun = go sig fun []
   where
     callName = maybe name id (T.stripPrefix "super." name)
     go :: N.Sig as result -> N.Fn as result -> [N.Dyn] -> N.Fn as result
+    go (N.SigCons (N.TAlias ty st) rest) action args = \value ->
+      go rest (action value) (either (N.Dyn (N.TRef st)) (N.Dyn ty) value : args)
     go (N.SigCons ty rest) action args = \value -> go rest (action value) (N.Dyn ty value : args)
     go signature@(N.SigNil _) action args = do
       values <- traverse toValue (reverse args)
@@ -217,6 +219,10 @@ createContract name salt args = unwindLegacy $
 copyStorage :: StoragePath -> StoragePath -> SM ()
 copyStorage destination source = setVar (Constant $ SReference destination) =<< getVar (Constant $ SReference source)
 
+-- A retained reference is already the result of a read. Do not read the slot again.
+copyReference :: StoragePath -> StoragePath -> SM ()
+copyReference destination source = setVar (Constant $ SReference destination) (SReference source)
+
 emitContractEvent :: T.Text -> T.Text -> [(T.Text, N.Dyn)] -> SM ()
 emitContractEvent contractName event fields = do
   (_, collection) <- getCurrentCodeCollection
@@ -224,9 +230,13 @@ emitContractEvent contractName event fields = do
   info <- getCurrentCallInfo
   let annotation = maybe (CC._contractContext contract) CC._funcContext $
         M.lookup (currentFunctionName info) (currentContract info ^. CC.functions)
-  values <- traverse (toValue . snd) fields
+  values <- traverse (eventValue . snd) fields
   values' <- traverse forceValue values
   Events.emit forceValue True contract (unparseStatement (CC.EmitStatement event [] annotation)) event values'
+  where
+    eventValue (N.Dyn (N.TRef (N.SScalar (N.SomeTy t))) path) =
+      N.readScalarCopy t path >>= either (const (pure SNULL)) (toValue . N.Dyn t)
+    eventValue value = toValue value
 
 previousBlock :: SM (Address, Address, Integer)
 previousBlock = do

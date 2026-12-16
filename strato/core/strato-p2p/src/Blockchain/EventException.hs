@@ -12,7 +12,8 @@ data EventException
     RemoteDisconnect TerminationReason
   | PeerNonResponsive
   | CurrentlyTooManyPeers
-  | EventBeforeHandshake Message
+  | -- | A short description of the message; a whole one can be megabytes.
+    EventBeforeHandshake String
   | WrongGenesisBlock
   | NetworkIDMismatch
   | NoPeerPubKey

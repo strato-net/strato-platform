@@ -24,7 +24,7 @@ fi
 echo "Getting user address..."
 strato-auth
 TOKEN=$(jq -r '.access_token' ~/.secrets/stratoToken)
-VAULT_URL=${VAULT_URL:-https://vault.blockapps.net:8093}
+VAULT_URL=${VAULT_URL:-https://vault.strato.nexus}
 USER_ADDR=$(curl -s -H "Authorization: Bearer $TOKEN" "$VAULT_URL/strato/v2.3/key" | jq -r '.address')
 
 if [ -z "$USER_ADDR" ] || [ "$USER_ADDR" = "null" ]; then

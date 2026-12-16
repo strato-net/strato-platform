@@ -25,6 +25,10 @@ module Blockchain.SolidVM.SM
   ( parseOptionsForCurrentBlock,
     rlpForkValues,
     memoryReferenceForkActive,
+    storageCopyForkActive,
+    rejectUnsetIndex,
+    invalidUnsetIndex,
+    recursiveDeleteForkActive,
     CallInfo (..),
     SState (..),
     SM,
@@ -38,6 +42,8 @@ module Blockchain.SolidVM.SM
     getCurrentCodeAddress,
     withCallInfo,
     withContractConstruction,
+    setHashVersion,
+    usesTypedHashes,
     assertNotConstructing,
     getCodeHashForDerivation,
     withStaticCallInfo,
@@ -48,10 +54,6 @@ module Blockchain.SolidVM.SM
     trimCallStackToDepth,
     purgeStorageOnCommit,
     withLocalVars,
-    markMemoryLocal,
-    isMemoryLocal,
-    setReturnLocations,
-    storageDeclarer,
     getCurrentCallInfo,
     setCallArguments,
     getCallStackDepth,
@@ -102,7 +104,7 @@ import Blockchain.EthConf (ethConf)
 import qualified Blockchain.EthConf.Model as Conf
 import qualified Blockchain.SolidVM.Environment as Env
 import Blockchain.SolidVM.CodeCollectionDB
-import Blockchain.Forks (isOperatorPrecedenceForkActive, isConstructorPublicationForkActive, isRlpEncodeForkActive, isCaughtFailureForkActive, isArgReferenceForkActive, isCodelessImportForkActive, isMemoryReferenceForkActive)
+import Blockchain.Forks (isOperatorPrecedenceForkActive, isConstructorPublicationForkActive, isRlpEncodeForkActive, isCaughtFailureForkActive, isArgReferenceForkActive, isCodelessImportForkActive, isMemoryReferenceForkActive, isStorageCopyForkActive, isRecursiveDeleteForkActive, isVariableTypeForkActive, isTypedHashesForkActive, heliumNetworkID, upquarkNetworkID)
 import Blockchain.SolidVM.Exception
 import Blockchain.Data.VmTrace
 import Blockchain.SolidVM.GasInfo
@@ -164,12 +166,6 @@ data CallInfo = CallInfo
     codeCollection :: CC.CodeCollection,
     collectionHash :: Keccak256,
     localVariables :: NE.NonEmpty (Map SolidString Variable),
-    -- | Per scope, as 'localVariables': the names of the locals declared
-    -- memory, which a storage array or struct assigned to is copied into.
-    memoryLocals :: NE.NonEmpty (S.Set SolidString),
-    -- | Where the function this call runs declares its return values, so a
-    -- return statement can copy storage it returns as memory.
-    returnLocations :: [Maybe CC.Location],
     callArguments :: [Variable],
     stateMap :: !(M.Map Address AddressStateModification),
     storageMap :: !(M.Map (Address, MS.StoragePath) MS.BasicValue),
@@ -621,6 +617,7 @@ toMaybe False _ = Nothing
 
 getVariableOfName :: MonadSM m => SolidString -> m Variable
 getVariableOfName name = do
+  rlpBuiltin <- if name == "keccak256RLP" then getCurrentCodeAddress >>= usesTypedHashes else pure False
   cStack <- Mod.get (Mod.Proxy @[CallInfo])
   let currentCallInfo =
         case cStack of
@@ -672,7 +669,7 @@ getVariableOfName name = do
       maybeBuiltinFunction :: Maybe Variable
       maybeBuiltinFunction =
         toMaybe
-          ( name
+          ( rlpBuiltin || name
               `elem` [ "address",
                        "account",
                        "uint",
@@ -891,8 +888,6 @@ addCallInfo a codeAddr c fn hsh cc initialLocalVariables ro ff = do
             codeCollection = cc,
             collectionHash = hsh,
             localVariables = NE.singleton initialLocalVariables,
-            memoryLocals = NE.singleton S.empty,
-            returnLocations = [],
             callArguments = [],
             stateMap = M.empty,
             storageMap = M.empty,
@@ -932,47 +927,15 @@ pushLocalVars = Mod.modify_ (Mod.Proxy @[CallInfo]) $ \case
   (curFrame : rest) -> do
     let lvs = case localVariables curFrame of
                 v NE.:| vs -> v NE.:| v:vs
-        mls = case memoryLocals curFrame of
-                m NE.:| ms -> m NE.:| m:ms
-    pure $ curFrame{localVariables = lvs, memoryLocals = mls} : rest
+    pure $ curFrame{localVariables = lvs} : rest
 
 -- The inverse operation as above, called when exiting a statement block and those declared variables need to be destroyed
 popLocalVars :: MonadSM m => m ()
 popLocalVars = Mod.modify_ (Mod.Proxy @[CallInfo]) $ \case
   [] -> throw (InternalError "popLocalVars was called with an empty stack")
-  (curFrame : rest) -> case (localVariables curFrame, memoryLocals curFrame) of
-    (_ NE.:| v:vs, _ NE.:| m:ms) -> pure $ curFrame{localVariables = v NE.:| vs, memoryLocals = m NE.:| ms} : rest
+  (curFrame : rest) -> case localVariables curFrame of
+    _ NE.:| v:vs -> pure $ curFrame{localVariables = v NE.:| vs} : rest
     _ -> throw (InternalError "popLocalVars was called with an empty stack")
-
--- | Record that a local just declared in the current scope was declared memory.
--- Declaring a local again under the name clears it.
-markMemoryLocal :: MonadSM m => SolidString -> m ()
-markMemoryLocal name = Mod.modify_ (Mod.Proxy @[CallInfo]) $ \case
-  [] -> throw (InternalError "markMemoryLocal was called with an empty stack")
-  (curFrame : rest) -> case memoryLocals curFrame of
-    m NE.:| ms -> pure $ curFrame{memoryLocals = S.insert name m NE.:| ms} : rest
-
--- | Whether the local a name refers to in the current scope was declared memory.
-isMemoryLocal :: MonadSM m => SolidString -> m Bool
-isMemoryLocal name = S.member name . NE.head . memoryLocals <$> getCurrentCallInfo
-
--- | Record where the function the current call runs declares its return values.
-setReturnLocations :: MonadSM m => [Maybe CC.Location] -> m ()
-setReturnLocations locations = Mod.modify_ (Mod.Proxy @[CallInfo]) $ \case
-  [] -> throw (InternalError "setReturnLocations was called with an empty stack")
-  (curFrame : rest) -> pure $ curFrame{returnLocations = locations} : rest
-
--- | The contract that declares a state variable of the account the current call
--- runs on: the current contract, or in a library function the nearest caller
--- on the same account that declares it.
-storageDeclarer :: MonadSM m => SolidString -> m (Maybe CC.Contract)
-storageDeclarer name = do
-  stack <- Mod.get (Mod.Proxy @[CallInfo])
-  pure $ case stack of
-    [] -> Nothing
-    current : _ ->
-      currentContract
-        <$> find (\frame -> currentAddress frame == currentAddress current && M.member name (CC._storageDefs $ currentContract frame)) stack
 
 withContractConstruction :: MonadSM m => Address -> (Bool -> m a) -> m a
 withContractConstruction address f = do
@@ -1305,7 +1268,10 @@ parseOptionsForCurrentBlock = do
   blockNum <- blockHeaderBlockNumber . Env.blockHeader <$> getEnv
   pure defaultParseOptions
     { parseLegacyOperatorPrecedence = not (isOperatorPrecedenceForkActive blockNum),
-      parseCheckImportTargets = isCodelessImportForkActive blockNum
+      parseCheckImportTargets = isCodelessImportForkActive blockNum,
+      parseVariablesKeepTypes = isVariableTypeForkActive blockNum,
+      parseTypedHashes = isTypedHashesForkActive blockNum,
+      parseUpquarkBlock = if Conf.networkID (Conf.networkConfig ethConf) == upquarkNetworkID then Just blockNum else Nothing
     }
 
 -- | Values as 'rlpEncodeValue' should see them at the current block: before
@@ -1335,6 +1301,40 @@ memoryReferenceForkActive :: (Functor m, Mod.Accessible Env.Environment m) => m 
 memoryReferenceForkActive =
   isMemoryReferenceForkActive . blockHeaderBlockNumber . Env.blockHeader <$> Mod.access (Mod.Proxy @Env.Environment)
 
+-- Blocks before 25000 on helium have TXs that relied on the buggy behavior, so preserve it there
+rejectUnsetIndex :: MonadSM m => m Bool
+rejectUnsetIndex
+  | Conf.networkID (Conf.networkConfig ethConf) == heliumNetworkID =
+      (< 25000) . blockHeaderBlockNumber . Env.blockHeader <$> getEnv
+  | otherwise = pure False
+
+invalidUnsetIndex :: MS.StoragePath -> SolidException
+invalidUnsetIndex path = TypeError "invalid index" $ T.unpack (renderValueShallow (SReference path))
+
+-- | Whether data is copied by Solidity's rules at the block being executed.
+-- See 'isStorageCopyForkActive'.
+storageCopyForkActive :: (Functor m, Mod.Accessible Env.Environment m) => m Bool
+storageCopyForkActive =
+  isStorageCopyForkActive . blockHeaderBlockNumber . Env.blockHeader <$> Mod.access (Mod.Proxy @Env.Environment)
+
+recursiveDeleteForkActive :: (Functor m, Mod.Accessible Env.Environment m) => m Bool
+recursiveDeleteForkActive =
+  isRecursiveDeleteForkActive . blockHeaderBlockNumber . Env.blockHeader <$> Mod.access (Mod.Proxy @Env.Environment)
+
+-- The code address owns the version, even under delegatecall. A storage
+-- field starting with a digit cannot be declared by a SolidVM contract.
+versionSlot :: MS.StoragePath
+versionSlot = MS.singleton "0solidvmVersion"
+
+setHashVersion :: MonadSM m => Address -> Bool -> m ()
+setHashVersion address typed =
+  when typed $ putSolidStorageKeyVal' address versionSlot (MS.BInteger 1)
+
+usesTypedHashes :: MonadSM m => Address -> m Bool
+usesTypedHashes address = do
+  active <- isTypedHashesForkActive . blockHeaderBlockNumber . Env.blockHeader <$> getEnv
+  if active then (== MS.BInteger 1) <$> getSolidStorageKeyVal' address versionSlot else pure False
+
 getCodeAndCollection :: MonadSM m => Address -> m (CC.Contract, Keccak256, CC.CodeCollection)
 getCodeAndCollection = getCodeAndCollectionWithTypeCheck True
 
@@ -1343,7 +1343,8 @@ getCodeAndCollectionWithTypeCheck typeCheck address' = do
   (contractName', ch) <- getContractNameAndHash address'
   isRunningTests <- Env.runningTests <$> getEnv
   opts <- parseOptionsForCurrentBlock
-  cc <- codeCollectionFromHashWith opts isRunningTests typeCheck ch
+  typed <- usesTypedHashes address'
+  cc <- codeCollectionFromHashWith (opts {parseTypedHashes = typed}) isRunningTests typeCheck ch
   let !contract' = fromMaybe (throw (MissingType "getCodeAndCollection" (labelToString contractName'))) $ M.lookup contractName' $ cc ^. CC.contracts
   return (contract', ch, cc)
 

@@ -18,7 +18,7 @@ hashInput :: [Dyn] -> SM (Either B.ByteString RLPObject)
 createCode :: Maybe Dyn -> T.Text -> T.Text -> [Dyn] -> SM Address
 derive :: Address -> T.Text -> T.Text -> [Dyn] -> SM Address
 createContract :: T.Text -> Maybe (SM Dyn) -> SM [Dyn] -> SM Address
-copyStorage :: StoragePath -> StoragePath -> SM ()
+copyStorage, copyReference :: StoragePath -> StoragePath -> SM ()
 emitContractEvent :: T.Text -> T.Text -> [(T.Text, Dyn)] -> SM ()
 previousBlock :: SM (Address, Address, Integer)
 proposer :: SM Address

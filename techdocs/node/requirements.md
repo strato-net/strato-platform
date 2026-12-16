@@ -65,7 +65,7 @@ Outbound, the node must reach:
 
 - the network's bootnodes and peers on port 30303 (TCP and UDP)
 - the OIDC provider (by default `keycloak.blockapps.net`)
-- the Vault (by default `vault.blockapps.net:8093`)
+- the Vault (by default `vault.strato.nexus` on port 443; nodes set up with an older default use `vault.blockapps.net` on port 8093)
 - GitHub (the repository and, with `--prebuilt`, the images on `ghcr.io`), Docker Hub and the public snapshot bucket on S3, for installs and snapshot restores
 
 !!! warning "Keep internal ports closed"

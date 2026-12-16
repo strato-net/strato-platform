@@ -58,7 +58,10 @@ app req respond
       body <- strictRequestBody req
       putStrLn $ show (remoteHost req) ++ " >>> " ++ BLC.unpack body
 
-      response <- doRPC body
+      -- nginx sets this header on the requests of its /rpc location, unless
+      -- the node runs with --publicStratoRpc.
+      let guarded = any ((== "X-Strato-Rpc-Guard") . fst) $ requestHeaders req
+      response <- (if guarded then doPublicRPC else doRPC) body
 
       putStrLn $ show (remoteHost req) ++ " <<< " ++ BLC.unpack response
       respond $

@@ -772,6 +772,30 @@ contract A {
 |]
 
     length anns `shouldBe` 1
+  it "checks abstract function parameters in the declaring contract's scope" $ do
+    anns <- runTypechecker [r|
+library PortalIntent { struct Intent { uint amount; } }
+abstract contract IVaultPortal { function fill(Intent intent) external; }
+contract PortalVault { using PortalIntent for *; }
+|]
+    map _sourceAnnotationAnnotation anns `shouldBe` ["Unknown type: Intent"]
+  it "accepts qualified and in-scope struct types in abstract signatures" $ do
+    anns <- runTypechecker [r|
+library PortalIntent { struct Intent { uint amount; } }
+abstract contract IVaultPortal {
+  using PortalIntent for *;
+  function fill(Intent intent) external returns (PortalIntent.Intent);
+}
+|]
+    anns `shouldBe` []
+  it "checks unnamed parameters and return types in overloaded declarations" $ do
+    anns <- runTypechecker [r|
+interface I {
+  function f(Missing[]) external;
+  function f() external returns (Missing);
+}
+|]
+    map _sourceAnnotationAnnotation anns `shouldBe` ["Unknown type: Missing", "Unknown type: Missing"]
   it "cannot resolve unknown contracts" $ do
     anns <-
       liftIO $
