@@ -9,6 +9,7 @@ import Control.Exception
 import Control.Monad
 import Control.Monad.IO.Class
 import qualified UnliftIO as U
+import Blockchain.Forks (heliumNetworkID)
 import Blockchain.SolidVM.SM (SM)
 import qualified Blockchain.SolidVM.SM as SM
 import qualified Blockchain.SolidVM.Environment as ExecutionEnv
@@ -337,7 +338,7 @@ memoryLocal :: Ty t -> t -> SM t
 memoryLocal (TArr t) xs = do
   share <- SM.memoryReferenceForkActive
   traverse (shareCell share t) xs
-memoryLocal (TStruct _ fs) xs = shareFields fs xs
+memoryLocal (TStruct _ fs) xs = mapFields (shareCell True) fs xs
 memoryLocal _ x = pure x
 
 shareCell :: Bool -> Ty t -> Cell t -> SM (Cell t)
@@ -349,10 +350,35 @@ shareCell _ t cell = do
   location <- liftIO (newIORef v)
   pure (Cell v (Just (Shared location)))
 
-shareFields :: Fields ts -> HL ts -> SM (HL ts)
-shareFields FNil HNil = pure HNil
-shareFields (FCons _ t fs) (HCons x xs) =
-  HCons <$> shareCell True t x <*> shareFields fs xs
+mapFields :: (forall t. Ty t -> Cell t -> SM (Cell t)) -> Fields ts -> HL ts -> SM (HL ts)
+mapFields _ FNil end = pure end
+mapFields f (FCons _ t fs) (HCons x xs) =
+  HCons <$> f t x <*> mapFields f fs xs
+
+-- Explicit memory tuple bindings and returns detach storage even before
+-- the storage-copy fork. Ordinary locals can still alias those slots.
+detachStorage :: Ty t -> t -> SM t
+detachStorage (TStruct _ fs) xs = mapFields (copySlot False) fs xs
+detachStorage (TArr t) xs = traverse (copySlot True t) xs
+detachStorage _ x = pure x
+
+copySlot :: Bool -> Ty t -> Cell t -> SM (Cell t)
+copySlot element t (Cell _ (Just (Slot path))) = do
+  when element (chargeGas 1)
+  plainCell <$> readValWith True readBasic t path
+copySlot _ _ cell = pure cell
+
+-- The legacy return is copied after the function's modifiers have run.
+memoryReturns :: Sig args r -> [Bool] -> Fn args r -> Fn args r
+memoryReturns (SigCons _ rest) flags f = \x -> memoryReturns rest flags (f x)
+memoryReturns (SigNil (TTuple fs)) flags f = f >>= copyResults flags fs
+  where
+    copyResults :: [Bool] -> Fields ts -> HL ts -> SM (HL ts)
+    copyResults (m:ms) (FCons _ t ts) (HCons x xs) = do
+      y <- if m then plainCell <$> (readCell t x >>= detachStorage t) else pure x
+      HCons y <$> copyResults ms ts xs
+    copyResults _ _ xs = pure xs
+memoryReturns (SigNil t) _ f = f >>= detachStorage t
 
 -- Storage decoding uses the *declared* type; the stored tag is only checked for gross mismatch.
 fromBasic :: Ty t -> BasicValue -> Either T.Text t
@@ -849,6 +875,26 @@ showSig (SigCons a s) = showTy a <> " -> " <> showSig s
 mkFn :: Sig args r -> (Env (RefTypes args) -> SM r) -> Fn args r
 mkFn (SigNil _) body = body ENil
 mkFn (SigCons _ rest) body = \a -> mkFn rest (\env -> do r <- liftIO (newIORef a); body (r :& env))
+
+-- Before storage copying, a memory parameter could name the caller's
+-- variable itself. Keep the ordinary ABI and pass its cells only internally.
+parameterFields :: Sig args r -> Fields args
+parameterFields (SigNil _) = FNil
+parameterFields (SigCons t rest) = FCons "" t (parameterFields rest)
+
+bindParameters :: Sig args r -> [Bool] -> HL args -> (Env (RefTypes args) -> SM r) -> Fn args r
+bindParameters (SigNil _) _ _ body = body ENil
+bindParameters (SigCons t rest) flags (HCons cell cells) body = \v ->
+  bindParameters rest (drop 1 flags) cells $ \env -> do
+    slot <- case (flags, cell) of
+      (True : _, Cell _ (Just (Shared location))) -> do
+        network <- blockChainId
+        height <- blockNumber
+        if network == heliumNetworkID && height < 33918
+          then memoryLocal t v >>= liftIO . newIORef
+          else pure location
+      _ -> liftIO (newIORef v)
+    body (slot :& env)
 
 -- The dynamic boundary (tx args, .call results): check each arg once, then run the typed action.
 callDyn :: Sig args r -> Fn args r -> [Dyn] -> SM [Dyn]

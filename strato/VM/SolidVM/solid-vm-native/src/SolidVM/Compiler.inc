@@ -1842,6 +1842,8 @@ compileCall sc callee args = case callee of
           let selected = selectEntry sc (target : args) fe
           SomeSig sig <- entrySignature selected
           case sig of
+            _ | not (cStorageCopies c), hasMemoryParameter sig ->
+              applyMemoryCall sc sig (entryFunction selected) 1 (target : args)
             SigCons t0 rest -> do
               firstArg <- compileAs sc t0 target
               let efun = entryFunction selected
@@ -1890,7 +1892,9 @@ compileCall sc callee args = case callee of
             else EMIT_BEGIN (linkWithCharge (not getter) sig efun) EMIT_END
           target = pureAction operation
           linked = if hasParent then beforeAction 2 target else target
-      applyCall sc sig (constantFunction linked) args
+      if not (cStorageCopies c) && hasMemoryParameter sig
+        then applyMemoryCall sc sig efun (if hasParent then 2 else 0) args
+        else applyCall sc sig (constantFunction linked) args
 
     -- `using L for T` lookup: first library whose f/(1+n) exists and whose first param matches
     usingLib :: Ty t -> T.Text -> Maybe (T.Text, FunEntry)
@@ -2172,6 +2176,26 @@ applyCall sc sig mf expressions = do
   pure $ CE (sigRet sig) $ functionCall (typedApplication sig) mf arguments
 
 
+hasMemoryParameter :: Sig args r -> Bool
+hasMemoryParameter (SigNil _) = False
+hasMemoryParameter (SigCons t rest) = memoryAggregate t || hasMemoryParameter rest
+
+applyMemoryCall :: Scope ls r -> Sig args result -> C Fun -> Integer -> [Expression] -> C (CE ls)
+applyMemoryCall sc sig target cost expressions = do
+  arguments <- callArguments sc sig expressions
+  let apply = typedApplication sig
+  pure $ CE (sigRet sig) $ CAPTURE2 arguments apply $ \compiled_args compiled_apply ->
+    EMIT_BEGIN (\env -> do {values <- compiled_args env; chargeGas cost;
+      compiled_apply (linkMemory sig target values) values}) EMIT_END
+
+linkMemory :: Sig args r -> C Fun -> HL args -> Fn args r
+linkMemory sig target cells = case target of
+  Right (Fun name actual body)
+    | Just Refl <- sigEq (SigCons (TTuple (parameterFields sig)) sig) actual ->
+        typedReturns sig (Runtime.internalFrame name sig (chargeFunction sig (linkedAction body cells)))
+    | otherwise -> throwFn sig ("internal: linked signature mismatch for " <> name)
+  Left e -> throwFn sig ("callee failed to compile: " <> showErr e)
+
 functionUnary :: Code (a -> SM b) -> Code (env -> SM a) -> Code (env -> SM b)
 functionUnary operation value = staticFunction residual $ \environment ->
   bindAction (applyCode value environment) operation
@@ -2253,7 +2277,13 @@ callArguments sc (SigCons TVariadic (SigNil _)) expressions
 callArguments sc (SigCons t rest) (expression : expressions) = do
   value <- compileAs sc t expression
   remaining <- callArguments sc rest expressions
-  pure $ (functionPair hlistFunction value remaining)
+  case expression of
+    S.Variable _ name | not (cStorageCopies (sC sc)), memoryAggregate t,
+      Just (Var _ u i) <- lookupVar sc name, Just Refl <- tyEq t u ->
+        pure $ CAPTURE2 value remaining $ \compiled_value compiled_rest ->
+          EMIT_BEGIN (\env -> do {v <- compiled_value env;
+            HCons (Cell v (Just (Shared (ref i env)))) <$> compiled_rest env}) EMIT_END
+    _ -> pure $ functionPair hlistFunction value remaining
 callArguments _ _ _ = typeErr "argument count mismatch"
 
 scalarSignature :: Sig args r -> Bool
@@ -2366,7 +2396,7 @@ paramScope c (SigCons t rest) (n : ns) = pushVar n t (paramScope c rest ns)
 paramScope c (SigCons t rest) [] = pushVar "" t (paramScope c rest [])
 
 compileFunction :: CCtx -> T.Text -> Func -> C Fun
-compileFunction c name f = compileBody c name f "" (funSig c f)
+compileFunction c name f = compileBody c name f False (funSig c f)
 
 -- A call which can carry an unset slot needs an argument of type Either
 -- StoragePath t. Keep the ordinary signature for all other calls and the ABI.
@@ -2374,7 +2404,7 @@ functionEntry :: CCtx -> T.Text -> Func -> FunEntry
 functionEntry c name f = FunEntry sig (compileFunction c name f) (if cStorageCopies c then Nothing else Just withSlots)
   where
     sig = funSig c f
-    withSlots = FunEntry slots (compileBody c name f "$slots" slots) Nothing
+    withSlots = FunEntry slots (compileBody c name f True slots) Nothing
     slots = sig >>= \(SomeSig s) -> pure (withReferences s)
     withReferences :: Sig args r -> SomeSig
     withReferences (SigNil t) = SomeSig (SigNil t)
@@ -2389,30 +2419,23 @@ bindingType _ t = SomeTy t
 
 selectEntry :: Scope ls r -> [Expression] -> FunEntry -> FunEntry
 selectEntry sc args entry = case (referenceEntry entry, entrySignature entry) of
-  (Just other, Right (SomeSig sig)) | carriesSlot sig args -> other
+  (Just other, Right (SomeSig sig)) | hasMemoryParameter sig || carriesSlot sig args -> other
   _ -> entry
   where
     carriesSlot :: Sig as ret -> [Expression] -> Bool
     carriesSlot (SigCons t rest) (x:xs) = isJust (scalarCopy False sc t x) || carriesSlot rest xs
     carriesSlot _ _ = False
 
-compileBody :: CCtx -> T.Text -> Func -> T.Text -> C SomeSig -> C Fun
-compileBody c name f suffix signature = inFun (cName c <> "." <> name) $ do
+compileBody :: CCtx -> T.Text -> Func -> Bool -> C SomeSig -> C Fun
+compileBody c name f slots signature = inFun (cName c <> "." <> name) $ do
   SomeSig sig <- signature
   body <- maybe (unsupported "function without a body") pure (f ^. funcContents)
   let argNames = [fromMaybe "" n | (n, _) <- f ^. funcArgs]
       sc0 = paramScope c sig argNames
       r = sigRet sig
   let names = [n | (Just n, _) <- f ^. funcVals, not (T.null n)]
-  let ordinary
-        | null (f ^. funcModifiers), null names = do
-            if valueParameters c sig argNames body
-              then do
-                arguments <- compileValueParameters sig argNames (Scope [] r [] Nothing c) body
-                pure (applyCode arguments emptyEnvironment)
-              else do
-                bodyAction <- compileBlockWith ReturnValue sc0 body
-                pure $ compileArguments sig bodyAction
+  let framed
+        | null (f ^. funcModifiers), null names = compileBlockWith ReturnValue sc0 body
         | otherwise = do
         inner <- case (r, names) of
           -- a single named return value is a local initialised to its default
@@ -2429,17 +2452,33 @@ compileBody c name f suffix signature = inFun (cName c <> "." <> name) $ do
           -- several named return values: locals, gathered by a bare `return`
           (TTuple fs, _ : _ : _) | length names == fieldsLen fs -> namedReturns sc0 fs names (f ^. funcModifiers) body
           _ -> withModifiers sc0 (f ^. funcModifiers) body
-        let action = (CAPTURE inner $ \compiled_0 -> EMIT_BEGIN (mkFn sig $ (\env_1 -> compiled_0 env_1 >>= (\case
+        pure (CAPTURE inner $ \compiled_0 -> EMIT_BEGIN (\env_1 -> compiled_0 env_1 >>= (\case
              {Ret v_2 -> pure v_2;
              RetDynamic ds_3 -> liftIO $ (throwIO $ ForwardReturn ds_3);
-             _ -> pure (defaultOf r)})))
+             _ -> pure (defaultOf r)}))
              EMIT_END)
-        pure action
-  action <- case sig of
-    SigNil TUnit | null (f ^. funcModifiers), null names,
-      Just compiled <- compileLinearInteger c body -> pure compiled
-    _ -> ordinary
-  pure $ makeFun name sig $ namedFunction (cName c <> "." <> name <> "/" <> T.pack (show (sigArity sig)) <> suffix) f action
+      suffix = if slots then "$slots" else ""
+      label = cName c <> "." <> name <> "/" <> T.pack (show (sigArity sig)) <> suffix
+      memory = [indexedTypeLocation it == Just S.Memory | (_, it) <- f ^. funcVals]
+      finish :: Sig as result -> Code (Fn as result) -> Fun
+      finish compiledSig action =
+        let result
+              | not (cStorageCopies c) && or memory = CAPTURE action $ \compiled_0 -> EMIT_BEGIN (memoryReturns compiledSig memory compiled_0) EMIT_END
+              | otherwise = action
+        in makeFun name compiledSig (namedFunction label f result)
+  if slots && hasMemoryParameter sig
+    then do
+      action <- framed
+      let shared = [indexedTypeLocation it `elem` [Nothing, Just S.Memory] | (_, it) <- f ^. funcArgs]
+      pure $ finish (SigCons (TTuple (parameterFields sig)) sig) $ CAPTURE action $ \compiled_body ->
+        EMIT_BEGIN (\cells -> bindParameters sig shared cells compiled_body) EMIT_END
+    else finish sig <$> case sig of
+      SigNil TUnit | null (f ^. funcModifiers), null names,
+        Just compiled <- compileLinearInteger c body -> pure compiled
+      _ | null (f ^. funcModifiers), null names, valueParameters c sig argNames body -> do
+        arguments <- compileValueParameters sig argNames (Scope [] r [] Nothing c) body
+        pure (applyCode arguments emptyEnvironment)
+      _ -> compileArguments sig <$> framed
 
 -- Parameters which need no mutable frame use values throughout their body. The
 -- signature is consumed here; execution contains ordinary argument lambdas.
@@ -2450,7 +2489,7 @@ valueParameters c signature names body = go signature names
     go :: Sig as result -> [T.Text] -> Bool
     go (SigNil _) _ = True
     go (SigCons t rest) (name : remaining) =
-      valueLocal t && valueLocalTail sc name body && go rest remaining
+      valueLocalIn c t && valueLocalTail sc name body && go rest remaining
     go SigCons{} [] = False
 
 compileValueParameters :: Sig args r -> [T.Text] -> Scope ls r -> [Statement]
@@ -2595,6 +2634,14 @@ scalarLocal = \case
   TInt -> True; TDecimal -> True; TBool -> True; TAddr -> True
   TStr -> True; TBytes -> True; TEnum{} -> True; TContract{} -> True
   _ -> False
+
+memoryAggregate :: Ty t -> Bool
+memoryAggregate TArr{} = True
+memoryAggregate TStruct{} = True
+memoryAggregate _ = False
+
+valueLocalIn :: CCtx -> Ty t -> Bool
+valueLocalIn c t = (cStorageCopies c || not (memoryAggregate t)) && valueLocal t
 
 valueLocal :: Ty t -> Bool
 valueLocal t | scalarLocal t = True
@@ -2851,7 +2898,7 @@ compileBlockStatements exit sc (s : rest) = case s of
             immutable = valueLocalTail sc n rest
         case mInit >>= scalarCopy True sc t of
           Just copy -> bind (TAlias t (SScalar (SomeTy t))) copy
-          Nothing | valueLocal t && immutable -> do
+          Nothing | valueLocalIn c t && immutable -> do
             let known = maybe (Just (defaultOf t)) (knownValue sc t) mInit
                 sc' = Scope (ValueVar n t IZ known : map weaken (sVars sc)) (sRet sc) (sNamedRet sc)
                   (fmap (\f -> (dropEnvironment f)) (sInner sc)) (sC sc)
@@ -2963,7 +3010,8 @@ destructureBody sc (FCons _ t fs) (en : ens) rest = case en of
     pure (CAPTURE k $ \compiled_0 -> EMIT_BEGIN (\env_1 hl_2 -> case hl_2 of
       {_ :* vs_3 -> compiled_0 env_1 vs_3})
       EMIT_END)
-  S.VarDefEntry mty _ n _ -> do
+  S.VarDefEntry mty loc n _ -> do
+    let copy = loc == Just S.Memory && not (cStorageCopies (sC sc))
     SomeTy declared <- case t of
       TAlias u SScalar{} -> do
         SomeTy actual <- maybe (pure $ SomeTy u) (resolveTy $ sC sc) mty
@@ -2977,7 +3025,8 @@ destructureBody sc (FCons _ t fs) (en : ens) rest = case en of
     k <- destructure (pushVar n declared sc) fs ens rest
     pure (CAPTURE k $ \compiled_0 -> EMIT_BEGIN (\env_1 hl_2 -> case hl_2 of
       {HCons cell vs_4 -> do {Operations.localWrite; v_3 <- readCell t cell; value_5 <- fromDyn declared (Dyn t v_3);
-      rr_6 <- liftIO (newIORef value_5);
+      stored <- if copy then detachStorage declared value_5 else pure value_5;
+      rr_6 <- liftIO (newIORef stored);
       compiled_0 (rr_6 :& env_1) vs_4}}) EMIT_END)
 destructureBody _ _ _ _ = typeErr "destructuring arity mismatch"
 
