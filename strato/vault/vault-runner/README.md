@@ -78,6 +78,7 @@ sudo \
 | `VAULT_CREATE_DB` | `false` | Create the database when it is missing. Set to `true` with the bundled PostgreSQL. |
 | `PGSSLMODE` | `verify-full` | TLS mode of the database connection. Set to `disable` with the bundled PostgreSQL. |
 | `PGSSLROOTCERT` | `system` | CA certificates the database's certificate is verified against. With `PGSSLMODE=disable` set it to `/etc/ssl/certs/ca-certificates.crt`. |
+| `TRUSTED_PROXY_CIDRS` | | Addresses or CIDR ranges, separated by commas, of the proxies in front of the Vault (load balancer, CDN). For requests from them, nginx takes the client address from `X-Forwarded-For` for its access log and the `/ping` rate limit. |
 
 ### Key migration
 
