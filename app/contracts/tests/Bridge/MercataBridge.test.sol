@@ -2042,6 +2042,41 @@ contract Describe_MercataBridge {
         require(IERC20(address(goldToken)).balanceOf(recipient) == 0, "No metal should survive slippage fallback");
     }
 
+    function it_bridge_autoforge_stale_price_falls_back() {
+        uint256 amount = 1000e18;
+        address recipient = address(new User());
+        string memory txHash = keccak256("autoforge stale price fallback");
+        metalForge.setPriceMaxAge(1200);
+        fastForward(1201);
+
+        uint256 usdstBefore = IERC20(address(usdstToken)).balanceOf(address(bridge));
+        uint256 allowanceBefore = IERC20(address(usdstToken)).allowance(address(bridge), address(metalForge));
+        relayer.do(
+            address(adminRegistry),
+            "castVoteOnIssue",
+            address(bridge),
+            "depositWithAction",
+            externalChainId,
+            externalSender,
+            address(0x6666),
+            amount,
+            txHash,
+            recipient,
+            address(usdstToken),
+            uint(2),
+            address(goldToken),
+            uint(0)
+        );
+        relayer.do(address(adminRegistry), "castVoteOnIssue", address(bridge), "confirmDeposit", externalChainId, txHash);
+
+        (BridgeStatus status,,,,,,,) = bridge.deposits(externalChainId, txHash.normalizeHex());
+        require(status == BridgeStatus.COMPLETED, "Deposit should be completed");
+        require(IERC20(address(usdstToken)).balanceOf(recipient) == amount, "Stale price should return USDST");
+        require(IERC20(address(goldToken)).balanceOf(recipient) == 0, "No metal should be minted on a stale price");
+        require(IERC20(address(usdstToken)).balanceOf(address(bridge)) == usdstBefore, "Fallback should restore bridge USDST");
+        require(IERC20(address(usdstToken)).allowance(address(bridge), address(metalForge)) == allowanceBefore, "Fallback should restore allowance");
+    }
+
     function it_bridge_psm_cap_fallback_restores_balances_and_allowance() {
         uint256 amount = 1000e18;
         address recipient = address(new User());

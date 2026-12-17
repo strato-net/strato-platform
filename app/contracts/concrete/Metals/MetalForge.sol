@@ -11,6 +11,7 @@ contract record MetalForge is Ownable {
     FeeCollector public feeCollector;
     Token public usdst;
     uint public WAD;
+    uint public priceMaxAge;
 
     // ====================================================
     // ====================  EVENTS  ======================
@@ -22,6 +23,7 @@ contract record MetalForge is Ownable {
     event TreasurerUpdated(address newTreasurer);
     event FeeCollectorUpdated(address newFeeCollector);
     event UsdstUpdated(address newUsdst);
+    event PriceMaxAgeSet(uint oldMaxAge, uint newMaxAge);
 
     event MetalConfigUpdated(address metalToken, bool isEnabled, uint mintCap, uint feeBps);
     event MintCapUpdated(address metalToken, uint newCap);
@@ -99,11 +101,13 @@ contract record MetalForge is Ownable {
         if (payToken == address(usdst)) {
             fundsUSD = principal;
         } else {
-            uint payPrice = oracle.getAssetPrice(payToken);
+            (uint payPrice, uint payPriceUpdatedAt) = oracle.getAssetPriceWithTimestamp(payToken);
+            _requireFreshPrice(payPriceUpdatedAt);
             fundsUSD = (principal * payPrice) / WAD;
         }
 
-        uint metalPrice = oracle.getAssetPrice(metalToken);
+        (uint metalPrice, uint metalPriceUpdatedAt) = oracle.getAssetPriceWithTimestamp(metalToken);
+        _requireFreshPrice(metalPriceUpdatedAt);
         uint metalAmount = (fundsUSD * WAD) / metalPrice;
 
         require(metalAmount >= minMetalOut, "MetalForge: slippage limit exceeded");
@@ -127,6 +131,10 @@ contract record MetalForge is Ownable {
         );
     }
 
+    function _requireFreshPrice(uint updatedAt) internal view {
+        require(priceMaxAge == 0 || block.timestamp <= updatedAt + priceMaxAge, "MetalForge: stale price");
+    }
+
     // =================================================
     // ================ ADMIN FUNCTIONS ================
     // =================================================
@@ -135,6 +143,12 @@ contract record MetalForge is Ownable {
         require(_oracle != address(0), "MetalForge: invalid oracle address");
         oracle = PriceOracle(_oracle);
         emit OracleUpdated(_oracle);
+    }
+
+    function setPriceMaxAge(uint newMaxAge) external onlyOwner {
+        uint old = priceMaxAge;
+        priceMaxAge = newMaxAge;
+        emit PriceMaxAgeSet(old, newMaxAge);
     }
 
     function setTreasurer(address _treasurer) external onlyOwner {

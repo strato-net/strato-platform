@@ -643,4 +643,70 @@ contract Describe_MetalForge {
         require(ERC20(usdstAddr).balanceOf(treasurer) == totalPaid, "Cumulative treasurer balance wrong");
         require(forge.totalMinted(goldAddr) == totalGold, "Cumulative totalMinted wrong");
     }
+
+    // ============================================================
+    // ===================== STALE PRICE ==========================
+    // ============================================================
+
+    function _mintError(address payToken) internal returns (string) {
+        string err;
+        try buyer1.do(address(forge), "mintMetal", goldAddr, payToken, 1000e18, 0) { } catch Error(string e) { err = e; }
+        return err;
+    }
+
+    function it_forge_price_max_age_starts_off_and_only_owner_sets_it() {
+        require(forge.priceMaxAge() == 0, "Price max age should start off");
+
+        bool reverted = false;
+        try { buyer1.do(address(forge), "setPriceMaxAge", 1200); } catch { reverted = true; }
+        require(reverted, "Non-owner should not setPriceMaxAge");
+        require(forge.priceMaxAge() == 0, "Non-owner changed price max age");
+
+        forge.setPriceMaxAge(1200);
+        require(forge.priceMaxAge() == 1200, "Price max age not updated");
+    }
+
+    function it_forge_mints_on_old_prices_when_price_max_age_is_off() {
+        fastForward(1500);
+
+        buyer1.do(address(forge), "mintMetal", goldAddr, altPayAddr, 1000e18, 0);
+        buyer1.do(address(forge), "mintMetal", goldAddr, usdstAddr, 1000e18, 0);
+
+        require(ERC20(goldAddr).balanceOf(address(buyer1)) > 0, "Mint should succeed with the check off");
+    }
+
+    function it_forge_accepts_prices_exactly_price_max_age_old() {
+        forge.setPriceMaxAge(1200);
+
+        fastForward(1200);
+        buyer1.do(address(forge), "mintMetal", goldAddr, altPayAddr, 1000e18, 0);
+
+        fastForward(1);
+        require(_mintError(altPayAddr) == "MetalForge: stale price", "mint should reject prices one second past the limit");
+    }
+
+    function it_forge_reverts_mint_on_a_stale_metal_price_until_a_fresh_one() {
+        forge.setPriceMaxAge(1200);
+        fastForward(1201);
+        oracle.setAssetPrice(altPayAddr, ALTPAY_PRICE);
+
+        require(_mintError(usdstAddr) == "MetalForge: stale price", "USDST mint should reject a stale metal price");
+        require(_mintError(altPayAddr) == "MetalForge: stale price", "Pay token mint should reject a stale metal price");
+
+        oracle.setAssetPrice(goldAddr, GOLD_PRICE);
+        buyer1.do(address(forge), "mintMetal", goldAddr, usdstAddr, 1000e18, 0);
+        buyer1.do(address(forge), "mintMetal", goldAddr, altPayAddr, 1000e18, 0);
+    }
+
+    function it_forge_reverts_mint_on_a_stale_pay_price_until_a_fresh_one() {
+        forge.setPriceMaxAge(1200);
+        fastForward(1201);
+        oracle.setAssetPrice(goldAddr, GOLD_PRICE);
+
+        require(_mintError(altPayAddr) == "MetalForge: stale price", "mint should reject a stale pay token price");
+        buyer1.do(address(forge), "mintMetal", goldAddr, usdstAddr, 1000e18, 0);
+
+        oracle.setAssetPrice(altPayAddr, ALTPAY_PRICE);
+        buyer1.do(address(forge), "mintMetal", goldAddr, altPayAddr, 1000e18, 0);
+    }
 }
