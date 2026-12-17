@@ -377,6 +377,7 @@ literal (TAlias t _) = either (AppE (ConE 'Left) . toSource) (AppE (ConE 'Right)
 
 literalFields :: Fields ts -> HL ts -> Exp
 literalFields FNil HNil = ConE 'HNil
+literalFields FNil (HExtra fields) = app 'HExtra [toSource fields]
 literalFields (FCons _ t rest) (value :* values) = app '(:*) [literal t value, literalFields rest values]
 
 instance ToSource Dyn where

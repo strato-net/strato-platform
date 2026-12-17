@@ -92,11 +92,13 @@ data Fields (ts :: [Type]) where
 -- typed record / tuple
 data HL (ts :: [Type]) where
   HNil :: HL '[]
+  -- Historical struct arguments could carry undeclared fields on the wire.
+  HExtra :: [(T.Text, Dyn)] -> HL '[]
   HCons :: Cell t -> HL ts -> HL (t ': ts)
 
 -- A field or array element can still name a storage slot on historical blocks.
 -- Shared memory has its own cell, independent of the contract's storage.
-data Location t = Slot StoragePath | Shared (IORef t) | ConstantField
+data Location t = Slot StoragePath | Shared (IORef t) | ConstantField | Omitted T.Text
 data Cell t = Cell t (Maybe (Location t))
 
 plainCell :: t -> Cell t
@@ -108,7 +110,7 @@ storedCell t path = Cell (defaultOf t) (Just (Slot path))
 pattern (:*) :: () => (ts ~ (t ': rest)) => t -> HL rest -> HL ts
 pattern x :* xs <- HCons (Cell x _) xs where
   x :* xs = HCons (plainCell x) xs
-{-# COMPLETE HNil, (:*) #-}
+{-# COMPLETE HNil, HExtra, (:*) #-}
 infixr 5 :*
 
 tyEq :: Ty a -> Ty b -> Maybe (a :~: b)
@@ -196,6 +198,8 @@ formatValue t v = case t of
   where
     showFields :: Fields ts -> HL ts -> [T.Text]
     showFields FNil HNil = []
+    showFields FNil (HExtra fields) = [name <> "=" <> showDyn value | (name, value) <- fields]
+    showFields (FCons _ _ rest) (HCons (Cell _ (Just (Omitted _))) xs) = showFields rest xs
     showFields (FCons n ft rest) (x :* xs) = (if T.null n then "" else n <> "=") <> formatValue ft x : showFields rest xs
 
 data Dict (constraint :: Constraint) where
@@ -288,11 +292,13 @@ cellSlot _ = Nothing
 readCell :: Ty t -> Cell t -> SM t
 readCell t (Cell _ (Just (Slot path))) = readMemory t path
 readCell _ (Cell _ (Just (Shared refCell))) = liftIO (readIORef refCell)
+readCell _ (Cell _ (Just (Omitted name))) = U.throwIO (Exception.MissingField "struct member access" (T.unpack name))
 readCell _ (Cell x _) = pure x
 
 writeCell :: Ty t -> Cell t -> (Cell t -> SM ()) -> t -> SM ()
 writeCell t (Cell _ (Just (Slot path))) _ = writeVal t path
 writeCell _ (Cell _ (Just (Shared refCell))) _ = liftIO . writeIORef refCell
+writeCell _ (Cell _ (Just (Omitted name))) _ = const $ U.throwIO (Exception.MissingField "struct member access" (T.unpack name))
 writeCell t (Cell old (Just ConstantField)) _ = \value ->
   let display x = case t of TBool -> if x then "true" else "false"; _ -> T.unpack (formatValue t x)
       immutable :: SM ()
@@ -313,6 +319,7 @@ constructedStruct fields = SM.storageCopyForkActive >>= \case
   where
     constants :: HL us -> HL us
     constants HNil = HNil
+    constants x@HExtra{} = x
     constants (HCons (Cell x Nothing) xs) = HCons (Cell x (Just ConstantField)) (constants xs)
     constants (HCons x xs) = HCons x (constants xs)
 
@@ -343,6 +350,7 @@ memoryLocal _ x = pure x
 
 shareCell :: Bool -> Ty t -> Cell t -> SM (Cell t)
 shareCell _ _ cell@(Cell _ (Just ConstantField)) = pure cell
+shareCell _ _ cell@(Cell _ (Just (Omitted _))) = pure cell
 shareCell _ _ cell@(Cell _ (Just (Slot _))) = pure cell
 shareCell True _ cell@(Cell _ (Just (Shared _))) = pure cell
 shareCell _ t cell = do
@@ -803,12 +811,18 @@ writeVal t p v = case t of
       when forked (chargeGas 1)
       writeVal et (indexPath p i) =<< readCell et x
     forM_ [count .. before - 1] $ \i -> chargeGas 1 >> clearStorage (valueLayout et) (indexPath p i)
+  TWireArray -> do
+    writeSlot TInt (snocP p (Field "length")) (fromIntegral $ length v)
+    forM_ (zip [0..] v) $ \(i, Dyn et x) -> writeVal et (indexPath p i) x
   TStruct _ fs -> writeFields fs v
   TTuple fs -> writeFields fs v
   _ -> writeSlot t p v
   where
     writeFields :: Fields ts -> HL ts -> SM ()
     writeFields FNil HNil = pure ()
+    writeFields FNil (HExtra fields) =
+      forM_ fields $ \(name, Dyn ty value) -> writeVal ty (fieldPath p name) value
+    writeFields (FCons _ _ rest) (HCons (Cell _ (Just (Omitted _))) xs) = writeFields rest xs
     writeFields (FCons n ft rest) (HCons x xs) = do
       writeVal ft (fieldPath p n) =<< readCell ft x
       writeFields rest xs
@@ -835,7 +849,7 @@ type family Fn (args :: [Type]) r where
 -- A checked call is assembled from these typed applications at compilation.
 -- Execution applies argument values without walking a signature.
 applyLast :: SM r -> HL '[] -> SM r
-applyLast action HNil = action
+applyLast action _ = action
 
 applyNext :: (Fn args r -> HL args -> SM r) -> (a -> Fn args r) -> HL (a ': args) -> SM r
 applyNext next f (value :* values) = next (f value) values
@@ -989,7 +1003,7 @@ retDyn (TTuple fs) hl = toDyns fs hl
 retDyn r v = [Dyn r v]
 
 toDyns :: Fields ts -> HL ts -> [Dyn]
-toDyns FNil HNil = []
+toDyns FNil _ = []
 toDyns (FCons _ t rest) (x :* xs) = Dyn t x : toDyns rest xs
 
 -- Convert a text tx argument to the declared parameter type (the other dynamic boundary).

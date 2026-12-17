@@ -10,6 +10,8 @@
 module SolidVM.Values where
 
 import Blockchain.SolidVM.Exception (SolidException (TypeError, InvalidArguments))
+import Blockchain.Forks (isArgumentTypeForkActive)
+import Blockchain.SolidVM.Builtins.Size.Values (chargeInnerAggregates)
 import qualified Blockchain.Data.BlockHeader as BlockHeader
 import qualified Blockchain.SolidVM.Environment as Env
 import SolidVM.Storage
@@ -29,6 +31,7 @@ import Data.Traversable (for)
 import qualified Data.Vector as V
 import qualified SolidVM.Compile as N
 import qualified SolidVM.Core as N
+import SolidVM.Gas (decrementGas)
 import qualified SolidVM.Model.CodeCollection as CC
 import SolidVM.Model.SolidString
 import qualified SolidVM.Model.Storable as MS
@@ -104,8 +107,13 @@ resolveArgRefs src contract cc argDefs args =
       go _ vs' = pure vs'
    in go argDefs args
 
+argumentTypesActive :: SM Bool
+argumentTypesActive = isArgumentTypeForkActive . BlockHeader.number . Env.blockHeader <$> getEnv
+
 validateFunctionArguments:: MonadSM m => CC.CodeCollection -> CC.Contract -> CC.Func -> ValList -> m (Maybe (CC.Func, ValList))
-validateFunctionArguments cc contract' func argVals = checkFunc $ func : CC._funcOverload func
+validateFunctionArguments cc contract' func argVals = do
+  mapM_ chargeInnerAggregates argVals
+  checkFunc $ func : CC._funcOverload func
   where
     checkFunc [] = pure Nothing
     checkFunc (x:xs) = testMatch x >>= \case
@@ -115,23 +123,29 @@ validateFunctionArguments cc contract' func argVals = checkFunc $ func : CC._fun
     testMatch :: MonadSM m => CC.Func -> m (Maybe ValList)
     testMatch tf = mapArgValues tf >>= \case
       Nothing -> pure Nothing
-      Just typedValues -> sequence <$> traverse marshalValue typedValues >>= \case
-        Just vals' -> pure $ Just vals'
-        Nothing -> pure . bool Nothing (Just argVals) $ testValidVariadic tf
+      Just typedValues -> do
+        strict <- argumentTypesActive
+        sequence <$> traverse (marshalValue strict contract') typedValues >>= \case
+          Just vals' -> pure $ Just vals'
+          Nothing -> pure . bool Nothing (Just argVals) $ testValidVariadic tf
     testValidVariadic :: CC.Func -> Bool
     testValidVariadic tf =
       case unsnoc (CC._funcArgs tf) of
         Just ([], (_, x)) | CC.indexedTypeType x == SVMType.Variadic -> True
         Just (xs, (_, x)) | CC.indexedTypeType x == SVMType.Variadic -> argValsLength >= length xs
         _ -> False
-    marshalValue :: MonadSM m => (SVMType.Type, Value) -> m (Maybe Value)
-    marshalValue (t, v) =
+    marshalValue :: Bool -> CC.Contract -> (SVMType.Type, Value) -> SM (Maybe Value)
+    marshalValue strict owner (t, v) =
       -- These cases might not be all inclusive of all valid combinations.
       case (v, t) of
+        (SReference _, _) -> pure $ Just v
+        (SNULL, _) -> Just <$> createDefaultValueWith (decrementGas 1) cc owner t
+        (SMap {}, SVMType.Mapping {}) | strict -> pure $ Just v
+        (_, SVMType.Struct _ u) | strict -> marshalValue strict owner (SVMType.UnknownLabel u, v)
         (SIntegral i, SVMType.Int _ _) -> pure . Just $ SInteger i
         -- (SInteger i, SVMType.String _) -> pure . Just . SString $ show i
-        (SIntegral i, SVMType.Address b) -> pure . Just $ SAddress (fromInteger i) b
-        (SIntegral i, SVMType.UnknownLabel _) -> pure . Just $ SAddress (fromInteger i) False
+        (SIntegral i, SVMType.Address b) -> pure $ addressOf strict b i
+        (SIntegral i, SVMType.UnknownLabel _) | not strict -> pure . Just $ SAddress (fromInteger i) False
         (SIntegral i, SVMType.Decimal) -> pure . Just . SDecimal $ fromInteger i
         (SDecimal d, SVMType.Decimal) -> pure . Just $ SDecimal d
         (SString s, SVMType.String _) -> pure . Just $ SString s
@@ -141,24 +155,42 @@ validateFunctionArguments cc contract' func argVals = checkFunc $ func : CC._fun
         (SBool b, SVMType.Bool) -> pure . Just $ SBool b
         (SAddress a _, SVMType.Address b) -> pure . Just $ SAddress a b
         -- (SAddress a _, SVMType.String _) -> pure . Just . SString $ show a
-        (SAddress a _, SVMType.Int _ _) -> pure . Just . SInteger . fromIntegral $ unAddress a
+        (SAddress a _, SVMType.Int _ _) | not strict -> pure . Just . SInteger . fromIntegral $ unAddress a
+        (_, SVMType.UnknownLabel u) | strict -> case N.lookupEnum (N.mkCtx cc owner) u of
+          Just members -> pure $ case v of
+            SEnumVal r _ _ | r == u -> Just v
+            SIntegral i | i >= 0, i < toInteger (length members), member : _ <- drop (fromInteger i) members -> Just $ SEnumVal u member (fromInteger i)
+            _ -> Nothing
+          Nothing -> case resolveStruct cc owner u of
+            Just (fieldOwner, tag, fields) -> case v of
+              SStruct r held | r == "" || r == tag || r == u, M.size held == length fields ->
+                fmap (SStruct tag . M.fromList) . sequence <$> for fields (\(field, ty) -> case M.lookup field held of
+                  Nothing -> pure Nothing
+                  Just var | ty == SVMType.Variadic -> pure $ Just (field, var)
+                  Just var -> fmap ((field,) . Constant) <$> (marshalValue strict fieldOwner . (ty,) =<< getVar var))
+              _ -> pure Nothing
+            Nothing -> pure $ case v of
+              SContract r _ | r == u -> Just v
+              SIntegral i -> addressOf strict False i
+              _ -> Nothing
         (SEnumVal r x y, SVMType.UnknownLabel u) -> pure . bool Nothing (Just $ SEnumVal r x y) $ r == u
         (SStruct r x, SVMType.UnknownLabel u) -> pure $ matchStruct r x u
         (SStruct r x, SVMType.Struct _ u) -> pure $ matchStruct r x u
         (SContract r x, SVMType.UnknownLabel u) -> pure . bool Nothing (Just $ SContract r x) $ r == u
         (SArray _ vs, SVMType.Array y ml) ->
           if (Just $ V.length vs) `SVMType.maybeEq` (fromIntegral <$> ml)
-            then fmap (SArray y) . sequence <$> traverse (fmap (fmap Constant) . marshalValue . (y,) <=< getVar) vs
+            then fmap (SArray y) . sequence <$> traverse (fmap (fmap Constant) . marshalValue strict owner . (y,) <=< getVar) vs
             else pure Nothing
         (SArray _ vs, SVMType.Variadic) -> Just . SVariadic . V.toList <$> traverse getVar vs
         (SVariadic x, SVMType.Variadic) -> pure . Just $ SVariadic x
         (SVariadic vs, SVMType.Array y ml) ->
           if (Just $ length vs) `SVMType.maybeEq` (fromIntegral <$> ml)
-            then fmap (SArray y . V.fromList . map Constant) . sequence <$> traverse (marshalValue . (y,)) vs
+            then fmap (SArray y . V.fromList . map Constant) . sequence <$> traverse (marshalValue strict owner . (y,)) vs
             else pure Nothing
-        (r@(SReference _), _) -> pure $ Just r
-        (SNULL, t') -> Just <$> createDefaultValue cc contract' t'
         _ -> pure Nothing
+    addressOf strict payable i
+      | strict && (i < 0 || i >= 2 ^ (160 :: Int)) = Nothing
+      | otherwise = Just $ SAddress (fromInteger i) payable
     matchStruct r x u =
       let tag = case resolveStruct cc contract' u of
             Just (_, name, _) -> name
@@ -198,10 +230,14 @@ convertArgs _ _ _ = throwIO $ InvalidArguments "function argument count mismatch
 valueAs :: M.Map T.Text N.SType -> N.Ty t -> Value -> SM t
 valueAs ctx t v = do
   addr <- getCurrentAddress
-  valueAsAt addr ctx t v
+  strict <- argumentTypesActive
+  convertAt strict addr ctx t v
 
 valueAsAt :: Address -> M.Map T.Text N.SType -> N.Ty t -> Value -> SM t
-valueAsAt addr ctx t v = case (t, v) of
+valueAsAt = convertAt True
+
+convertAt :: Bool -> Address -> M.Map T.Text N.SType -> N.Ty t -> Value -> SM t
+convertAt strict addr ctx t v = case (t, v) of
   (N.TRaw, STuple vs) -> traverse (valueDynAt addr ctx <=< weakGetVar) (V.toList vs)
   (N.TRaw, _) -> (: []) <$> valueDynAt addr ctx v
   (N.TStr, SString s) -> pure $ T.pack s
@@ -211,11 +247,11 @@ valueAsAt addr ctx t v = case (t, v) of
   (N.TVariadic, SVariadic vs) -> traverse (valueDynAt addr ctx) vs
   (N.TVariadic, STuple vs) -> traverse (valueDynAt addr ctx <=< weakGetVar) (V.toList vs)
   (N.TVariadic, _) -> (: []) <$> valueDynAt addr ctx v
-  (N.TArr et, SArray _ vs) -> Q.fromList <$> traverse (fmap N.plainCell . (valueAsAt addr ctx et <=< weakGetVar)) (V.toList vs)
+  (N.TArr et, SArray _ vs) -> Q.fromList <$> traverse (fmap N.plainCell . (convertAt strict addr ctx et <=< weakGetVar)) (V.toList vs)
   (N.TTuple fields, STuple vs) -> valuesAs addr ctx fields =<< traverse weakGetVar (V.toList vs)
   (N.TTuple fields, SVariadic vs) -> valuesAs addr ctx fields vs
-  (N.TStruct _ fields, SStruct _ vs) -> structAs addr ctx fields vs
-  (_, SVariadic [single]) -> valueAsAt addr ctx t single
+  (N.TStruct _ fields, SStruct _ vs) -> structAs strict addr ctx fields vs
+  (_, SVariadic [single]) -> convertAt strict addr ctx t single
   _ -> do
     block <- BlockHeader.number . Env.blockHeader <$> getEnv
     case toBasic block v >>= either (const Nothing) Just . N.fromBasic t of
@@ -232,11 +268,15 @@ valuesAs _ _ N.FNil [] = pure N.HNil
 valuesAs addr ctx (N.FCons _ t rest) (v : vs) = (N.:*) <$> valueAsAt addr ctx t v <*> valuesAs addr ctx rest vs
 valuesAs _ _ _ _ = throwIO $ TypeError "external tuple arity mismatch" "returned values do not match the declared type"
 
-structAs :: Address -> M.Map T.Text N.SType -> N.Fields ts -> M.Map T.Text Variable -> SM (N.HL ts)
-structAs _ _ N.FNil _ = pure N.HNil
-structAs addr ctx (N.FCons name t rest) vs = case M.lookup name vs of
-  Just var -> (N.:*) <$> (valueAsAt addr ctx t =<< weakGetVar var) <*> structAs addr ctx rest vs
-  Nothing -> throwIO $ TypeError "struct argument is missing a field" (T.unpack name)
+structAs :: Bool -> Address -> M.Map T.Text N.SType -> N.Fields ts -> M.Map T.Text Variable -> SM (N.HL ts)
+structAs strict addr ctx N.FNil rest
+  | strict || M.null rest = pure N.HNil
+  | otherwise = N.HExtra <$> traverse (traverse (valueDynAt addr ctx <=< weakGetVar)) (M.toList rest)
+structAs strict addr ctx (N.FCons name t rest) vs = case M.lookup name vs of
+  Just var -> (N.:*) <$> (convertAt strict addr ctx t =<< weakGetVar var) <*> structAs strict addr ctx rest (if strict then vs else M.delete name vs)
+  Nothing | strict -> throwIO $ TypeError "struct argument is missing a field" (T.unpack name)
+  -- Reading an omitted field fails, but hashing must skip it.
+  Nothing -> N.HCons (N.Cell (N.defaultOf t) (Just (N.Omitted name))) <$> structAs strict addr ctx rest vs
 
 valueDynAt :: Address -> M.Map T.Text N.SType -> Value -> SM N.Dyn
 valueDynAt addr ctx = \case
@@ -313,4 +353,6 @@ toValue (N.Dyn t v) = case t of
 
 fieldsToValues :: N.Fields ts -> N.HL ts -> SM [(T.Text, Value)]
 fieldsToValues N.FNil N.HNil = pure []
+fieldsToValues N.FNil (N.HExtra fields) = traverse (traverse toValue) fields
+fieldsToValues (N.FCons _ _ rest) (N.HCons (N.Cell _ (Just (N.Omitted _))) vs) = fieldsToValues rest vs
 fieldsToValues (N.FCons name t rest) (N.HCons v vs) = (:) <$> ((,) name <$> (toValue . N.Dyn t =<< N.readCell t v)) <*> fieldsToValues rest vs
