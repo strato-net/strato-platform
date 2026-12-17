@@ -1266,12 +1266,17 @@ getContractNameAndHash address' = do
 parseOptionsForCurrentBlock :: MonadSM m => m ParseOptions
 parseOptionsForCurrentBlock = do
   blockNum <- blockHeaderBlockNumber . Env.blockHeader <$> getEnv
+  let network = Conf.networkID (Conf.networkConfig ethConf)
+      deploymentBlock
+        | network == upquarkNetworkID = Just (UpquarkBlock blockNum)
+        | network == heliumNetworkID = Just (HeliumBlock blockNum)
+        | otherwise = Nothing
   pure defaultParseOptions
     { parseLegacyOperatorPrecedence = not (isOperatorPrecedenceForkActive blockNum),
       parseCheckImportTargets = isCodelessImportForkActive blockNum,
       parseVariablesKeepTypes = isVariableTypeForkActive blockNum,
       parseTypedHashes = isTypedHashesForkActive blockNum,
-      parseUpquarkBlock = if Conf.networkID (Conf.networkConfig ethConf) == upquarkNetworkID then Just blockNum else Nothing
+      parseDeploymentBlock = deploymentBlock
     }
 
 -- | Values as 'rlpEncodeValue' should see them at the current block: before
