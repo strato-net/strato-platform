@@ -9,6 +9,7 @@ import Data.Curve.Weierstrass.BN254 (Fq, Point (..))
 import Data.Pairing (pairing)
 import Data.Pairing.BN254 (Fq2, G2', GT')
 import GHC.Exts (IsList (fromList))
+import Numeric.Natural (Natural)
 import Test.Hspec
 
 -- BN254 base field modulus p and subgroup order r
@@ -52,8 +53,8 @@ invalidArgs :: Selector SolidException
 invalidArgs (InvalidArguments _ _) = True
 invalidArgs _ = False
 
-forcePair :: (Integer, Integer) -> IO (Integer, Integer)
-forcePair pt@(x, y) = x `seq` y `seq` evaluate pt
+forcePair :: (Natural, Natural) -> IO (Integer, Integer)
+forcePair (x, y) = x `seq` y `seq` evaluate (toInteger x, toInteger y)
 
 spec :: Spec
 spec = do

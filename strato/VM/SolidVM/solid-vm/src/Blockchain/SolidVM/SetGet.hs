@@ -146,6 +146,8 @@ setMemory t var val = do
   liftIO . writeIORef var =<< case (held, val) of
     (SReference _, SReference _) -> pure val
     -- A storage variable declared without a value is given its place.
+    (SUnboundStorage, SReference _) -> pure val
+    (SUnboundStorage, _) -> throw (TypeError "a storage reference can only be given another place in storage" $ T.unpack (renderValueShallow val))
     (SNULL, SReference _) | names -> pure val
     (SReference _, _) | names -> throw (TypeError "a storage reference can only be given another place in storage" $ T.unpack (renderValueShallow val))
     (_, SReference _) | forked, t /= undeterminedType -> toMemory t val
@@ -414,6 +416,7 @@ toMemory t = \case
 -- is being put into, when that is known.
 inMemory :: MonadSM m => Maybe SVMType.Type -> Value -> m Value
 inMemory into value = case value of
+  SUnboundStorage -> throw (Require (Just "unbound storage reference"))
   SReference path -> storageCopyForkActive >>= \case
     False -> pure value
     True -> (<|> mfilter (/= undeterminedType) into) <$> storageValueType path >>= maybe (pure value) (`toMemory` value)
@@ -606,7 +609,7 @@ getVar (Constant (SPush v (Just var))) = do
   resolved <- getVar var
   return $ SPush v (Just $ Constant resolved)
 getVar (Constant v) = return v
-getVar (Variable _ v) = liftIO $ readIORef v
+getVar var@Variable{} = weakGetVar var
 getVar (TypedVariable t v) = do
   value <- getVar v
   case value of
@@ -756,13 +759,15 @@ deleteByType :: MonadSM m => Variable -> m ()
 deleteByType variable = do
   contract <- getCurrentContract
   (_, cc) <- getCurrentCodeCollection
+  let deleteStorage path fallback = do
+        recursive <- recursiveDeleteForkActive
+        declared <- storageValueType path
+        case declared <|> fallback of
+          Just t | recursive -> clearStorage cc contract t path
+          _ -> writeSlot path MS.BDefault
   case variable of
-    Constant (SReference path) -> storageValueType path >>= \case
-      Just t -> clearStorage cc contract t path
-      Nothing -> writeSlot path MS.BDefault
-    TypedVariable t (Constant (SReference path)) -> (<|> Just t) <$> storageValueType path >>= \case
-      Just declared -> clearStorage cc contract declared path
-      Nothing -> writeSlot path MS.BDefault
+    Constant (SReference path) -> deleteStorage path Nothing
+    TypedVariable t (Constant (SReference path)) -> deleteStorage path (Just t)
     TypedVariable t inner -> notAPlace inner >> (setVar inner =<< createDefaultValueWith visit cc contract t)
     Variable t _ | t /= undeterminedType -> notAPlace variable >> (setVar variable =<< createDefaultValueWith visit cc contract t)
     Variable _ _ -> notAPlace variable >> (setVar variable . defaultOfKind =<< getVar variable)

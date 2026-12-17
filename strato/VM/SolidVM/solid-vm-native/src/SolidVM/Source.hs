@@ -9,9 +9,10 @@
 -- Contract-to-address is a selected compatibility exception (see README.md).
 module SolidVM.Source where
 
-import Blockchain.SolidVM.SM (SM)
+import Blockchain.SolidVM.SM (SM, getCurrentCodeCollection)
+import qualified SolidVM.Blockchain as Blockchain
 import Control.Exception (throwIO)
-import Control.Lens ((^.), (&), (.~))
+import Control.Lens ((^.))
 import Control.Monad
 import Control.Monad.Reader
 import Data.Bifunctor (first)
@@ -35,6 +36,7 @@ import SolidVM.Model.CodeCollection hiding (DelegateCall, RawCall, Internal)
 import qualified SolidVM.Model.CodeCollection.Statement as S
 import SolidVM.Model.Storable (BasicValue (BDefault), StoragePath (..), StoragePathPiece (..))
 import qualified SolidVM.Model.Type as Ty
+import qualified SolidVM.Solidity.Parse.Fast.Types as Types
 import SolidVM.Solidity.StaticAnalysis.Typechecker (expressionType, isIntegerLiteral)
 import qualified SolidVM.Runtime as Runtime
 import SolidVM.Core hiding (Fun(..))
@@ -44,6 +46,7 @@ import qualified SolidVM.Builtins as Builtins
 import qualified Blockchain.SolidVM.Builtins.Operations.Metered as Operations
 import qualified Blockchain.SolidVM.Builtins.Size as SharedSize
 import qualified Blockchain.SolidVM.Builtins.Casts.Metered as MeteredCasts
+import qualified Blockchain.SolidVM.Builtins.Crypto.Metered as Crypto
 import qualified Blockchain.SolidVM.Builtins.Functions.Metered as Metered
 import qualified Blockchain.SolidVM.Builtins.Operators.Metered as Operators
 import qualified Language.Haskell.TH as TH
@@ -57,6 +60,14 @@ import Data.Char (isAlphaNum, toLower)
 import System.Mem.StableName
 import Control.Exception (evaluate)
 
+
+-- Printed modules recover the scope that the executable captures at compile time.
+constructorScope :: Contract -> Code (SM Contract)
+constructorScope c =
+  let name = c ^. contractName
+   in $(SourceTemplate.describe [| do
+          (_, collection) <- getCurrentCodeCollection
+          pure ((collection ^. contracts) M.! name) |])
 
 #define EMIT_BEGIN $(SourceTemplate.describe [|
 #define EMIT_END |])
@@ -91,13 +102,12 @@ renderSelected selection cc = let collection = compileCollection cc in case coll
 renderAccepted :: Maybe T.Text -> CodeCollection -> CompiledCollection -> IO T.Text
 renderAccepted selection cc collection = do
   let contracts' = M.elems (colContracts collection)
-      entries = [f | c <- contracts', Right f <- M.elems (ccFuns c)]
-        ++ [f | c <- contracts', Just (Right f) <- [ccConstructor c]]
-        ++ [f | c <- contracts', Right f <- [ccInitializers c]]
-        ++ [f | c <- contracts', Right f <- M.elems (ccParentArguments c)]
+      entries = [f | c <- contracts', Right f <- ccConstructor c : M.elems (ccFuns c)]
       extra = [f | contract <- M.elems (cc ^. contracts),
         (n, declaration) <- M.toList (cc ^. flFuncs),
         Right f <- [compileFunction (mkCtx cc contract) n declaration]]
+        ++ [f | base <- M.elems (getTopLevelAbstracts cc),
+          FunEntry _ (Right f) _ <- M.elems (cFuns (mkCtx cc base))]
         ++ [f | contract <- M.elems (cc ^. contracts),
           (n, declaration) <- M.toList (contract ^. functions),
           variant <- declaration : (declaration ^. funcOverload),
@@ -284,6 +294,7 @@ publicModule modul name = case modul of
   "SolidVM.Source" -> "SolidVM.Compile"
   "Data.ByteString.Internal.Type" -> "Data.ByteString"
   "Data.Text.Internal" -> "Data.Text"
+  "Data.Text.Show" -> "Data.Text"
   "Data.Sequence.Internal" -> "Data.Sequence"
   "GHC.IORef" -> "Data.IORef"
   "GHC.Prim" | name == "seq" -> "Prelude"

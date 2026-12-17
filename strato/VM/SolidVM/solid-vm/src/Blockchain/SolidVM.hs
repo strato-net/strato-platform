@@ -37,7 +37,7 @@ import qualified Blockchain.Data.BlockHeader as BlockHeader
 import Blockchain.Data.VmTrace
 import Blockchain.Data.ExecResults
 import qualified Control.Monad.Composable.StateDB as MP
-import Blockchain.Forks (isArgumentTypeForkActive, isEmitArgForkActive)
+import Blockchain.Forks (isArgumentTypeForkActive, isEmitArgForkActive, isOverloadDispatchForkActive)
 import Blockchain.SolidVM.Builtins.ABI.Values.Metered (abiDecode)
 import qualified Blockchain.SolidVM.Builtins as Builtins
 import qualified Blockchain.SolidVM.Builtins.Casts as Casts
@@ -261,10 +261,10 @@ createReturnEnv blockData sender' origin' proposer' availableGas newAddress code
         !argExps = either ((throw . ParseError "create arguments") . show) id eArgExps
     argVals <- argsToVals argExps
 
-    create' sender' newAddress hsh cc (textToLabel contractName) argVals
+    create' (parseTypedHashes opts) sender' newAddress hsh cc (textToLabel contractName) argVals
 
-create' :: MonadSM m => Address -> Address -> Keccak256 -> CC.CodeCollection -> SolidString -> ValList -> m ExecResults
-create' creator newAddress ch cc contractName' valList = do
+create' :: MonadSM m => Bool -> Address -> Address -> Keccak256 -> CC.CodeCollection -> SolidString -> ValList -> m ExecResults
+create' typedHashes creator newAddress ch cc contractName' valList = do
  assertNotConstructing newAddress
  withContractConstruction newAddress $ \deferPublication -> do
 
@@ -282,6 +282,8 @@ create' creator newAddress ch cc contractName' valList = do
             then addressStateCodeHash blankAddressState
             else SolidVMCode (labelToString contractName') ch
         }
+
+  setHashVersion newAddress typedHashes
 
   -- get the gasLeft from the environment
   gasInfo <- getGasInfo
@@ -476,6 +478,8 @@ call' from to' fnCalltype functionName valList = do
         else pure to'
   let shouldPushSender = bool False (fnCalltype /= CC.DelegateCall) isExternal
       currentReadOnly = maybe False readOnly currentCall
+  -- Consensus-visible: see 'isOverloadDispatchForkActive'.
+  overloadDispatch <- isOverloadDispatchForkActive . BlockHeader.number . Env.blockHeader <$> getEnv
   (contract, hsh, cc) <- getCodeAndCollection codeAddress
 
   unless (maybe False ((storageAddress ==) . currentAddress) currentCall) $
@@ -525,10 +529,13 @@ call' from to' fnCalltype functionName valList = do
       -- The functions of a name that this caller may run: from another
       -- contract, the public and external ones. The first stands for the
       -- name and carries the rest as its overloads.
+      -- Before the fork only the first one's visibility counts, and it keeps
+      -- every overload.
       callable candidate = not isExternal || candidate ^. CC.funcVisibility `notElem` [Just CC.Private, Just CC.Internal]
       reachable declared = case filter callable (declared : CC._funcOverload declared) of
-        [] -> throw (UnknownFunction "logFunctionCall" (labelToString functionName))
-        first : others -> pure first {CC._funcOverload = others}
+        first : others | overloadDispatch -> pure first {CC._funcOverload = others}
+        _ | not overloadDispatch && callable declared -> pure declared
+        _ -> throw (UnknownFunction "logFunctionCall" (labelToString functionName))
 
       -- A delegatecall shares the caller's storage, so array, struct and
       -- mapping references stay live. A value-typed reference is read now.
@@ -554,7 +561,7 @@ call' from to' fnCalltype functionName valList = do
         resolvedValList <- resolveArgs shouldPushSender theFunction valList
         -- An overloaded name runs the function that matches the arguments.
         (matched, vals, validation) <-
-          if null (CC._funcOverload theFunction)
+          if not overloadDispatch || null (CC._funcOverload theFunction)
             then pure (theFunction, resolvedValList, NeedsValidation)
             else validateFunctionArguments cc contract theFunction resolvedValList >>= \case
               Just (overload, vals') -> pure (overload, vals', validatedCallMode overload vals')
@@ -885,7 +892,7 @@ runStatement s@(CC.SimpleStatement (CC.VariableDefinition entries maybeExpressio
         forked <- storageCopyForkActive
         -- A storage variable declared without a value names no place yet.
         if forked && maybeLoc == Just CC.Storage
-          then pure SNULL
+          then pure SUnboundStorage
           else createDefaultValueWith (decrementGas 1) cc ctract singleType
       Just e -> do
         source <- expToVar e
@@ -1170,18 +1177,15 @@ expToPath x@(CC.IndexAccess _ parent mIndex) = do
       _ -> expToPath parent
 
   idx <- getVar =<< maybe (throw (TypeError "empty index is only valid at type level" $ unparseExpression x)) expToVar mIndex
-  currentBlockNum <- BlockHeader.number . Env.blockHeader <$> getEnv
-  -- Helium network ID = 114784819836269
-  -- Blocks before 25000 on helium have TXs that relied on the buggy behavior, so preserve it there
-  let isHeliumPreFork = Conf.networkID (networkConfig ethConf) == 114784819836269 && currentBlockNum < 25000
+  isHeliumPreFork <- rejectUnsetIndex
   pure . MS.snoc parPath $ case idx of
     SAddress a _ -> MS.Index . BC.pack $ show a
     SIntegral i -> MS.Index . BC.pack $ show i
     SBool b -> MS.Index $ bool "false" "true" b
     SString s -> MS.Index . DT.encodeUtf8 $ T.pack s
     SBytes bs -> MS.Index bs  -- bytes32 keys in mappings
-    SReference _
-      | isHeliumPreFork -> throw (TypeError "invalid index" $ T.unpack (renderValueShallow idx))  -- Preserve old buggy behavior for pre-fork blocks
+    SReference path
+      | isHeliumPreFork -> throw (invalidUnsetIndex path)  -- Preserve old buggy behavior for pre-fork blocks
       | otherwise -> MS.Index . BC.pack $ "0"  -- Uninitialized storage defaults to 0
     _ -> throw (TypeError "invalid index" $ T.unpack (renderValueShallow idx))
 expToPath (CC.MemberAccess _ parent field) = do
@@ -1670,7 +1674,8 @@ expToVar' (CC.FunctionCall _ (CC.NewExpression _ (SVMType.UnknownLabel contractN
   (hsh, cc) <- getCurrentCodeCollection
   newAddress <- getNewAddress creator
   argVals <- argsToVals args
-  execResults <- create' creator newAddress hsh cc contractName' argVals
+  typedHashes <- getCurrentCodeAddress >>= usesTypedHashes
+  execResults <- create' typedHashes creator newAddress hsh cc contractName' argVals
   return $
     Constant $
       SContract contractName' $
@@ -1685,7 +1690,8 @@ expToVar' (CC.FunctionCall _ (CC.NewExpression _ (SVMType.UnknownLabel contractN
   argVals <- argsToVals args
   newAddress <- getNewAddressWithSalt creator salt hsh =<< rlpForkValues (SString (labelToString contractName') : argVals)
   $logDebugS "DEBUG" $ T.pack $ (show hsh) ++ "  " ++ show newAddress
-  execResults <- create' creator newAddress hsh cc contractName' argVals
+  typedHashes <- getCurrentCodeAddress >>= usesTypedHashes
+  execResults <- create' typedHashes creator newAddress hsh cc contractName' argVals
   onTraced $ do
     liftIO $
       putStrLn $
@@ -2423,7 +2429,8 @@ createContract salt name source args = do
   creator <- getCurrentAddress
   (hsh, cc) <- compileForCreation source
   address <- Builtin.creationAddress salt creator hsh name args
-  Builtin.createdAddress <$> create' creator address hsh cc (stringToLabel name) args
+  typedHashes <- parseTypedHashes <$> parseOptionsForCurrentBlock
+  Builtin.createdAddress <$> create' typedHashes creator address hsh cc (stringToLabel name) args
 
 callBuiltin :: MonadSM m => SolidString -> [Value] -> m Value
 callBuiltin "variadic" [SVariadic vs] = SVariadic <$> Builtin.variadic vs
@@ -2514,7 +2521,13 @@ callBuiltin "__solidvm_normalizeHex" [SString input] =
 callBuiltin "__solidvm_normalizeHex" args = throw (TypeError "normalizeHex" $ format (map renderValueShallow args))
 callBuiltin "log" args = SNULL <$ Builtins.logValues args
 callBuiltin "keccak256" [SBytes bs] = SBytes <$> Builtin.keccak256 bs
-callBuiltin "keccak256" args = SString <$> (Builtin.keccak256Hex . rlpEncodeValues =<< rlpForkValues args)
+callBuiltin "keccak256" args = do
+  typed <- getCurrentCodeAddress >>= usesTypedHashes
+  if typed then case args of
+    [SString s] -> SBytes <$> Builtin.keccak256 (DT.encodeUtf8 $ T.pack s)
+    _ -> throw (TypeError "keccak256 expects one bytes argument" "keccak256")
+  else SString <$> (Builtin.hashHex PureHashing.keccak256 . rlpEncodeValues =<< rlpForkValues args)
+callBuiltin "keccak256RLP" args = SBytes <$> (Builtin.keccak256RLP . rlpEncodeValues =<< rlpForkValues args)
 callBuiltin "ecrecover" [h', v', r', s'] = do
     bytestringHash <- getBytesVal h'
     v <- int v'
@@ -2549,10 +2562,10 @@ callBuiltin "base64urlencode" [SString s] = SString <$> Builtin.base64String Pur
 callBuiltin "modExp" [b, e, m] = SIntegral <$> CryptoBuiltin.modExp (cryptoInteger b) (cryptoInteger e) (cryptoInteger m)
 callBuiltin "ecAdd" [a, b, c, d] = do
   (x, y) <- CryptoBuiltin.ecAdd (cryptoInteger a) (cryptoInteger b) (cryptoInteger c) (cryptoInteger d)
-  pure . STuple . V.fromList $ Constant <$> [SInteger x, SInteger y]
+  pure . STuple . V.fromList $ Constant <$> [SUnsigned x, SUnsigned y]
 callBuiltin "ecMul" [a, b, c] = do
   (x, y) <- CryptoBuiltin.ecMul (cryptoInteger a) (cryptoInteger b) (cryptoInteger c)
-  pure . STuple . V.fromList $ Constant <$> [SInteger x, SInteger y]
+  pure . STuple . V.fromList $ Constant <$> [SUnsigned x, SUnsigned y]
 callBuiltin "ecPairing" [SVariadic xs] = ecPairingMetered =<< traverse int xs
 callBuiltin "ecPairing" [SArray _ xs] = ecPairingMetered =<< traverse getInt (V.toList xs)
 callBuiltin "ecPairing" xs = ecPairingMetered =<< traverse int xs
@@ -2902,6 +2915,38 @@ addTypedLocalVariable typ name value = do
   var <- liftIO $ fmap (Variable typ) $ newIORef checked
   typed <- typedVariable typ var
   addLocalBinding name typed
+
+-- A callee can declare the same error with different argument types. A handler
+-- may ignore or overwrite an incompatible argument before reading it.
+addCatchArgument :: MonadSM m => SVMType.Type -> SolidString -> Maybe MS.BasicValue -> m ()
+addCatchArgument typ name Nothing = do
+  -- A missing argument shadows outer names but incurs no write.
+  ref <- liftIO $ newIORef (SInvalidCatchArgument name)
+  addLocalBinding name (TypedVariable typ (Variable typ ref))
+addCatchArgument typ name (Just arg) = do
+  contract <- getCurrentContract
+  (_, cc) <- getCurrentCodeCollection
+  let decode t = case (t, arg) of
+        (SVMType.UserDefined _ actual, _) -> decode actual
+        (_, MS.BDefault) -> defaultValue contract t
+        (SVMType.Int{}, MS.BInteger _) -> fromBasic arg
+        (SVMType.Int (Just False) _, _) -> throw (TypeError "expected unsigned integer" (show arg))
+        (SVMType.Decimal, MS.BInteger n) -> SDecimal (fromInteger n)
+        (SVMType.Decimal, MS.BDecimal _) -> fromBasic arg
+        (SVMType.Bool, MS.BBool _) -> fromBasic arg
+        (SVMType.String{}, MS.BString _) -> fromBasic arg
+        (SVMType.Bytes{}, MS.BString s) -> SBytes s
+        (SVMType.Bytes{}, MS.BBytes _) -> fromBasic arg
+        (SVMType.Address payable, MS.BAddress a) -> SAddress a payable
+        (SVMType.Address payable, MS.BContract _ a) -> SAddress a payable
+        (SVMType.UnknownLabel n, _) | Just members <- enumMembers cc contract t -> decode (SVMType.Enum Nothing n (Just members))
+        (SVMType.UnknownLabel n, _) | M.member n (cc ^. CC.contracts) -> decode (SVMType.Contract n)
+        (SVMType.Contract n, MS.BAddress a) -> SContract n a
+        (SVMType.Contract n, MS.BContract _ a) -> SContract n a
+        (SVMType.Enum{}, MS.BEnumVal{}) -> fromBasic arg
+        (SVMType.Enum{}, MS.BInteger n) -> SInteger n
+        _ -> SInvalidCatchArgument name
+  addTypedLocalVariable typ name (decode typ)
 
 evaluateConstant :: MonadSM m => CC.Contract -> CC.CodeCollection -> CC.ConstantDecl -> m Variable
 evaluateConstant contract cc declaration = do
@@ -3367,9 +3412,9 @@ solidityExceptionHandler catchBlockMap ex =
         Nothing -> solidityExceptionHandlerHelper catchBlockMap 34 ex
         Just (Nothing, _) -> solidityExceptionHandlerHelper catchBlockMap 34 ex
         Just (Just (name', typ), block) -> do
-          mapM_ (\x -> addTypedLocalVariable typ name' x) $ map fromBasic vals
-          res <- runStatementBlock block
-          return res
+          mapM_ (const Metered.localWrite) (drop 1 vals)
+          addCatchArgument typ name' (listToMaybe $ reverse vals)
+          runStatementBlock block
     DuplicateContract{} -> do
       res <- solidityExceptionHandlerHelper catchBlockMap 35 ex
       return res
@@ -3530,19 +3575,11 @@ solidVMExceptionHandler catchBlockMap ex =
         Just (args, block) -> do
           ctract <- getCurrentContract
           (_, cc) <- getCurrentCodeCollection
-          let basicToVals = map (\x -> fromBasic x) vals
-              zipped = case M.lookup name $ CC._errors ctract of
-                Just e -> zip e basicToVals
-                Nothing -> case M.lookup name $ CC._flErrors cc of
-                  Just e -> zip e basicToVals
-                  Nothing -> throw (InvalidArguments "Invalid error type." (labelToString name))
-              argsToSolidString = fromMaybe [] args
-          _ <-
-            if length args > 0
-              then mapM (\(x, ((_, typ, _), z)) -> addTypedLocalVariable (CC.indexedTypeType typ) x z) $ zip argsToSolidString zipped
-              else pure $ [()]
-          res <- runStatementBlock block
-          return res
+          let declaration = fromMaybe (throw (InvalidArguments "Invalid error type." s2)) $
+                M.lookup name (CC._errors ctract) <|> M.lookup name (CC._flErrors cc)
+          forM_ (zip3 (fromMaybe [] args) declaration (map Just vals ++ repeat Nothing)) $ \(param, (_, typ, _), val) ->
+            addCatchArgument (CC.indexedTypeType typ) param val
+          runStatementBlock block
     (TypeError s1 s2) -> do
       case M.lookup "TypeError" catchBlockMap of
         Nothing -> solidVMExceptionHelper catchBlockMap $ throw (TypeError s1 s2)

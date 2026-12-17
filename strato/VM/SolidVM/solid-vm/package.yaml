@@ -158,7 +158,7 @@ tests:
   caught-failure-fork-check:
     source-dirs: [fork-test, tests]
     main: ForkMain.hs
-    other-modules: [CaughtFailureForkSpec]
+    other-modules: [CaughtFailureForkSpec, TypedHashesForkSpec]
     ghc-options: -O2 -threaded -rtsopts
     dependencies:
       - blockapps-data
@@ -177,7 +177,7 @@ tests:
   arg-reference-fork-check:
     source-dirs: [fork-test, tests]
     main: ArgReferenceForkMain.hs
-    other-modules: [ArgReferenceForkSpec, CodelessImportForkSpec, StorageCopyForkSpec]
+    other-modules: [ArgReferenceForkSpec, CodelessImportForkSpec, OverloadDispatchForkSpec, StorageCopyForkSpec]
     ghc-options: -O2 -threaded -rtsopts
     dependencies:
       - blockapps-data

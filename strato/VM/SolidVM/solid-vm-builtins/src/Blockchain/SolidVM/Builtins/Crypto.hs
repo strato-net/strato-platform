@@ -81,6 +81,7 @@ import Data.Pairing.Ate             (finalExponentiationBN, millerAlgorithmBN)
 import Data.Pairing.BN254           (Fq2, G2', GT', parameterBin, parameterHex)
 import qualified Data.ByteString as B
 import GHC.Exts (IsList(fromList))
+import Numeric.Natural (Natural)
 
 modExp :: Integer -> Integer -> Integer -> Integer
 modExp _ _ 0 = 0 -- EIP-198: a zero modulus yields zero
@@ -178,11 +179,11 @@ g2InSubgroup = isNothing . go bnR . Just
               x3 = l * l - 2 * x
            in Just (x3, l * (x - x3) - y)
 
-unpoint :: Point Weierstrass Affine BN254 Fq Fr -> (Integer, Integer)
-unpoint (A x y) = (toInteger x, toInteger y)
+unpoint :: Point Weierstrass Affine BN254 Fq Fr -> (Natural, Natural)
+unpoint (A x y) = (fromIntegral x, fromIntegral y)
 unpoint O       = (0, 0)
 
-ecAdd :: (Integer, Integer) -> (Integer, Integer) -> (Integer, Integer)
+ecAdd :: (Integer, Integer) -> (Integer, Integer) -> (Natural, Natural)
 ecAdd p1 p2 =
   let q1 = g1Point "ecAdd" p1
       q2 = g1Point "ecAdd" p2
@@ -190,7 +191,7 @@ ecAdd p1 p2 =
       -- ecAdd precompile doubles, so dispatch to dbl on equal points
    in unpoint (if q1 == q2 then dbl q1 else add q1 q2)
 
-ecMul :: (Integer, Integer) -> Integer -> (Integer, Integer)
+ecMul :: (Integer, Integer) -> Integer -> (Natural, Natural)
 ecMul p s = unpoint (mul (g1Point "ecMul" p) (fromInteger s :: Fr))
 
 ecPairing :: [Integer] -> Bool

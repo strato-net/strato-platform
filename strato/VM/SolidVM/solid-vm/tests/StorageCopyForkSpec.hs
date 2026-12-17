@@ -83,6 +83,8 @@ probe = T.unlines
   , "  function memoryReturn() returns (uint) { q.a = 1; S memory c = _one(); q.a = 5; return c.a; }"
   , "  function memoryReturns() returns (uint) { q.a = 1; r.a = 2; (S memory x, S memory y) = _two(); q.a = 5; r.a = 6; return x.a * 10 + y.a; }"
   , "  function storagePointer() returns (uint) { q.a = 1; S storage s = q; q.a = 5; s.b = 3; return s.a * 10 + q.b; }"
+  , "  function unboundRead() returns (uint) { S storage s; return s.a + 1; }"
+  , "  function unboundWrite() returns (uint) { S storage s; s.a = 2; return 1; }"
   , "  function lateStoragePointer() returns (uint) { S storage s; s = q; s.a = 5; return q.a; }"
   , "  function _reassign(S memory s) internal returns (uint) { s = q; q.a = 5; return s.a; }"
   , "  function _named() internal returns (S memory n) { n = q; q.a = 5; }"
@@ -177,12 +179,14 @@ cases =
 failures :: [(String, T.Text, Outcome, Outcome)]
 failures =
   [ ("copying storage into memory pays gas for every member", "emptyCopy", Fails, Returns 1)
+  , ("reading an unbound storage pointer fails", "unboundRead", Fails, Returns 1)
+  , ("writing through an unbound storage pointer fails", "unboundWrite", Fails, Returns 1)
   ]
 
 spec :: Spec
 spec = describe "storage-copy activation" $ do
   it "schedules the public networks and activates new networks at genesis" $ do
-    storageCopyForkBlock heliumNetworkID `shouldBe` 1265000
+    storageCopyForkBlock heliumNetworkID `shouldBe` 1300000
     storageCopyForkBlock upquarkNetworkID `shouldBe` 1100000
     storageCopyForkBlock 7381244120123405172 `shouldBe` 10000
     storageCopyForkBlock 42 `shouldBe` 0
