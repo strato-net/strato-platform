@@ -1351,9 +1351,7 @@ compileStorage' sc = \case
                                         EMIT_END)))
     Just _ -> typeErr ("local value " <> n <> " used where a storage location is required")
     Nothing -> case M.lookup n (cStorage (sC sc)) of
-      Just st -> pure (st, (
-                              (constantFunction (pureAction (EMIT_BEGIN ((StoragePath [Field (TE.encodeUtf8 n)]))
-                              EMIT_END)))))
+      Just st -> pure (st, storageField n)
       Nothing -> unknown ("storage variable " <> n)
   -- a call returning a storage pointer
   e@(S.FunctionCall{}) -> do
@@ -1380,6 +1378,15 @@ compileStorage' sc = \case
           EMIT_END))
       _ -> typeErr "index into a non-mapping"
   S.IndexAccess _ _ Nothing -> typeErr "empty index"
+  S.MemberAccess _ (S.Variable _ owner) field
+    | let c = sC sc
+    , Nothing <- lookupVar sc owner, M.notMember owner (cStorage c)
+    , Just base <- M.lookup owner (cCC c ^. contracts)
+    , M.member field (base ^. storageDefs)
+    , Right bases <- getParents (cCC c) (cContract c)
+    , owner == cName c || any ((== owner) . (^. contractName)) bases
+    , Just st <- M.lookup field (cStorage c) ->
+        pure (st, functionAfter 1 (storageField field))
   S.MemberAccess _ p f -> do
     (st, pp) <- compileStorage sc p
     case st of
@@ -1392,6 +1399,8 @@ compileStorage' sc = \case
         EMIT_END))
       _ -> typeErr ("member " <> f <> " of a non-struct storage value")
   e -> unsupported ("storage reference " <> T.take 60 (T.pack (show (() <$ e))))
+  where
+    storageField n = constantFunction (pureAction (EMIT_BEGIN (StoragePath [Field (TE.encodeUtf8 n)]) EMIT_END))
 
 -- Resolve the destination before writing, so gas is charged at lookup rather
 -- than during a setter that may otherwise re-evaluate an index or parent.
@@ -1734,6 +1743,11 @@ compileCall sc callee args = case callee of
     pure $ CE TBytes (functionUnary (EMIT_BEGIN Builtins.keccakRLP EMIT_END) f)
   S.MemberAccess _ (S.Variable _ "abi") member ->
     fromMaybe (unknown ("builtin abi." <> member)) (lookupBuiltinCall sc True ("abi." <> member) args)
+  S.MemberAccess _ (S.Variable _ "string") "concat" -> do
+    when (null args) $ typeErr "string.concat expects at least one string"
+    parts <- traverse (compileAs sc TStr) args
+    pure $ CE TStr $ functionUnary (EMIT_BEGIN (fmap T.pack . Metered.stringConcat . map T.unpack) EMIT_END)
+      (functionAfter 1 (functionTraverse parts))
   S.MemberAccess _ target "derive" -> deriveCall target
   S.Variable _ "derive" -> deriveCall (S.Variable (S.extractExpression callee) "this")
   S.Variable _ "bytes" | [s, enc] <- args -> CE TBytes <$> (functionBinary (EMIT_BEGIN (\v e -> MeteredCasts.bytes (T.unpack v, T.unpack e)) EMIT_END) <$> compileAs sc TStr s <*> compileAs sc TStr enc)
@@ -2992,6 +3006,15 @@ destructureRaw _ _ _ = unsupported "untyped raw result declaration"
 
 compileStatementExpression :: Scope ls r -> Expression -> C (CE ls)
 compileStatementExpression sc e = case e of
+  -- The legacy parser reads a = b = c as (a = b) = c. An unset b retains its storage reference.
+  S.Binary _ "=" (S.Binary _ "=" a b) rhs
+    | not (cStorageCopies (sC sc))
+    , Right (st@(SScalar (SomeTy t)), dst) <- compileStorage sc a
+    , Right (SScalar (SomeTy u), src) <- compileStorage sc b -> do
+        Refl <- sameTy t u
+        value <- compileAs sc (TAlias t st) rhs
+        pure $ CE TUnit $ CAPTURE3 dst src value $ \compiled_dst compiled_src compiled_value ->
+          EMIT_BEGIN (\env -> Runtime.legacyChainedAssignment t (compiled_dst env) (compiled_src env) (compiled_value env)) EMIT_END
   S.Binary _ "=" l r -> case l of
     S.TupleExpression _ lhss -> compileTupleAssignment sc True lhss r
     S.Variable _ n | Just (Var _ t _) <- lookupVar sc n, referenceLocal t -> do

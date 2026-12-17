@@ -5,7 +5,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
-module SolidVM.Runtime (compiledContract, compiledFunction, compiledConstructor, withCallArguments, runAction, getCodeAndCollection, internalFrame, messageSignature, messageArguments, callContract, dynamicEquals, logValues, encodeArguments, hashInput, createCode, derive, createContract, copyStorage, copyReference, emitContractEvent, previousBlock, proposer) where
+module SolidVM.Runtime (compiledContract, compiledFunction, compiledConstructor, withCallArguments, runAction, getCodeAndCollection, internalFrame, messageSignature, messageArguments, callContract, dynamicEquals, logValues, encodeArguments, hashInput, createCode, derive, createContract, legacyChainedAssignment, copyStorage, copyReference, emitContractEvent, previousBlock, proposer) where
 
 import SolidVM.Model.Storable (StoragePath)
 import Blockchain.Data.RLP (RLPObject)
@@ -39,7 +39,7 @@ import System.IO.Unsafe (unsafePerformIO)
 import System.Mem.StableName (StableName, makeStableName)
 import UnliftIO (bracket, catch, liftIO, onException, throwIO)
 import SolidVM.Values
-import SolidVM.Storage (forceValue, getVar, setVar, showSM)
+import SolidVM.Storage (forceValue, fromBasic, getVar, setVar, showSM)
 import SolidVM.Solidity.Parse.UnParser (unparseStatement)
 import qualified Blockchain.SolidVM.Builtins.ABI.Values as ABI
 import Blockchain.Data.ProposalFacts
@@ -238,6 +238,14 @@ derive creator salt name args = Blockchain.derive creator salt name =<< traverse
 createContract :: T.Text -> Maybe (SM N.Dyn) -> SM [N.Dyn] -> SM Address
 createContract name salt args = unwindLegacy $
   Blockchain.createContractValues name ((>>= toValue) <$> salt) (traverse toValue =<< args)
+
+legacyChainedAssignment :: N.Ty t -> SM StoragePath -> SM StoragePath -> SM (Either StoragePath t) -> SM ()
+legacyChainedAssignment t dst src rhs = do
+  N.chargeGas 1
+  held <- getVar . Constant . SReference =<< src
+  target <- dst
+  setVar (Constant (SReference target)) held
+  setVar (Constant held) . either SReference (fromBasic . N.toBasic t) =<< rhs
 
 copyStorage :: StoragePath -> StoragePath -> SM ()
 copyStorage destination source = setVar (Constant $ SReference destination) =<< getVar (Constant $ SReference source)
