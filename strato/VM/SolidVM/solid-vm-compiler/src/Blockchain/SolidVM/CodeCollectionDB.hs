@@ -15,6 +15,7 @@ module Blockchain.SolidVM.CodeCollectionDB
   ( CompilationError (..),
     MemCompilerT (..),
     runMemCompilerT,
+    DeploymentBlock (..),
     ParseOptions (..),
     defaultParseOptions,
     parseSource,
@@ -163,6 +164,9 @@ importTargets opts = fmap M.toList . from M.empty
           Just (SolidVMCode _ ch) -> from (M.insert a code seen) ch
           _ -> pure $ M.insert a code seen
 
+data DeploymentBlock = UpquarkBlock Integer | HeliumBlock Integer
+  deriving (Eq, Show)
+
 -- | Parse-time switches. The VM derives them from the block being executed;
 -- everything else (APIs, tooling, tests) uses 'defaultParseOptions'.
 data ParseOptions = ParseOptions
@@ -176,24 +180,24 @@ data ParseOptions = ParseOptions
     -- types. It applies to source being created: see 'forStoredCode'.
     parseVariablesKeepTypes :: Bool,
     parseTypedHashes :: Bool,
-    parseUpquarkBlock :: Maybe Integer
+    parseDeploymentBlock :: Maybe DeploymentBlock
   }
   deriving (Eq, Show)
 
 defaultParseOptions :: ParseOptions
-defaultParseOptions = ParseOptions {parseLegacyOperatorPrecedence = False, parseCheckImportTargets = True, parseVariablesKeepTypes = True, parseTypedHashes = False, parseUpquarkBlock = Nothing}
+defaultParseOptions = ParseOptions {parseLegacyOperatorPrecedence = False, parseCheckImportTargets = True, parseVariablesKeepTypes = True, parseTypedHashes = False, parseDeploymentBlock = Nothing}
 
 -- | The options for code a chain already holds. It was accepted by the rules
 -- of its time and stays loadable, so the checks added since are left out.
 forStoredCode :: ParseOptions -> ParseOptions
 forStoredCode opts = opts {parseVariablesKeepTypes = False}
 
--- These two Upquark deployments omitted the qualifier in IVaultPortal.
+-- These Upquark and Helium deployments omitted the qualifier in IVaultPortal.
 -- Keep the original bytes for hashing and storage.
-portalVaultDeployments :: [(Keccak256, Integer)]
+portalVaultDeployments :: [(Keccak256, [DeploymentBlock])]
 portalVaultDeployments =
-  [ (keccak256FromHex "1c6a2f6dbfc1b42e013fcd0e07c97b7013d5e5f78180df608ef3e29b90564640", 850721)
-  , (keccak256FromHex "f0050edf8f7643f99ecc7e59408cee731e5df067a0e0230c3ded078ab47fda29", 951941)
+  [ (keccak256FromHex "1c6a2f6dbfc1b42e013fcd0e07c97b7013d5e5f78180df608ef3e29b90564640", [UpquarkBlock 850721, HeliumBlock 838730])
+  , (keccak256FromHex "f0050edf8f7643f99ecc7e59408cee731e5df067a0e0230c3ded078ab47fda29", [UpquarkBlock 951941, HeliumBlock 1012099])
   ]
 
 qualifyPortalIntent :: Map T.Text T.Text -> Map T.Text T.Text
@@ -370,10 +374,10 @@ codeCollectionFromSourceWith opts isRunningTests typeCheck initCode = do
         [(t, src)] | T.null t -> encodeUtf8 src -- for backwards compatibility
         _ -> BL.toStrict $ Aeson.encode initList
       hsh = hash canonicalInitCode
-      deployment = lookup hsh portalVaultDeployments
-      historical = deployment /= Nothing && deployment == parseUpquarkBlock opts
+      deployments = fromMaybe [] (lookup hsh portalVaultDeployments)
+      historical = maybe False (`elem` deployments) (parseDeploymentBlock opts)
       -- A later deployment must not reuse or replace the stored contract's types.
-      cacheable = deployment == Nothing || historical
+      cacheable = null deployments || historical
   mcc <- if cacheable then codeCacheLookup opts hsh else pure Nothing
   case mcc of
     Just cc -> do
