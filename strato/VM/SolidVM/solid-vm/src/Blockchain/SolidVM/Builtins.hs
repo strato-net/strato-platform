@@ -15,21 +15,19 @@ module Blockchain.SolidVM.Builtins
     abiEncodePacked,
 
     push,
-    logValues,
     module Blockchain.SolidVM.Builtins.Crypto,
   )
 where
 
 import Blockchain.SolidVM.Builtins.Crypto
-import Blockchain.SolidVM.Builtins.Operations.Metered (invoke, memoryPush)
-import Blockchain.SolidVM.Builtins.Size.Values (chargeCopy, chargeNested, valueSize)
+import Blockchain.SolidVM.Builtins.Operations.Metered (memoryPush)
+import Blockchain.SolidVM.Builtins.Size.Values (chargeCopy)
 import Blockchain.SolidVM.SetGet
 import Blockchain.SolidVM.SM
 import Blockchain.SolidVM.Builtins.ABI.Values (encodeDynamicValue)
 import Blockchain.SolidVM.Builtins.ABI.Values.Metered
 import Blockchain.VM.SolidException (SolidException (InvalidArguments))
 import Control.Exception (throw)
-import Control.Monad.IO.Class (liftIO)
 import qualified Data.ByteString.Char8 as BC
 import Text.Format (format)
 import qualified Data.Vector as V
@@ -67,7 +65,3 @@ pushValue (SArray t vec) (Just variable) vals | mutable variable = do
     mutable (TypedVariable _ inner) = mutable inner
     mutable _ = False
 pushValue v mv argVals = throw (InvalidArguments "push" (format (renderValueShallow v, mv, map renderValueShallow argVals)))
-
--- | Print each value to the node's output.
-logValues :: MonadSM m => ValList -> m ()
-logValues values = mapM_ chargeNested values >> invoke (sum (map valueSize values)) (mapM_ (\value -> forceValue value >>= showSM >>= liftIO . putStrLn) values)

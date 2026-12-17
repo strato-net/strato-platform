@@ -2519,7 +2519,7 @@ callBuiltin "__solidvm_b16decode" args = throw (TypeError "b16decode" $ format (
 callBuiltin "__solidvm_normalizeHex" [SString input] =
   SString <$> Builtin.normalizeHex input
 callBuiltin "__solidvm_normalizeHex" args = throw (TypeError "normalizeHex" $ format (map renderValueShallow args))
-callBuiltin "log" args = SNULL <$ Builtins.logValues args
+callBuiltin "log" args = SNULL <$ Builtin.logValues (showSM <=< forceValue) args
 callBuiltin "keccak256" [SBytes bs] = SBytes <$> Builtin.keccak256 bs
 callBuiltin "keccak256" args = do
   typed <- getCurrentCodeAddress >>= usesTypedHashes

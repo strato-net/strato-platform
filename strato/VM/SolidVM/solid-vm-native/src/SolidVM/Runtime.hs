@@ -5,13 +5,14 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
-module SolidVM.Runtime (compiledContract, compiledFunction, compiledConstructor, withCallArguments, runAction, getCodeAndCollection, internalFrame, messageSignature, messageArguments, callContract, encodeArguments, hashInput, createCode, derive, createContract, copyStorage, copyReference, emitContractEvent, previousBlock, proposer) where
+module SolidVM.Runtime (compiledContract, compiledFunction, compiledConstructor, withCallArguments, runAction, getCodeAndCollection, internalFrame, messageSignature, messageArguments, callContract, logValues, encodeArguments, hashInput, createCode, derive, createContract, copyStorage, copyReference, emitContractEvent, previousBlock, proposer) where
 
 import SolidVM.Model.Storable (StoragePath)
 import Blockchain.Data.RLP (RLPObject)
 import qualified Data.ByteString as B
 import qualified Control.Monad.Change.Modify as Mod
 import {-# SOURCE #-} qualified SolidVM.Blockchain as Blockchain
+import qualified Blockchain.SolidVM.Builtins.Control.Metered as Control
 import qualified Blockchain.SolidVM.Builtins.Events.Metered as Events
 import Blockchain.SolidVM.CodeCollectionDB (ParseOptions (..))
 import qualified Blockchain.SolidVM.Environment as Env
@@ -34,7 +35,7 @@ import System.IO.Unsafe (unsafePerformIO)
 import System.Mem.StableName (StableName, makeStableName)
 import UnliftIO (bracket, catch, liftIO, onException, throwIO)
 import SolidVM.Values
-import SolidVM.Storage (forceValue, getVar, setVar)
+import SolidVM.Storage (forceValue, getVar, setVar, showSM)
 import SolidVM.Solidity.Parse.UnParser (unparseStatement)
 import qualified Blockchain.SolidVM.Builtins.ABI.Values as ABI
 import Blockchain.Data.ProposalFacts
@@ -188,6 +189,9 @@ callContract kind address name args expected = unwindLegacy $ do
               Just (N.SomeTy N.TRaw) -> [N.Dyn N.TVariadic returnedValues]
               _ -> returnedValues
           _ -> (: []) <$> valueDynAt storageAddress (N.cStorage calleeCtx) value
+
+logValues :: [N.Dyn] -> SM ()
+logValues args = Control.logValues (showSM <=< forceValue) =<< traverse toValue args
 
 encodeArguments :: Bool -> [N.Dyn] -> SM B.ByteString
 encodeArguments packed args = do

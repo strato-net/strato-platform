@@ -1677,6 +1677,7 @@ compileCall :: forall ls r. Scope ls r -> Expression -> [Expression] -> C (CE ls
 compileCall sc callee args = case callee of
   S.Variable _ "require" -> requireLike "require"
   S.Variable _ "assert" -> requireLike "assert"
+  S.Variable _ "log" -> CE TUnit . functionUnary (EMIT_BEGIN Runtime.logValues EMIT_END) <$> dynArgs args
   S.Variable _ "revert" -> case args of
     [] -> pure $ CE TUnit ((
                               (constantFunction (EMIT_BEGIN (revert "")
