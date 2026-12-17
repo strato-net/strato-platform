@@ -64,6 +64,7 @@ services:
     - ssl=${ssl}
     - sslCertFileType=${sslCertFileType}
     - VAULT_WRAPPER_HOST=${VAULT_WRAPPER_HOST}
+    - TRUSTED_PROXY_CIDRS=${TRUSTED_PROXY_CIDRS:-}
     build: .
     image: ${VAULTNGINX_IMAGE:-<REPO_URL>vault-nginx:<VERSION>}
     ports:
