@@ -46,9 +46,10 @@ const depositId = (deposit: DepositArgs) =>
   `deposit:${deposit.externalChainId}:${normalize(deposit.depositRouter)}:${deposit.depositId}`;
 const released = (record: RawDepositQuarantine) =>
   record.history.some(status => status.status === "replayed" || status.status === "reconciled");
-const evidence = (record: DepositQuarantineRecord) => JSON.stringify(record.type === "raw"
+const evidence = (record: DepositQuarantineRecord, withDetectedAt = true) => JSON.stringify(record.type === "raw"
   ? { type: record.type, externalChainId: record.externalChainId, block: record.block, log: record.log }
-  : { type: record.type, externalChainId: record.externalChainId, block: record.block, deposit: record.deposit });
+  : { type: record.type, externalChainId: record.externalChainId, block: record.block,
+      deposit: withDetectedAt ? record.deposit : { ...record.deposit, detectedAt: undefined } });
 
 export class DepositQuarantineService {
   private queue: Promise<unknown> = Promise.resolve();
@@ -133,7 +134,8 @@ export class DepositQuarantineService {
       const journal: QuarantineJournal = {};
       for (const record of records) {
         const existing = journal[record.id];
-        if (existing && evidence(existing) !== evidence(record)) {
+        // The legacy file gained a line per retry, each with that retry's detectedAt.
+        if (existing && evidence(existing, false) !== evidence(record, false)) {
           throw new Error(`Conflicting legacy deposit quarantine evidence: ${record.id}`);
         }
         if (!existing || record.firstSeenAt < existing.firstSeenAt) journal[record.id] = record;

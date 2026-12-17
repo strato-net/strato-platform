@@ -211,6 +211,7 @@ test("EAB quarantine journal migrates both record types and preserves replayable
   await fs.writeFile(legacy, [
     JSON.stringify({ quarantinedAt: "2026-01-01T00:00:00Z", externalChainId: CHAIN_ID, reason: "bad log", log: raw }),
     JSON.stringify({ quarantinedAt: "2026-01-02T00:00:00Z", externalChainId: CHAIN_ID, reason: "manual review", deposit }),
+    JSON.stringify({ quarantinedAt: "2026-01-03T00:00:00Z", externalChainId: CHAIN_ID, reason: "manual review", deposit: { ...deposit, detectedAt: deposit.detectedAt + 1 } }),
   ].join("\n"));
   const service = new DepositQuarantineService(file, legacy);
   assert.equal((await service.list()).length, 2);
