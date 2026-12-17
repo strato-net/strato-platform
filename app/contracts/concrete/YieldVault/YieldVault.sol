@@ -62,6 +62,7 @@ contract record YieldVault is ERC4626, Ownable, Pausable {
     address public priceOracle;                             // 0 => DEFAULT_PRICE_ORACLE (0x1002)
     uint256 public sweepBuffer;                             // asset (wad) retained above principal
     mapping(address => address) public strategyYieldToken; // strategy => yield token
+    uint256 public priceMaxAge;
 
     event VaultInitialized(address indexed asset, string name, string symbol);
     event AccrualInitialized(uint256 perSecondSavingsRate, uint256 lastAccrual);
@@ -103,6 +104,7 @@ contract record YieldVault is ERC4626, Ownable, Pausable {
         uint256 holdings,
         uint256 rate
     );
+    event PriceMaxAgeSet(uint256 oldMaxAge, uint256 newMaxAge);
 
     constructor(address initialOwner)
         Ownable(initialOwner)
@@ -652,6 +654,13 @@ contract record YieldVault is ERC4626, Ownable, Pausable {
         emit PriceOracleUpdated(old, newOracle);
     }
 
+    function setPriceMaxAge(uint256 newMaxAge) external onlyOwner {
+        _requireInitialized();
+        uint256 old = priceMaxAge;
+        priceMaxAge = newMaxAge;
+        emit PriceMaxAgeSet(old, newMaxAge);
+    }
+
     function setSweepBuffer(uint256 newBuffer) external onlyOwner {
         _requireInitialized();
         uint256 old = sweepBuffer;
@@ -673,6 +682,14 @@ contract record YieldVault is ERC4626, Ownable, Pausable {
         view
         returns (uint256 amount, uint256 holdings, uint256 rate)
     {
+        return _strategySurplus(strategy, false);
+    }
+
+    function _strategySurplus(address strategy, bool requireFreshPrices)
+        internal
+        view
+        returns (uint256 amount, uint256 holdings, uint256 rate)
+    {
         address yieldToken = strategyYieldToken[strategy];
         require(yieldToken != address(0), "YieldVault: yield token unset");
 
@@ -690,8 +707,12 @@ contract record YieldVault is ERC4626, Ownable, Pausable {
 
         // (2) Market floor: after the sweep, holdings valued at the market
         //     yieldToken/asset ratio must still cover reserve. Caps, never raises.
-        uint256 pYield = oracle.getAssetPrice(yieldToken); // USD (1e8); reverts if unavailable
-        uint256 pAsset = oracle.getAssetPrice(asset());    // USD (1e8); reverts if unavailable
+        (uint256 pYield, uint256 yieldUpdatedAt) = oracle.getAssetPriceWithTimestamp(yieldToken); // USD (1e8); reverts if unavailable
+        (uint256 pAsset, uint256 assetUpdatedAt) = oracle.getAssetPriceWithTimestamp(asset());    // USD (1e8); reverts if unavailable
+        if (requireFreshPrices) {
+            _requireFreshPrice(yieldUpdatedAt);
+            _requireFreshPrice(assetUpdatedAt);
+        }
         uint256 minRetain = _mulDiv(reserve, pAsset, pYield, true); // reserve asset -> yieldToken at market, round up
         uint256 maxByMarket = holdings > minRetain ? holdings - minRetain : 0;
         if (amount > maxByMarket) amount = maxByMarket;
@@ -713,7 +734,7 @@ contract record YieldVault is ERC4626, Ownable, Pausable {
         address yieldToken = strategyYieldToken[strategy];
         uint256 holdings;
         uint256 rate;
-        (amount, holdings, rate) = strategySurplus(strategy);
+        (amount, holdings, rate) = _strategySurplus(strategy, true);
         if (amount == 0) return 0;
 
         address collector = _feeCollector();
@@ -736,6 +757,10 @@ contract record YieldVault is ERC4626, Ownable, Pausable {
         return priceOracle == address(0)
             ? address(0x0000000000000000000000000000000000001002)
             : priceOracle;
+    }
+
+    function _requireFreshPrice(uint256 updatedAt) internal view {
+        require(priceMaxAge == 0 || block.timestamp <= updatedAt + priceMaxAge, "YieldVault: stale price");
     }
 
     function pause() external onlyOwner {

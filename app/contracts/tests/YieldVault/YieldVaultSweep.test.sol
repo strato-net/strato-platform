@@ -4,7 +4,7 @@ import "../../abstract/ERC20/ERC20.sol";
 // Lightweight, self-contained harness for the permissionless protocol-fee sweep.
 // Imports only YieldVault (not BaseCodeCollection), so it compiles without the
 // full contract graph. The vault reads the oracle by casting the configured
-// address to PriceOracle and calling exchangeRates()/getAssetPrice(); MockOracle
+// address to PriceOracle and calling exchangeRates()/getAssetPriceWithTimestamp(); MockOracle
 // matches those selectors, so the cast dispatches to it at runtime.
 
 contract MockToken is ERC20 {
@@ -15,14 +15,15 @@ contract MockToken is ERC20 {
 contract MockOracle {
     mapping(address => uint256) public exRate; // yieldToken -> asset, 1e18-scaled
     mapping(address => uint256) public px;      // USD price, 1e8-scaled
+    mapping(address => uint256) public updatedAt;
 
     function setRate(address a, uint256 v) external { exRate[a] = v; }
-    function setPrice(address a, uint256 v) external { px[a] = v; }
+    function setPrice(address a, uint256 v) external { px[a] = v; updatedAt[a] = block.timestamp; }
 
     function exchangeRates(address a) external view returns (uint256) { return exRate[a]; }
-    function getAssetPrice(address a) external view returns (uint256) {
+    function getAssetPriceWithTimestamp(address a) external view returns (uint256, uint256) {
         require(px[a] > 0, "Price not available");
-        return px[a];
+        return (px[a], updatedAt[a]);
     }
 }
 
@@ -109,6 +110,19 @@ contract Describe_YieldVaultSweep {
         bool reverted = false;
         try vault.setStrategyYieldToken(address(0), address(wst)) {} catch { reverted = true; }
         require(reverted, "strategy=0 should revert");
+    }
+
+    function it_setPriceMaxAge_updates() public {
+        vault.setPriceMaxAge(1200);
+        require(vault.priceMaxAge() == 1200, "price max age set");
+    }
+
+    function it_setPriceMaxAge_is_owner_only() public {
+        Actor outsider = new Actor();
+        bool reverted = false;
+        try outsider.do(address(vault), "setPriceMaxAge(uint256)", 1200) {} catch { reverted = true; }
+        require(reverted, "non-owner setPriceMaxAge should revert");
+        require(vault.priceMaxAge() == 0, "price max age unchanged");
     }
 
     function it_config_setters_are_owner_only() public {
@@ -285,5 +299,77 @@ contract Describe_YieldVaultSweep {
         bool reverted = false;
         try vault.sweepStrategySurplus(address(strat)) {} catch { reverted = true; }
         require(reverted, "missing asset market price should revert");
+    }
+
+    // ---------------------------------------------------------------------
+    // Stale market price
+    // ---------------------------------------------------------------------
+
+    function _sweepError() internal returns (string) {
+        try vault.sweepStrategySurplus(address(strat)) {
+            return "";
+        } catch Error(string e) {
+            return e;
+        }
+    }
+
+    function it_sweep_ignores_old_prices_when_price_max_age_is_off() public {
+        _setupPegged(100e18, 84e18, 125e16);
+        fastForward(1500);
+        require(vault.sweepStrategySurplus(address(strat)) == 4e18, "sweep should go through with the check off");
+    }
+
+    function it_sweep_accepts_prices_exactly_price_max_age_old() public {
+        _setupPegged(100e18, 84e18, 125e16);
+        vault.setPriceMaxAge(1200);
+        fastForward(1200);
+        require(vault.sweepStrategySurplus(address(strat)) == 4e18, "sweep should go through on a fresh price");
+    }
+
+    function it_sweep_rejects_a_stale_yield_token_price() public {
+        _setupPegged(100e18, 84e18, 125e16);
+        vault.setPriceMaxAge(1200);
+        fastForward(1201);
+        oracle.setPrice(address(asset), 1e8);
+        require(_sweepError() == "YieldVault: stale price", "sweep should reject a stale yield-token price");
+        require(wst.balanceOf(address(fc)) == 0, "nothing swept on a stale price");
+    }
+
+    function it_sweep_rejects_a_stale_asset_price() public {
+        _setupPegged(100e18, 84e18, 125e16);
+        vault.setPriceMaxAge(1200);
+        fastForward(1201);
+        oracle.setPrice(address(wst), 125e6);
+        require(_sweepError() == "YieldVault: stale price", "sweep should reject a stale asset price");
+        require(wst.balanceOf(address(fc)) == 0, "nothing swept on a stale price");
+    }
+
+    function it_sweep_goes_through_once_both_prices_are_fresh_again() public {
+        _setupPegged(100e18, 84e18, 125e16);
+        vault.setPriceMaxAge(1200);
+        fastForward(1201);
+        require(_sweepError() == "YieldVault: stale price", "sweep should reject stale prices");
+        oracle.setPrice(address(wst), 125e6);
+        oracle.setPrice(address(asset), 1e8);
+        require(vault.sweepStrategySurplus(address(strat)) == 4e18, "sweep should go through on fresh prices");
+    }
+
+    function it_strategySurplus_still_quotes_on_a_stale_price() public {
+        _setupPegged(100e18, 84e18, 125e16);
+        vault.setPriceMaxAge(1200);
+        fastForward(1201);
+        (uint amount,,) = vault.strategySurplus(address(strat));
+        require(amount == 4e18, "view should quote on a stale price");
+    }
+
+    function it_user_flows_stay_open_on_a_stale_price() public {
+        _setupPegged(100e18, 84e18, 125e16);
+        vault.setPriceMaxAge(1200);
+        fastForward(1201);
+        asset.mint(address(this), 10e18);
+        vault.deposit(10e18, address(this));
+        vault.withdraw(5e18, address(this), address(this));
+        vault.redeem(1e18, address(this), address(this));
+        require(asset.balanceOf(address(this)) > 5e18, "deposit and exits should go through on a stale price");
     }
 }
