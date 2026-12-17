@@ -1741,6 +1741,9 @@ compileCall sc callee args = case callee of
   S.Variable _ "keccak256RLP" | cTypedHashes c -> do
     f <- hashArgs args
     pure $ CE TBytes (functionUnary (EMIT_BEGIN Builtins.keccakRLP EMIT_END) f)
+  S.Variable _ "poseidon" -> do
+    inputs <- traverse (compileAs sc TInt) args
+    pure $ CE TInt $ functionUnary (EMIT_BEGIN Crypto.poseidon EMIT_END) (functionTraverse inputs)
   S.MemberAccess _ (S.Variable _ "abi") member ->
     fromMaybe (unknown ("builtin abi." <> member)) (lookupBuiltinCall sc True ("abi." <> member) args)
   S.MemberAccess _ (S.Variable _ "string") "concat" -> do
