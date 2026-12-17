@@ -301,6 +301,26 @@ contract Describe_VaultRedeemAllFor {
         require(IERC20(shareTokenAddress).totalSupply() == 0, "supply zero");
     }
 
+    function it_works_on_a_stale_price() {
+        _seed();
+        vault.setPriceMaxAge(1200);
+        fastForward(1201);
+
+        // Users are blocked
+        bool reverted = false;
+        try {
+            user2.do(vaultAddress, "withdrawShares", 1e18);
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "user withdraw must revert on a stale price");
+
+        // The sweep is not
+        uint redeemed = vault.redeemAllFor(_three());
+        require(redeemed == 3, "sweep runs on a stale price");
+        require(IERC20(shareTokenAddress).totalSupply() == 0, "supply zero");
+    }
+
     function it_handles_zero_equity_by_burning_only() {
         _seed();
         // Executor moves every asset away: equity becomes 0 while shares remain

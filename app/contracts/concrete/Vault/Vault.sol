@@ -25,6 +25,7 @@ contract record Vault is Ownable, Pausable {
     event MinReserveUpdated(address indexed asset, uint newMinReserve);
     event BotExecutorUpdated(address indexed newBotExecutor);
     event PriceOracleUpdated(address indexed newPriceOracle);
+    event PriceMaxAgeSet(uint oldMaxAge, uint newMaxAge);
 
     // Minimum USD value for the first deposit to prevent share manipulation attacks (1e18 = $1)
     uint public MIN_FIRST_DEPOSIT_USD;
@@ -57,6 +58,9 @@ contract record Vault is Ownable, Pausable {
 
     // Price oracle providing USD prices for all supported assets
     PriceOracle public priceOracle;
+
+    // Maximum oracle price age in seconds; 0 turns the stale-price check off
+    uint public priceMaxAge;
 
     // ═══════════════════════════════════════════════════════════════════════════════
     // CONSTRUCTOR & INITIALIZATION
@@ -133,8 +137,9 @@ contract record Vault is Ownable, Pausable {
         // Check deposit eligibility (deficit-preferential rule)
         _checkDepositEligibility(assetIn);
 
-        uint price = priceOracle.getAssetPrice(assetIn);
+        (uint price, uint timestamp) = priceOracle.getAssetPriceWithTimestamp(assetIn);
         require(price > 0, "Vault: invalid price");
+        _requireFreshPrice(timestamp);
 
         uint depositValueUSD = (amountIn * price) / WAD;
 
@@ -147,7 +152,7 @@ contract record Vault is Ownable, Pausable {
             sharesMinted = depositValueUSD;
         } else {
             // Subsequent deposits: mint proportional to existing equity
-            uint preDepositEquity = getTotalEquity();
+            uint preDepositEquity = _getTotalEquity(true);
             require(preDepositEquity > 0, "Vault: zero equity");
             sharesMinted = (depositValueUSD * currentSupply) / preDepositEquity;
         }
@@ -211,7 +216,7 @@ contract record Vault is Ownable, Pausable {
         require(shareToken != address(0), "Vault: not initialized");
         require(amountUSD > 0, "Vault: zero amount");
 
-        uint totalEquityVal = getTotalEquity();
+        uint totalEquityVal = _getTotalEquity(true);
         require(totalEquityVal > 0, "Vault: zero equity");
 
         uint currentSupply = IERC20(shareToken).totalSupply();
@@ -247,7 +252,7 @@ contract record Vault is Ownable, Pausable {
         require(sharesToBurn > 0, "Vault: zero shares");
         require(IERC20(shareToken).balanceOf(msg.sender) >= sharesToBurn, "Vault: insufficient shares");
 
-        uint totalEquityVal = getTotalEquity();
+        uint totalEquityVal = _getTotalEquity(true);
         require(totalEquityVal > 0, "Vault: zero equity");
 
         uint currentSupply = IERC20(shareToken).totalSupply();
@@ -335,12 +340,19 @@ contract record Vault is Ownable, Pausable {
      * @return equity Total value of all vault holdings in USD (1e18 = $1)
      */
     function getTotalEquity() public view returns (uint equity) {
+        return _getTotalEquity(false);
+    }
+
+    function _getTotalEquity(bool requireFresh) internal view returns (uint equity) {
         for (uint i = 0; i < supportedAssets.length; i++) {
             address asset = supportedAssets[i];
             uint balance = IERC20(asset).balanceOf(address(botExecutor));
 
             if (balance > 0) {
-                uint price = priceOracle.getAssetPrice(asset);
+                (uint price, uint timestamp) = priceOracle.getAssetPriceWithTimestamp(asset);
+                if (requireFresh) {
+                    _requireFreshPrice(timestamp);
+                }
                 if (price > 0) {
                     equity += (balance * price) / WAD;
                 }
@@ -554,6 +566,16 @@ contract record Vault is Ownable, Pausable {
         require(newPriceOracle != address(0), "Vault: invalid oracle");
         priceOracle = PriceOracle(newPriceOracle);
         emit PriceOracleUpdated(newPriceOracle);
+    }
+
+    function setPriceMaxAge(uint newMaxAge) external onlyOwner {
+        uint old = priceMaxAge;
+        priceMaxAge = newMaxAge;
+        emit PriceMaxAgeSet(old, newMaxAge);
+    }
+
+    function _requireFreshPrice(uint updatedAt) internal view {
+        require(priceMaxAge == 0 || block.timestamp <= updatedAt + priceMaxAge, "Vault: stale price");
     }
 
 

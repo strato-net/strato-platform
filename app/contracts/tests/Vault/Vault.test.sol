@@ -878,4 +878,111 @@ contract Describe_Vault {
         uint nav = vault.getNAVPerShare();
         require(nav == WAD, "NAV should be back to $1");
     }
+
+    // ============ STALE PRICE TESTS ============
+
+    function _setPrice(address token, uint price) internal {
+        m.adminRegistry().castVoteOnIssue(address(m.priceOracle()), "setAssetPrice", token, price);
+    }
+
+    function _errorOf(string f, variadic args) internal returns (string) {
+        string err;
+        try user1.do(vaultAddress, f, args) { } catch Error(string e) { err = e; }
+        return err;
+    }
+
+    function _user1Deposits(address token, uint amount) internal {
+        user1.do(token, "approve", vaultAddress, amount);
+        user1.do(vaultAddress, "deposit", token, amount);
+    }
+
+    function it_owner_can_set_price_max_age() {
+        require(vault.priceMaxAge() == 0, "Price max age should start off");
+        vault.setPriceMaxAge(1200);
+        require(vault.priceMaxAge() == 1200, "Price max age not updated");
+    }
+
+    function it_non_owner_cannot_set_price_max_age() {
+        try user1.do(vaultAddress, "setPriceMaxAge", 1200) {
+            require(false, "Non-owner should not set price max age");
+        } catch {
+            // Expected
+        }
+        require(vault.priceMaxAge() == 0, "Price max age should be unchanged");
+    }
+
+    function it_allows_every_path_on_old_prices_when_price_max_age_is_off() {
+        _user1Deposits(tokenA, 25e18);
+        fastForward(1500);
+
+        _user1Deposits(tokenA, 5e18);
+        user1.do(vaultAddress, "withdraw", 1000e18);
+        user1.do(vaultAddress, "withdrawShares", 1000e18);
+        require(IERC20(shareTokenAddress).balanceOf(address(user1)) == 58000e18, "Every path should work with the check off");
+    }
+
+    function it_blocks_first_deposit_on_a_stale_price_until_a_fresh_one() {
+        vault.setPriceMaxAge(1200);
+        fastForward(1201);
+        user1.do(tokenA, "approve", vaultAddress, 25e18);
+
+        require(_errorOf("deposit", tokenA, 25e18) == "Vault: stale price", "deposit should reject a stale price");
+
+        _setPrice(tokenA, 2000e18);
+        user1.do(vaultAddress, "deposit", tokenA, 25e18);
+        require(IERC20(shareTokenAddress).balanceOf(address(user1)) == 50000e18, "Deposit should go through on a fresh price");
+    }
+
+    function it_blocks_deposit_when_a_held_asset_price_is_stale() {
+        _user1Deposits(tokenA, 25e18);
+        vault.setPriceMaxAge(1200);
+        fastForward(1201);
+        _setPrice(tokenC, 100e18);
+        user1.do(tokenC, "approve", vaultAddress, 10e18);
+
+        require(_errorOf("deposit", tokenC, 10e18) == "Vault: stale price", "deposit should reject a stale price on a held asset");
+
+        _setPrice(tokenA, 2000e18);
+        user1.do(vaultAddress, "deposit", tokenC, 10e18);
+        require(IERC20(shareTokenAddress).balanceOf(address(user1)) == 51000e18, "Deposit should go through once every held price is fresh");
+    }
+
+    function it_blocks_withdrawals_on_a_stale_price_until_a_fresh_one() {
+        _user1Deposits(tokenA, 25e18);
+        vault.setPriceMaxAge(1200);
+        fastForward(1201);
+
+        require(_errorOf("withdraw", 1000e18) == "Vault: stale price", "withdraw should reject a stale price");
+        require(_errorOf("withdrawShares", 1000e18) == "Vault: stale price", "withdrawShares should reject a stale price");
+
+        _setPrice(tokenA, 2000e18);
+        user1.do(vaultAddress, "withdraw", 1000e18);
+        user1.do(vaultAddress, "withdrawShares", 1000e18);
+        require(IERC20(shareTokenAddress).balanceOf(address(user1)) == 48000e18, "Withdrawals should go through on a fresh price");
+    }
+
+    function it_accepts_a_price_exactly_price_max_age_old() {
+        _user1Deposits(tokenA, 25e18);
+        vault.setPriceMaxAge(1200);
+        _setPrice(tokenA, 2000e18);
+
+        fastForward(1200);
+        user1.do(vaultAddress, "withdraw", 1000e18);
+
+        fastForward(1);
+        require(_errorOf("withdraw", 1000e18) == "Vault: stale price", "withdraw should reject a price one second past the limit");
+    }
+
+    function it_views_work_on_a_stale_price() {
+        _user1Deposits(tokenA, 25e18);
+        vault.setPriceMaxAge(1200);
+        fastForward(1201);
+
+        require(vault.getTotalEquity() == 50000e18, "getTotalEquity should work on a stale price");
+        require(vault.getWithdrawableEquity() == 50000e18, "getWithdrawableEquity should work on a stale price");
+        require(vault.getNAVPerShare() == WAD, "getNAVPerShare should work on a stale price");
+        require(vault.getUserValue(address(user1)) == 50000e18, "getUserValue should work on a stale price");
+        (, , , uint price) = vault.getAssetInfo(tokenA);
+        require(price == 2000e18, "getAssetInfo should work on a stale price");
+    }
 }
