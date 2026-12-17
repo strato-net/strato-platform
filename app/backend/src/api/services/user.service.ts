@@ -139,6 +139,7 @@ export const isUserAdmin = async (
   try {
     const response = await cirrus.get(accessToken, "/" + AdminRegistry + "-adminMap", {
       params: {
+        address: "eq." + adminRegistry,
         key: "eq." + userAddress,
         select: "key,value",
         limit: "1"
@@ -559,12 +560,19 @@ export const createIssue = async (
   target: string,
   func: string,
   args: any[],
+  requireGovernance = false,
 ): Promise<{ status: string; hash: string; issueId: string | null; governed: boolean }> => {
   const { call } = await resolveIssueCall(accessToken, target, func, args);
   const { status, hash } = await callTargetFunction(
     accessToken, userAddress, call.contractName, call.contractAddress, call.method, call.args);
+  if (requireGovernance && status !== "Success") {
+    throw new StratoError(`Governance vote was not finalized (status ${status || "unknown"})`, 409);
+  }
   // A wallet signs and submits the transaction after this returns: nothing to look up yet
   const issueId = status === "unsigned" ? null : await findIssueIdForTx(accessToken, hash);
+  if (requireGovernance && !issueId) {
+    throw new StratoError(`Governance vote transaction ${hash} completed without recording an issue`, 409);
+  }
 
   return { status, hash, issueId, governed: issueId !== null };
 };

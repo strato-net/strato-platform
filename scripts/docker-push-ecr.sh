@@ -19,7 +19,9 @@
 #      error (e.g. a race with a parallel build), it is logged and tolerated.
 #      Any other push failure is retried twice, 30 s apart: the branch and PR
 #      jobs of one commit push the same layers at once, and GHCR answers
-#      "unknown blob" to one of them. A failure on the third try fails the script.
+#      "unknown blob" to one of them. A failure on the third try is tolerated
+#      when the tag now exists in the registry (pushed by a parallel build of
+#      the same commit); otherwise it fails the script.
 #
 # Usage:
 #   scripts/docker-push-ecr.sh [-f compose.yml]... [--dry-run] [--registry-glob GLOB] [IMAGE]...
@@ -145,6 +147,9 @@ for img in "${TARGETS[@]}"; do
     pushed=$((pushed + 1))
   elif grep -q "$IMMUTABLE_TAG_MSG" "$push_log"; then
     log "SKIP  $img (tag already exists in immutable repository - tolerated)"
+    skipped=$((skipped + 1))
+  elif docker manifest inspect "$img" >/dev/null 2>&1; then
+    log "SKIP  $img (push failed, but the tag now exists - pushed concurrently by another build - tolerated)"
     skipped=$((skipped + 1))
   else
     log "FAIL  $img (docker push exited $rc)"

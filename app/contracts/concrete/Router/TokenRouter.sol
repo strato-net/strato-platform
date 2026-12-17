@@ -26,6 +26,7 @@ contract record TokenRouter is Ownable {
     bool public initialized;
     bool public paused;
     bool private locked;
+    address public guardian;
 
     event RouteExecuted(
         address caller,
@@ -51,6 +52,7 @@ contract record TokenRouter is Ownable {
     event SaveUsdstVaultUpdated(address newSaveUsdstVault);
     event YieldVaultApprovalUpdated(address yieldVault, bool approved);
     event PauseUpdated(bool paused);
+    event GuardianUpdated(address previousGuardian, address newGuardian);
     event TokensRescued(address token, address recipient, uint256 amount);
 
     modifier nonReentrant() {
@@ -112,7 +114,18 @@ contract record TokenRouter is Ownable {
         emit YieldVaultApprovalUpdated(yieldVault, approved);
     }
 
-    function setPaused(bool isPaused) external onlyOwner {
+    function setGuardian(address newGuardian) external onlyOwner {
+        require(newGuardian != address(0), "TR: zero guardian");
+        emit GuardianUpdated(guardian, newGuardian);
+        guardian = newGuardian;
+    }
+
+    function setPaused(bool isPaused) external {
+        if (isPaused) {
+            require(msg.sender == owner() || msg.sender == guardian, "TR: not guardian");
+        } else {
+            require(msg.sender == owner(), "TR: only owner unpauses");
+        }
         paused = isPaused;
         emit PauseUpdated(isPaused);
     }

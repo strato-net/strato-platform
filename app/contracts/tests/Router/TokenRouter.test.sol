@@ -37,6 +37,12 @@ contract RouterRescueCaller {
     }
 }
 
+contract RouterPauseCaller {
+    function setPaused(TokenRouter router, bool isPaused) public {
+        router.setPaused(isPaused);
+    }
+}
+
 contract ReentrantRescueToken {
     TokenRouter router;
     bool public blocked;
@@ -311,6 +317,60 @@ contract Describe_TokenRouter {
         router.rescueTokens(address(tokenA), address(this), 100);
         require(tokenA.balanceOf(address(router)) == 0, "Rescue must transfer stranded tokens");
         require(tokenA.balanceOf(address(this)) == before + 100, "Rescue recipient must receive tokens");
+    }
+
+    function it_lets_the_guardian_pause_but_only_the_owner_unpause() {
+        RouterPauseCaller guardian = new RouterPauseCaller();
+        RouterPauseCaller stranger = new RouterPauseCaller();
+        bool reverted = false;
+        try router.setGuardian(address(0)) {} catch { reverted = true; }
+        require(reverted, "Guardian must not be zero");
+        reverted = false;
+        try guardian.setPaused(router, true) {} catch { reverted = true; }
+        require(reverted, "Pause must need the guardian role");
+
+        router.setGuardian(address(guardian));
+        reverted = false;
+        try stranger.setPaused(router, true) {} catch { reverted = true; }
+        require(reverted, "A stranger must not pause");
+        guardian.setPaused(router, true);
+        require(router.paused(), "Guardian must be able to pause");
+
+        reverted = false;
+        try guardian.setPaused(router, false) {} catch { reverted = true; }
+        require(reverted && router.paused(), "Guardian must not unpause");
+        router.setPaused(false);
+        require(!router.paused(), "Owner must be able to unpause");
+        router.setPaused(true);
+        require(router.paused(), "Owner must still be able to pause");
+    }
+
+    function it_pauses_and_unpauses_through_the_admin_registry_owner() {
+        RouterPauseCaller guardian = new RouterPauseCaller();
+        router.setGuardian(address(guardian));
+        router.transferOwnership(address(adminRegistry));
+
+        bool reverted = false;
+        try router.setPaused(true) {} catch { reverted = true; }
+        require(reverted, "A registry admin must not pause directly");
+
+        adminRegistry.castVoteOnIssue(address(router), "setPaused", true);
+        require(router.paused(), "Registry must be able to pause");
+        adminRegistry.castVoteOnIssue(address(router), "setPaused", false);
+        require(!router.paused(), "Registry must be able to unpause");
+        adminRegistry.castVoteOnIssue(address(router), "setPaused", true);
+        require(router.paused(), "Registry must be able to pause a second time");
+        adminRegistry.castVoteOnIssue(address(router), "setPaused", false);
+
+        guardian.setPaused(router, true);
+        require(router.paused(), "Guardian must pause a registry-owned router");
+        reverted = false;
+        try guardian.setPaused(router, false) {} catch { reverted = true; }
+        require(reverted && router.paused(), "Guardian must not unpause a registry-owned router");
+        adminRegistry.castVoteOnIssue(address(router), "setPaused", false);
+        require(!router.paused(), "Registry must unpause after a guardian pause");
+        adminRegistry.castVoteOnIssue(address(router), "setGuardian", address(this));
+        require(router.guardian() == address(this), "Registry must be able to rotate the guardian");
     }
 
     function it_blocks_rescue_reentrancy_even_when_the_token_is_the_owner() {
@@ -679,6 +739,60 @@ contract Describe_TokenRouter {
         require(
             saveVault.balanceOf(address(this)) == 0,
             "Shares should roll back"
+        );
+    }
+
+    function it_rejects_an_unapproved_yield_vault_and_a_wrong_save_target() {
+        router.setYieldVault(address(yieldVault), false);
+        RouteStep[] steps = new RouteStep[](1);
+        steps[0] = _step(
+            RouteAction.YIELD_VAULT_DEPOSIT,
+            address(yieldVault),
+            address(usdst),
+            address(yieldVault),
+            1
+        );
+        uint256 beforeBalance = Token(address(usdst)).balanceOf(address(this));
+        Token(address(usdst)).approve(address(router), 50e18);
+        bool reverted = false;
+        try router.executeRoute(
+            address(usdst),
+            address(yieldVault),
+            50e18,
+            address(this),
+            steps,
+            block.timestamp + 300,
+            1
+        ) {
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "Unapproved yield vault should revert");
+
+        steps[0] = _step(
+            RouteAction.SAVE,
+            address(yieldVault),
+            address(usdst),
+            address(yieldVault),
+            1
+        );
+        reverted = false;
+        try router.executeRoute(
+            address(usdst),
+            address(yieldVault),
+            50e18,
+            address(this),
+            steps,
+            block.timestamp + 300,
+            1
+        ) {
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "Save step to another vault should revert");
+        require(
+            Token(address(usdst)).balanceOf(address(this)) == beforeBalance,
+            "Input should not move"
         );
     }
 

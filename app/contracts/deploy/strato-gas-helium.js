@@ -17,7 +17,7 @@ require('dotenv').config();
 const config = require('./config');
 const auth = require('./auth');
 const axios = require('axios');
-const { rest, util } = require('blockapps-rest');
+const { rest, util } = require('./strato');
 
 const STRATO = require('./networks').helium.strato;
 const ADMIN_REGISTRY = '000000000000000000000000000000000000100c';
