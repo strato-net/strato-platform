@@ -1528,6 +1528,30 @@ compileAliasDestinationBody sc metered expression = case expression of
       _ -> typeErr "alias index into a non-array"
   _ -> typeErr "not an aggregate alias"
 
+compileStoredValue :: forall ls r t. Scope ls r -> Ty t -> Expression -> C (Code (Env ls -> SM t))
+compileStoredValue sc t rhs = do
+  normal <- compileAs sc t rhs
+  pure $ case storedSum t rhs of
+    Nothing -> normal
+    Just legacy -> CAPTURE2 legacy normal $ \compiled_legacy compiled_normal ->
+      EMIT_BEGIN (\env -> Builtins.beforeNullStorage (compiled_legacy env) (compiled_normal env)) EMIT_END
+  where
+    storedSum :: Ty t -> Expression -> Maybe (Code (Env ls -> SM t))
+    storedSum TUInt (S.InlineBoundsCheck _ lo hi x) = do
+      add <- storedSum TUInt x
+      pure $ functionAfter 1 $ functionUnary
+        (EMIT_BEGIN (\v -> checkUnsignedBounds lo hi v >> pure v) EMIT_END) add
+    storedSum ty (S.Binary _ "+" a b) = do
+      left <- scalarCopy False sc ty a
+      right <- scalarCopy False sc ty b
+      let add :: Integral t => Maybe (Code (Env ls -> SM t))
+          add = Just $ functionAfter 1 (functionBinary (EMIT_BEGIN Builtins.addForStorage EMIT_END) left right)
+      case ty of
+        TUInt -> add
+        TInt -> add
+        _ -> Nothing
+    storedSum _ _ = Nothing
+
 compileAssignment :: Scope ls r -> Bool -> Bool -> Expression -> Expression -> C (CE ls)
 compileAssignment sc destinationFirst metered l r
   | S.Variable _ name <- l
@@ -1550,7 +1574,7 @@ compileAssignment sc destinationFirst metered l r
   , not scalarSource
   , Right (SScalar (SomeTy t), pathOf) <- compileStorage' sc l
   , Nothing <- scalarCopy False sc t r = do
-      valueF <- compileAs sc t r
+      valueF <- compileStoredValue sc t r
       let pathF = if metered
             then (functionAfter 1 pathOf)
             else pathOf
@@ -1651,7 +1675,9 @@ compileGeneralAssignment sc destinationFirst metered l r = do
             else flip (,) <$> compiled_source env <*> compiled_dest env
           copyStorageValue Runtime.copyStorage t location set path) EMIT_END
     _ -> do
-      valueF <- compileAs sc t r
+      valueF <- case compileStorage sc l of
+        Right (SScalar{}, _) | Left _ <- compileAliasLV sc l -> compileStoredValue sc t r
+        _ -> compileAs sc t r
       let addressValue :: Bool
           addressValue = case (t, compileE sc r) of
             (TContract _, Right (CE TAddr _)) -> True

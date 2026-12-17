@@ -28,6 +28,7 @@ module SolidVM.Storage
     getBytes,
     getBytesVal,
     deleteVar,
+    rejectNullStorage,
     toBasic,
     fromBasic,
     showSM,
@@ -39,6 +40,7 @@ import Blockchain.SolidVM.GasInfo (MonadBuiltinGas (..))
 import Control.Exception (throw)
 import Text.Format (format)
 import qualified Blockchain.Data.BlockHeader as BlockHeader
+import Blockchain.Forks (heliumNetworkID)
 import Blockchain.Data.Util
 import Blockchain.DB.SolidStorageDB
 import qualified Blockchain.SolidVM.Builtins.Operations.Metered as Metered
@@ -80,6 +82,9 @@ fromBasic = \case
   MS.BEnumVal k v num -> SEnumVal k v num
   MS.BDefault -> SNULL
 
+rejectNullStorage :: Integer -> Bool
+rejectNullStorage height = Conf.networkID (networkConfig ethConf) == heliumNetworkID && height < 33918
+
 toBasic :: Integer -> Value -> Maybe MS.BasicValue
 toBasic currentBlockNum = \case
   SIntegral i -> Just $ MS.BInteger i
@@ -91,10 +96,7 @@ toBasic currentBlockNum = \case
   SEnumVal k t num -> Just $ MS.BEnumVal k t num
   SUserDefined _ _ x -> toBasic currentBlockNum x
   SBytes bs -> Just $ MS.BBytes bs
-  SNULL ->
-    let heliumToBasicForkBlock = 33918 :: Integer
-        snullToBasicEnabled = not (Conf.networkID (networkConfig ethConf) == 114784819836269 && currentBlockNum < heliumToBasicForkBlock)
-     in if snullToBasicEnabled then Just MS.BDefault else Nothing
+  SNULL -> if rejectNullStorage currentBlockNum then Nothing else Just MS.BDefault
   _ -> Nothing
 
 setVar :: MonadSM m => Variable -> Value -> m ()

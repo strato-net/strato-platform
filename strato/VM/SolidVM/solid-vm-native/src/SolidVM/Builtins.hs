@@ -20,6 +20,9 @@ import qualified Data.Text as T
 import {-# SOURCE #-} qualified SolidVM.Runtime as Runtime
 import {-# SOURCE #-} qualified SolidVM.Blockchain as Blockchain
 import SolidVM.Core
+import SolidVM.Model.Storable (StoragePath)
+import SolidVM.Storage (rejectNullStorage)
+import qualified Blockchain.SolidVM.Builtins.Operators.Metered as Operators
 import qualified Blockchain.SolidVM.Builtins.Casts as Casts
 import qualified Blockchain.SolidVM.Builtins.Crypto.Metered as Crypto
 import qualified Blockchain.SolidVM.Builtins.Functions.Metered as Metered
@@ -62,6 +65,19 @@ checkBytes32Cast value = do
   if network == heliumNetworkID && height < 31000
     then liftIO $ throwIO $ E.UnknownVariable "getVariableOfName" "bytes32"
     else pure value
+
+-- The interpreter added two distinct unset slots to SNULL, which early Helium could not store.
+beforeNullStorage :: SM a -> SM a -> SM a
+beforeNullStorage legacy current = do
+  height <- blockNumber
+  if rejectNullStorage height then legacy else current
+
+addForStorage :: Integral a => Either StoragePath a -> Either StoragePath a -> SM a
+addForStorage (Left a) (Left b) | a /= b =
+  liftIO $ throwIO $ E.TypeError "non basic solidity type cannot be stored atomically" "SNULL"
+addForStorage left right = do
+  let number = either (const 0) toInteger
+  fromInteger <$> Operators.integerAdd (number left) (number right)
 
 parseInteger :: T.Text -> Integer -> SM Integer
 parseInteger value base = MeteredCasts.int (value, base)
