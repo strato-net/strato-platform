@@ -12,6 +12,10 @@ contract Describe_StablePool_YieldToken {
     StablePool pool;
     PriceOracle oracle;
 
+    StablePool ratedPool;
+    address ratedToken;
+    address ethToken;
+
     uint constant PRECISION = 1e18;
 
     function beforeAll() {
@@ -302,5 +306,154 @@ contract Describe_StablePool_YieldToken {
         ERC20(vaultAddress).approve(address(triPool), 100e18);
         uint outSUSDS = triPool.exchange(2, 1, 100e18, 1, address(0));
         require(outSUSDS > 99e18, "saveUSDST ($1.10) should buy roughly equal sUSDS ($1.08)");
+    }
+
+    // =====================================================================
+    // Stale oracle price: [tokenB (no oracle), ratedToken (type 1), yETH (type 3, ETH underlying)]
+    // =====================================================================
+
+    function _createRatedPool() internal {
+        (bool executed, variadic ret) = m.adminRegistry().castVoteOnIssue(address(m.tokenFactory()), "createToken",
+            "Rated", "Rated Token", emptyArray, emptyArray, emptyArray, "RTK", 0, 18
+        );
+        ratedToken = address(ret);
+        m.adminRegistry().castVoteOnIssue(ratedToken, "setStatus", 2);
+        m.adminRegistry().castVoteOnIssue(ratedToken, "mint", address(this), 10000000e18);
+
+        (executed, ret) = m.adminRegistry().castVoteOnIssue(address(m.tokenFactory()), "createToken",
+            "ETH", "Ethereum", emptyArray, emptyArray, emptyArray, "ETH", 0, 18
+        );
+        ethToken = address(ret);
+        m.adminRegistry().castVoteOnIssue(ethToken, "setStatus", 2);
+        m.adminRegistry().castVoteOnIssue(ethToken, "mint", address(this), 10000000e18);
+
+        SaveUSDSTVault ethVault = new SaveUSDSTVault(address(this));
+        ethVault.initialize(ethToken, "Yield ETH", "yETH");
+        Token(ethToken).approve(address(ethVault), 100000e18);
+        ethVault.deposit(100000e18, address(this));
+
+        (executed, ret) = m.adminRegistry().castVoteOnIssue(address(m.tokenFactory()), "createToken",
+            "Rated LP", "rLP", emptyArray, emptyArray, emptyArray, "rLP", 0, 18
+        );
+        address lpAddr = address(ret);
+        m.adminRegistry().castVoteOnIssue(lpAddr, "setStatus", 2);
+
+        ratedPool = new StablePool(address(this));
+        ratedPool.initialize(
+            100,
+            30000000,
+            1e10,
+            block.timestamp,
+            [tokenBAddress, ratedToken, address(ethVault)],
+            [uint(1e18), uint(1e18), uint(1e18)],
+            [uint(1), uint(1), uint(3)],
+            [address(0), address(oracle), address(oracle)],
+            lpAddr
+        );
+        AdminRegistry adminRegistry = m.adminRegistry();
+        adminRegistry.castVoteOnIssue(address(adminRegistry), "addWhitelist", lpAddr, "mint", address(ratedPool));
+        adminRegistry.castVoteOnIssue(address(adminRegistry), "addWhitelist", lpAddr, "burn", address(ratedPool));
+        ratedPool.setUsdst(usdstAddress);
+
+        _setPrices(true, true);
+        Token(tokenBAddress).approve(address(ratedPool), 1000000e18);
+        Token(ratedToken).approve(address(ratedPool), 1000000e18);
+        ERC20(address(ethVault)).approve(address(ratedPool), 100000e18);
+        ratedPool.addLiquidityGeneral([uint(10000e18), uint(10000e18), uint(10000e18)], 1, address(0));
+    }
+
+    function _setPrices(bool rated, bool eth) internal {
+        if (rated) {
+            m.adminRegistry().castVoteOnIssue(address(oracle), "setAssetPrice", ratedToken, 1e18);
+        }
+        if (eth) {
+            m.adminRegistry().castVoteOnIssue(address(oracle), "setAssetPrice", ethToken, 1e18);
+        }
+    }
+
+    function _errorOf(string f, variadic args) internal returns (string) {
+        string err;
+        try address(ratedPool).call(f, args) { } catch Error(string e) { err = e; }
+        return err;
+    }
+
+    function _requireRateDependentActionsStale() internal {
+        require(_errorOf("exchange", uint(0), uint(1), uint(10e18), uint(1), address(0)) == "StablePool: stale price", "swap should reject a stale price");
+        require(_errorOf("addLiquidityGeneral", [uint(10e18), uint(0), uint(0)], uint(1), address(0)) == "StablePool: stale price", "deposit should reject a stale price");
+        require(_errorOf("removeliquidityOneCoin", uint(10e18), uint(0), uint(1), address(0)) == "StablePool: stale price", "one-coin removal should reject a stale price");
+        require(_errorOf("removeLiquidityImbalance", [uint(10e18), uint(0), uint(0)], uint(1e30), address(0)) == "StablePool: stale price", "imbalanced removal should reject a stale price");
+    }
+
+    function _requireRateDependentActionsOpen() internal {
+        require(ratedPool.exchange(0, 1, 10e18, 1, address(0)) > 0, "swap should work");
+        require(ratedPool.addLiquidityGeneral([uint(10e18), uint(0), uint(0)], 1, address(0)) > 0, "deposit should work");
+        require(ratedPool.removeliquidityOneCoin(10e18, 0, 1, address(0)) > 0, "one-coin removal should work");
+        require(ratedPool.removeLiquidityImbalance([uint(10e18), uint(0), uint(0)], 1e30, address(0)) > 0, "imbalanced removal should work");
+    }
+
+    function it_allows_rate_dependent_actions_on_old_prices_when_price_max_age_is_off() {
+        _createRatedPool();
+        require(ratedPool.priceMaxAge() == 0, "priceMaxAge should start off");
+        fastForward(100000);
+
+        _requireRateDependentActionsOpen();
+    }
+
+    function it_blocks_rate_dependent_actions_on_a_stale_type_1_rate() {
+        _createRatedPool();
+        ratedPool.setPriceMaxAge(1200);
+        fastForward(1201);
+        _setPrices(false, true);
+
+        _requireRateDependentActionsStale();
+
+        _setPrices(true, false);
+        _requireRateDependentActionsOpen();
+    }
+
+    function it_blocks_rate_dependent_actions_on_a_stale_type_3_underlying_price() {
+        _createRatedPool();
+        ratedPool.setPriceMaxAge(1200);
+        fastForward(1201);
+        _setPrices(true, false);
+
+        _requireRateDependentActionsStale();
+
+        _setPrices(false, true);
+        _requireRateDependentActionsOpen();
+    }
+
+    function it_accepts_a_price_exactly_price_max_age_old() {
+        _createRatedPool();
+        ratedPool.setPriceMaxAge(1200);
+        _setPrices(true, true);
+
+        fastForward(1200);
+        require(ratedPool.exchange(0, 1, 10e18, 1, address(0)) > 0, "swap should accept a price exactly priceMaxAge old");
+
+        fastForward(1);
+        require(_errorOf("exchange", uint(0), uint(1), uint(10e18), uint(1), address(0)) == "StablePool: stale price", "swap should reject a price one second past the limit");
+    }
+
+    function it_keeps_balanced_removal_and_views_open_on_a_stale_price() {
+        _createRatedPool();
+        ratedPool.setPriceMaxAge(1200);
+        fastForward(1201);
+
+        require(ratedPool.getP(0) > 0, "getP should work on a stale price");
+        require(ratedPool.computeInvariant() > 0, "computeInvariant should work on a stale price");
+
+        uint[] amounts = ratedPool.removeLiquidityGeneral(1000e18, [uint(1), uint(1), uint(1)], address(0), false);
+        require(amounts[0] > 0 && amounts[1] > 0 && amounts[2] > 0, "balanced removal should work on a stale price");
+    }
+
+    function it_ignores_price_max_age_for_a_yield_token_with_usdst_underlying() {
+        Token(tokenBAddress).approve(address(pool), 1000e18);
+        ERC20(vaultAddress).approve(address(pool), 1100e18);
+        pool.addLiquidityGeneral([uint(1000e18), uint(1000e18)], 1, address(0));
+        pool.setPriceMaxAge(1);
+        fastForward(100000);
+
+        require(pool.exchange(1, 0, 100e18, 1, address(0)) > 0, "swap should not read an oracle for a USDST underlying");
     }
 }

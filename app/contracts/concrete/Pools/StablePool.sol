@@ -41,6 +41,8 @@ contract record StablePool is Ownable {
 
     event TokensMigrated(address indexed receiver, uint[] amounts, uint lpSupplyAtMigration);
 
+    event PriceMaxAgeSet(uint oldMaxAge, uint newMaxAge);
+
     uint constant MAX_COINS = 8;
 
     uint constant PRECISION = 1e18;
@@ -135,6 +137,8 @@ contract record StablePool is Ownable {
 
     uint constant DEFAULT_MAX_DEPOSIT_SLIPPAGE = 1e8; // 1% of FEE_DENOMINATOR
 
+    uint public priceMaxAge; // seconds; 0 turns the stale-price check off
+
     bool public isStable = true;
 
     bool public isPaused = false;
@@ -196,6 +200,16 @@ contract record StablePool is Ownable {
     function setUsdst(address _usdst) external onlyOwner {
         require(_usdst != address(0), "Zero address");
         usdst = _usdst;
+    }
+
+    function setPriceMaxAge(uint newMaxAge) external onlyOwner {
+        uint old = priceMaxAge;
+        priceMaxAge = newMaxAge;
+        emit PriceMaxAgeSet(old, newMaxAge);
+    }
+
+    function _requireFreshPrice(uint updatedAt) internal view {
+        require(priceMaxAge == 0 || block.timestamp <= updatedAt + priceMaxAge, "StablePool: stale price");
     }
 
     // ============ CONSTRUCTOR ============
@@ -340,22 +354,27 @@ contract record StablePool is Ownable {
         }
     }
 
-    function _storedRates() internal view returns (uint[]) {
+    function _storedRates(bool checkFresh) internal view returns (uint[]) {
         uint[] rates;
         for (uint i = 0; i < coins.length; i++) {
             address tokenAddr = address(coins[i]);
             uint oraclePrice = PRECISION;
+            uint updatedAt = block.timestamp;
             if (assetTypes[i] == 3) {
                 require(usdst != address(0), "USDST address not set");
                 uint xRate = uint(address(tokenAddr).call("exchangeRate"));
                 address underlying = address(address(tokenAddr).call("asset"));
                 if (address(rateOracles[tokenAddr]) != address(0) && underlying != usdst) {
-                    oraclePrice = xRate * rateOracles[tokenAddr].getAssetPrice(underlying) / PRECISION;
+                    (oraclePrice, updatedAt) = rateOracles[tokenAddr].getAssetPriceWithTimestamp(underlying);
+                    oraclePrice = xRate * oraclePrice / PRECISION;
                 } else {
                     oraclePrice = xRate;
                 }
             } else if (address(rateOracles[tokenAddr]) != address(0)) {
-                oraclePrice = rateOracles[tokenAddr].getAssetPrice(tokenAddr);
+                (oraclePrice, updatedAt) = rateOracles[tokenAddr].getAssetPriceWithTimestamp(tokenAddr);
+            }
+            if (checkFresh) {
+                _requireFreshPrice(updatedAt);
             }
             rates.push(rateMultipliers[tokenAddr] * oraclePrice / PRECISION);
         }
@@ -455,7 +474,7 @@ contract record StablePool is Ownable {
         address receiver = _receiver == address(0) ? msg.sender : _receiver;
         uint amp = _A();
 
-        uint[] rates = _storedRates();
+        uint[] rates = _storedRates(true);
         uint[] oldBalances = _balances();
         uint d0 = getDMem(rates, oldBalances, amp);
         uint256 totalSupply = lpToken.totalSupply();
@@ -637,7 +656,7 @@ contract record StablePool is Ownable {
             return 0; // first deposit defines the price; nothing to compare against
         }
 
-        uint[] rates = _storedRates();
+        uint[] rates = _storedRates(true);
         uint d0 = getDMem(rates, _balances(), _A());
         if (d0 == 0) {
             return 0;
@@ -681,7 +700,7 @@ contract record StablePool is Ownable {
         emit RemoveLiquidityOne(msg.sender, i, _burnAmount, dy, lpToken.totalSupply());
 
         upkeepOracles(xp, amp, d);
-        _updateRatios(_storedRates(), xp, amp, d);
+        _updateRatios(_storedRates(true), xp, amp, d);
 
         return dy;
     }
@@ -690,7 +709,7 @@ contract record StablePool is Ownable {
     function removeLiquidityImbalance(uint[] _amounts, uint _maxBurnAmount, address _receiver) external whenNotPaused whenNotDisabled nonReentrant returns (uint) {
         address receiver = _receiver == address(0) ? msg.sender : _receiver;
         uint amp = _A();
-        uint[] rates = _storedRates();
+        uint[] rates = _storedRates(true);
         uint[] oldBalances = _balances();
         uint[] newBalances = _balances();
         require(_amounts.length == coins.length, "Invalid array length for _amounts");
@@ -850,7 +869,7 @@ contract record StablePool is Ownable {
             totalSupply - _burnAmount
         );
 
-        uint[] rates = _storedRates();
+        uint[] rates = _storedRates(false);
         uint[] xp = _xpMem(rates, _balances());
         _updateRatios(rates, xp, _A(), newD);
 
@@ -899,7 +918,7 @@ contract record StablePool is Ownable {
         require(i != j, "Cannot exchange a coin with itself");
         require(_dx > 0, "Cannot exchange 0 coins");
 
-        uint[] rates = _storedRates();
+        uint[] rates = _storedRates(true);
         uint[] oldBalances = _balances();
         uint[] xp = _xpMem(rates, oldBalances);
 
@@ -1105,7 +1124,7 @@ contract record StablePool is Ownable {
 
     function _calcWithdrawOneCoin(uint _burnAmount, uint i) internal view returns (uint, uint, uint[], uint, uint) {
         uint amp = _A();
-        uint[] rates = _storedRates();
+        uint[] rates = _storedRates(true);
         // F2: value the pool at _balances(), which nets off the unclaimed protocol
         // fees. tokenBalances still contains them and would pay them to the LP.
         uint[] balances = _balances();
@@ -1287,7 +1306,7 @@ contract record StablePool is Ownable {
     function getP(uint i) external view returns (uint) {
         require(i < coins.length - 1, "Price index out of range");
         uint amp = _A();
-        uint[] xp = _xpMem(_storedRates(), _balances());
+        uint[] xp = _xpMem(_storedRates(false), _balances());
         uint d = getD(xp, amp);
         return _getP(xp, amp, d)[i];
     }
@@ -1419,7 +1438,7 @@ contract record StablePool is Ownable {
         // amount therefore has to be large enough to raise D (roughly 4% of the
         // per-coin balance at A = 100); anything smaller reverts.
         uint amp = _A();
-        uint d0 = getDMem(_storedRates(), _balances(), amp);
+        uint d0 = getDMem(_storedRates(true), _balances(), amp);
         require(d0 > 0, "Pool has no value");
 
         // Add coin metadata
@@ -1440,7 +1459,7 @@ contract record StablePool is Ownable {
         // Transfer in initial deposit (new coin is at index coins.length - 1)
         uint dx = _transferIn(coins.length - 1, _initialAmount, _depositor, false);
 
-        uint[] rates = _storedRates();
+        uint[] rates = _storedRates(true);
         uint[] xp = _xpMem(rates, _balances());
         uint d1 = getD(xp, amp);
         require(d1 > d0, "Initial amount too small: invariant did not increase");
@@ -1498,7 +1517,7 @@ contract record StablePool is Ownable {
     /// @return The D invariant value
     function computeInvariant() external view returns (uint) {
         uint amp = _A();
-        uint[] rates = _storedRates();
+        uint[] rates = _storedRates(false);
         uint[] balances = _balances();
         uint[] xp = _xpMem(rates, balances);
         return getD(xp, amp);
@@ -1553,7 +1572,7 @@ contract record StablePool is Ownable {
         }
 
         uint amp = _A();
-        uint[] rates = _storedRates();
+        uint[] rates = _storedRates(true);
         uint[] balances = _balances();
         uint[] xp = _xpMem(rates, balances);
         uint d = getD(xp, amp);

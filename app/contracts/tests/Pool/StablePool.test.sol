@@ -423,4 +423,25 @@ contract Describe_StablePool {
         m.adminRegistry().castVoteOnIssue(address(pool), "setPaused", false);
         require(pool.isPaused() == false, "Pool should be unpaused");
     }
+
+    function it_pool_restricts_set_price_max_age_to_the_owner() {
+        bool set = false;
+        try pool.setPriceMaxAge(1200) { set = true; } catch { set = false; }
+        require(!set, "Non-owner should not set priceMaxAge");
+        require(pool.priceMaxAge() == 0, "priceMaxAge should start off");
+
+        m.adminRegistry().castVoteOnIssue(address(pool), "setPriceMaxAge", 1200);
+        require(pool.priceMaxAge() == 1200, "Owner should set priceMaxAge");
+    }
+
+    function it_pool_without_rate_oracles_ignores_price_max_age() {
+        require(ERC20(tokenAAddress).approve(address(pool), 3000e18), "Token A approval failed");
+        require(ERC20(tokenBAddress).approve(address(pool), 2000e18), "Token B approval failed");
+        pool.addLiquidityGeneral([uint(2000e18), uint(2000e18)], 1, address(0));
+        m.adminRegistry().castVoteOnIssue(address(pool), "setPriceMaxAge", 1);
+        fastForward(100000);
+
+        require(pool.exchange(0, 1, 500e18, 1, address(0)) > 0, "Swap should work without rate oracles");
+        require(pool.addLiquidityGeneral([uint(500e18), uint(0)], 1, address(0)) > 0, "Deposit should work without rate oracles");
+    }
 }
