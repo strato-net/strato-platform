@@ -100,10 +100,10 @@ compiledConstructor address hsh cc contract = do
     Left _ -> throwIO $ InternalError "compiled constructor unavailable"
 
 runAction ::
-  CC.CodeCollection -> CC.Contract -> T.Text -> N.Fun -> ValList -> SM (Maybe Value)
-runAction cc contract name (N.Fun _ sig fun) values = do
+  CC.CodeCollection -> CC.Contract -> T.Text -> N.Fun -> ValList -> [T.Text] -> SM (Maybe Value)
+runAction cc contract name (N.Fun _ sig fun) values missing = do
   let ctx = N.mkCtx cc contract
-  args <- convertArgs (N.cStorage ctx) sig values
+  args <- convertArgs (N.cStorage ctx) missing sig values
   let messageValues = if N.variadicTail sig then
         let (fixed, remaining) = splitAt (N.sigArity sig - 1) values
          in fixed ++ [case remaining of [SVariadic vs] -> SVariadic vs; vs -> SVariadic vs]

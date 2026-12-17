@@ -36,6 +36,7 @@ import Blockchain.Data.AddressStateDB
 import Blockchain.Data.BlockHeader (BlockHeader)
 import qualified Blockchain.Data.BlockHeader as BlockHeader
 import Blockchain.Data.ExecResults
+import Blockchain.Forks (isOverloadDispatchForkActive)
 import qualified Control.Monad.Composable.StateDB as MP
 import Blockchain.SolidVM.CodeCollectionDB
 import qualified Blockchain.SolidVM.Environment as Env
@@ -242,7 +243,7 @@ create' typedHashes creator newAddress ch cc contractName' valList = withContrac
   -- Run the constructor
   ctor <- Runtime.compiledConstructor newAddress ch cc contract'
   withConstructorFrame creator newAddress ch cc contract' resolvedValList $ \values ->
-    void $ Runtime.runAction cc contract' "constructor" ctor values
+    void $ Runtime.runAction cc contract' "constructor" ctor values []
 
   when deferPublication $
     A.adjustWithDefault_ (A.Proxy @AddressState) newAddress $ \addressState ->
@@ -376,6 +377,7 @@ call' ::
   ValList ->
   SM (Maybe Value)
 call' from to' fnCalltype functionName valList = do
+  overloadDispatch <- isOverloadDispatchForkActive . BlockHeader.number . Env.blockHeader <$> getEnv
   currentCall <- getCurrentCallInfoIfExists
   (isExternal, storageAddress, codeAddress) <- case fnCalltype of
     CC.DelegateCall -> return (True, from, to')
@@ -441,21 +443,29 @@ call' from to' fnCalltype functionName valList = do
         | shouldResolve = resolveArgRefs from contract cc (CC._funcArgs theFunction) args
         | otherwise     = pure args
 
+      -- Historically only the first declaration's visibility was checked.
+      callable candidate = not isExternal || candidate ^. CC.funcVisibility `notElem` [Just CC.Private, Just CC.Internal]
+      reachable declared = case filter callable (declared : CC._funcOverload declared) of
+        first : others | overloadDispatch -> pure first {CC._funcOverload = others}
+        _ | not overloadDispatch && callable declared -> pure declared
+        _ -> throw (UnknownFunction "logFunctionCall" (labelToString functionName))
+
   f <- (nullifyRefs =<<) <$> case (lookupFunction functionName', fnCalltype) of
       -- Standard contract call
-      -- (Just theFunction, _)
-      (Just theFunction, CC.DefaultCall) -> do
-        let isForbidden = theFunction ^. CC.funcVisibility == Just CC.Private || theFunction ^. CC.funcVisibility == Just CC.Internal
-        when (isExternal && isForbidden) $
-          throw (UnknownFunction "logFunctionCall" (labelToString functionName)) -- contract) -- ^. CC.contractName)
+      (Just declared, CC.DefaultCall) -> do
+        theFunction <- reachable declared
         resolvedValList <- resolveArgs shouldPushSender theFunction valList
+        (target, values, validation) <-
+          if not overloadDispatch || null (CC._funcOverload theFunction)
+            then pure (theFunction, resolvedValList, if overloadDispatch then NeedsValidation else LegacyDirect)
+            else validateFunctionArguments cc contract theFunction resolvedValList >>= \case
+              Just (matched, vals) -> pure (matched, vals, validatedCallMode matched vals)
+              Nothing -> pure (theFunction, resolvedValList, NeedsValidation)
         pure . bool id (pushSender from) shouldPushSender $
-          runTheCall storageAddress codeAddress contract functionName' hsh cc theFunction resolvedValList currentReadOnly False
+          runTheCallValidated validation storageAddress codeAddress contract functionName' hsh cc target values currentReadOnly False
       -- Handles .call() and .delegatecall() logic
-      (Just theFunction, _) -> do
-        let isForbidden = theFunction ^. CC.funcVisibility == Just CC.Private || theFunction ^. CC.funcVisibility == Just CC.Internal
-        when (isExternal && isForbidden) $
-          throw (UnknownFunction "logFunctionCall" (labelToString functionName)) -- contract ^. CC.contractName)
+      (Just declared, _) -> do
+        theFunction <- reachable declared
         validateFunctionArguments cc contract theFunction valList >>= \case
           Just (theFunction', valList') -> do
             resolvedValList <- resolveArgs shouldPushSender theFunction' valList'
@@ -656,7 +666,7 @@ argsToVals = traverse literalValue
         CC.ObjectLiteral _ fields -> SStruct "" . M.map Constant <$> traverse literalValue fields
         _ -> throw (InvalidArguments "transaction argument must be a literal" (unparseExpression expression))
 
-data CallValidation = NeedsValidation | AlreadyValidated
+data CallValidation = NeedsValidation | AlreadyValidated | LegacyDirect
 
 validatedCallMode :: CC.Func -> ValList -> CallValidation
 validatedCallMode original vals
@@ -671,16 +681,23 @@ runTheCall = runTheCallValidated NeedsValidation
 
 runTheCallValidated :: CallValidation -> Address -> Address -> CC.Contract -> SolidString -> Keccak256 -> CC.CodeCollection -> CC.Func -> ValList -> Bool -> Bool -> SM ([(Maybe SolidString, CC.IndexedType)], Maybe Value)
 runTheCallValidated validation address codeAddress contract name hsh cc original args ro ff = do
-  (selected, values) <- case validation of
-    AlreadyValidated -> pure (original, args)
-    NeedsValidation -> validateFunctionArguments cc contract original args >>= \case
-      Just pair -> pure pair
-      Nothing -> throw (TypeError "function arguments do not match" (labelToString name))
-  fun <- Runtime.compiledFunction codeAddress hsh cc contract name selected
-  Metered.functionEntry (ValueArguments values)
+  Metered.functionEntry (ValueArguments args)
+  (values, missing) <- case validation of
+    AlreadyValidated -> pure (args, [])
+    mode -> validateFunctionArguments cc contract original args >>= \case
+      -- A pre-fork direct call validated against any overload, but bound
+      -- the resulting values positionally to the first declaration.
+      Just (matched, vals)
+        | LegacyDirect <- mode, length (CC._funcArgs matched) /= length (CC._funcArgs original) ->
+            bindLegacyOverload cc contract original vals
+        | otherwise -> pure (vals, [])
+      Nothing ->
+        let mismatchInfo = formatArgMismatch $ zip args (map (CC.indexedTypeType . snd) (CC._funcArgs original))
+        in throw (TypeError ("argument type mismatch in '" ++ labelToString name ++ "'") mismatchInfo)
+  fun <- Runtime.compiledFunction codeAddress hsh cc contract name original
   result <- withCallInfo address codeAddress contract name hsh cc M.empty ro ff $
-    Runtime.runAction cc contract name fun values
-  pure (selected ^. CC.funcVals, result)
+    Runtime.runAction cc contract name fun values missing
+  pure (original ^. CC.funcVals, result)
 
 createCode :: Maybe Value -> T.Text -> T.Text -> ValList -> SM Address
 createCode salt name source args = do

@@ -9,7 +9,7 @@
 
 module SolidVM.Values where
 
-import Blockchain.SolidVM.Exception (SolidException (TypeError, InvalidArguments))
+import Blockchain.SolidVM.Exception (SolidException (TypeError, InvalidArguments, UnknownVariable))
 import Blockchain.Forks (isArgumentTypeForkActive)
 import Blockchain.SolidVM.Builtins.Size.Values (chargeInnerAggregates)
 import qualified Blockchain.Data.BlockHeader as BlockHeader
@@ -17,6 +17,7 @@ import qualified Blockchain.SolidVM.Environment as Env
 import SolidVM.Storage
 import Blockchain.SolidVM.SM
 import Blockchain.Strato.Model.Address
+import Control.Exception (throw)
 import Control.Monad
 import Data.Bool (bool)
 import qualified Data.ByteString.Char8 as BC
@@ -216,16 +217,30 @@ formatArgMismatch pairs =
     formatOne n (val, expectedType) =
       "  Argument " ++ show n ++ ": got " ++ valueTypeName val ++ ", expected " ++ T.unpack (showType expectedType)
 
-convertArgs :: M.Map T.Text N.SType -> N.Sig args r -> ValList -> SM [N.Dyn]
-convertArgs _ (N.SigNil _) [] = pure []
-convertArgs ctx (N.SigCons N.TVariadic (N.SigNil _)) values = do
+bindLegacyOverload :: CC.CodeCollection -> CC.Contract -> CC.Func -> ValList -> SM (ValList, [T.Text])
+bindLegacyOverload cc contract func = go (CC._funcArgs func)
+  where
+    go [] _ = pure ([], [])
+    go [(_, CC.IndexedType _ SVMType.Variadic _)] vs = pure ([case vs of [SVariadic xs] -> SVariadic xs; _ -> SVariadic vs], [])
+    go params [] = pure ([], [maybe "" id n | (n, _) <- params])
+    go ((_, CC.IndexedType _ ty _) : ps) (v : vs) = do
+      value <- coerceUnsignedValue contract cc ty (coerceType contract cc ty v)
+      (rest, missing) <- go ps vs
+      pure (value : rest, missing)
+
+convertArgs :: M.Map T.Text N.SType -> [T.Text] -> N.Sig args r -> ValList -> SM [N.Dyn]
+convertArgs _ [] (N.SigNil _) [] = pure []
+convertArgs ctx [] (N.SigCons N.TVariadic (N.SigNil _)) values = do
   addr <- getCurrentAddress
   let remaining = case values of [SVariadic vs] -> vs; _ -> values
   args <- traverse (valueDynAt addr ctx) remaining
   pure [N.Dyn N.TVariadic args]
-convertArgs ctx (N.SigCons t rest) (v : vs) =
-  (:) <$> (N.Dyn t <$> valueAs ctx t v) <*> convertArgs ctx rest vs
-convertArgs _ _ _ = throwIO $ InvalidArguments "function argument count mismatch" "arguments do not match the compiled signature"
+convertArgs ctx missing (N.SigCons t rest) (v : vs) =
+  (:) <$> (N.Dyn t <$> valueAs ctx t v) <*> convertArgs ctx missing rest vs
+-- An absent parameter was unbound. A modifier may revert before it is read.
+convertArgs ctx (name : names) (N.SigCons t rest) [] =
+  (N.Dyn t (throw (UnknownVariable "not found" (T.unpack name))) :) <$> convertArgs ctx names rest []
+convertArgs _ _ _ _ = throwIO $ InvalidArguments "function argument count mismatch" "arguments do not match the compiled signature"
 
 valueAs :: M.Map T.Text N.SType -> N.Ty t -> Value -> SM t
 valueAs ctx t v = do
