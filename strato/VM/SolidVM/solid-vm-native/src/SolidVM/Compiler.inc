@@ -811,6 +811,7 @@ compileExpressionBody sc chargeDestination e = case e of
                 else functionBinary f lf rf
       | op `elem` ["==", "!="] = do
           CE source value <- compileE sc l
+          CE rt rf <- compileE sc r
           SomeTy (lt :: Ty a) <- pure $ case source of TUInt -> SomeTy TInt; _ -> SomeTy source
           lf <- coerceExpression lt source value
           Dict <- pure (gasSizeDict lt)
@@ -822,17 +823,23 @@ compileExpressionBody sc chargeDestination e = case e of
               -- The source checker uses the struct name without the native library prefix.
               legacy = inferredType (snd . T.breakOnEnd ".") sc comparison == Just Ty.Bool
               compareWith :: Ty b -> Code (Env ls -> SM b) -> Code (a -> b -> Bool) -> C (CE ls)
-              compareWith rt rf eq = do
-                Dict <- pure (gasSizeDict rt)
-                pure $ CE TBool (CAPTURE4 lf rf k eq $ \compiled_0 compiled_1 compiled_2 compiled_3 ->
+              compareWith otherTy other eq = do
+                Dict <- pure (gasSizeDict otherTy)
+                pure $ CE TBool (CAPTURE4 lf other k eq $ \compiled_0 compiled_1 compiled_2 compiled_3 ->
                   EMIT_BEGIN (\env_4 -> do {a_5 <- compiled_0 env_4;
                   b_6 <- compiled_1 env_4;
                   Operators.comparison (SharedSize.gasSize a_5) (SharedSize.gasSize b_6);
                   pure $! compiled_2 (compiled_3 a_5 b_6)})
                   EMIT_END)
-          case compileAs sc lt r of
-            Right rf -> compareWith lt rf =<< eqOn lt
-            Left failure | not (cVariablesKeepTypes c), Right (CE rt rf) <- compileE sc r ->
+          case coerceExpression lt rt rf of
+            _ | isJust (tyEq source TRaw) || isJust (tyEq rt TRaw) ->
+              pure $ CE TBool (CAPTURE3 value rf k $ \compiled_0 compiled_1 compiled_2 ->
+                EMIT_BEGIN (\env -> do {a <- compiled_0 env;
+                b <- compiled_1 env;
+                compiled_2 <$> Runtime.dynamicEquals (Dyn source a) (Dyn rt b)})
+                EMIT_END)
+            Right coerced -> compareWith lt coerced =<< eqOn lt
+            Left failure | not (cVariablesKeepTypes c) ->
               case (lt, rt) of
                 (TInt, TEnum n ns) | legacy -> compareWith rt rf (EMIT_BEGIN (flip (enumEqualsInteger n (length ns))) EMIT_END)
                 (TEnum n ns, TInt) | legacy -> compareWith rt rf (EMIT_BEGIN (enumEqualsInteger n (length ns)) EMIT_END)
@@ -881,10 +888,9 @@ compileExpressionBody sc chargeDestination e = case e of
     isDecimal x = case compileE sc x of Right (CE TDecimal _) -> True; _ -> False
 
     eqOn :: Ty t -> C (Code (t -> t -> Bool))
-    eqOn = \case
-      TUInt -> pure (primitiveCode EqualPrimitive); TDecimal -> pure (primitiveCode EqualPrimitive); TInt -> pure (primitiveCode EqualPrimitive); TBool -> pure (primitiveCode EqualPrimitive); TAddr -> pure (primitiveCode EqualPrimitive); TStr -> pure (primitiveCode EqualPrimitive); TBytes -> pure (primitiveCode EqualPrimitive)
-      TEnum _ _ -> pure (primitiveCode EqualPrimitive); TContract _ -> pure (primitiveCode EqualPrimitive)
-      t -> typeErr ("no equality on " <> showTy t)
+    eqOn t = case equalityDict t of
+      Just Dict -> pure (primitiveCode EqualPrimitive)
+      Nothing -> typeErr ("no equality on " <> showTy t)
 
 boundsImplied :: Scope ls r -> Maybe Integer -> Maybe Integer -> Expression -> Bool
 boundsImplied sc lo hi expression = case knownInteger sc expression of

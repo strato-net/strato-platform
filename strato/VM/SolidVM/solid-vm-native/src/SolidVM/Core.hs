@@ -208,6 +208,19 @@ instance SharedSize.GasSize Dyn where
   gasSize (Dyn ty value) = withGasArgument ty $ \adapt -> SharedSize.gasSize (adapt value)
 
 -- Resolve class instances while assembling typed code.
+equalityDict :: Ty a -> Maybe (Dict (Eq a))
+equalityDict = \case
+  TUInt -> Just Dict
+  TInt -> Just Dict
+  TDecimal -> Just Dict
+  TBool -> Just Dict
+  TAddr -> Just Dict
+  TStr -> Just Dict
+  TBytes -> Just Dict
+  TEnum{} -> Just Dict
+  TContract{} -> Just Dict
+  _ -> Nothing
+
 gasSizeDict :: Ty a -> Dict (SharedSize.GasSize a)
 gasSizeDict ty = case ty of
   TUInt -> Dict

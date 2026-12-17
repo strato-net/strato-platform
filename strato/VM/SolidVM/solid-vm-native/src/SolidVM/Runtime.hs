@@ -5,7 +5,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
-module SolidVM.Runtime (compiledContract, compiledFunction, compiledConstructor, withCallArguments, runAction, getCodeAndCollection, internalFrame, messageSignature, messageArguments, callContract, logValues, encodeArguments, hashInput, createCode, derive, createContract, copyStorage, copyReference, emitContractEvent, previousBlock, proposer) where
+module SolidVM.Runtime (compiledContract, compiledFunction, compiledConstructor, withCallArguments, runAction, getCodeAndCollection, internalFrame, messageSignature, messageArguments, callContract, dynamicEquals, logValues, encodeArguments, hashInput, createCode, derive, createContract, copyStorage, copyReference, emitContractEvent, previousBlock, proposer) where
 
 import SolidVM.Model.Storable (StoragePath)
 import Blockchain.Data.RLP (RLPObject)
@@ -14,6 +14,9 @@ import qualified Control.Monad.Change.Modify as Mod
 import {-# SOURCE #-} qualified SolidVM.Blockchain as Blockchain
 import qualified Blockchain.SolidVM.Builtins.Control.Metered as Control
 import qualified Blockchain.SolidVM.Builtins.Events.Metered as Events
+import qualified Blockchain.SolidVM.Builtins.Operators.Metered as Operators
+import qualified Blockchain.SolidVM.Builtins.Size as Size
+import Blockchain.SolidVM.Builtins.Size.Values (valueSize)
 import Blockchain.SolidVM.CodeCollectionDB (ParseOptions (..))
 import qualified Blockchain.SolidVM.Environment as Env
 import Blockchain.SolidVM.Exception
@@ -26,6 +29,7 @@ import qualified SolidVM.Core as N
 import qualified SolidVM.Compile as N
 import qualified Data.Cache.LRU as LRU
 import Data.IORef
+import Data.Type.Equality ((:~:) (Refl))
 import qualified Data.Map.Strict as M
 import qualified Data.Text as T
 import qualified Data.Vector as V
@@ -189,6 +193,21 @@ callContract kind address name args expected = unwindLegacy $ do
               Just (N.SomeTy N.TRaw) -> [N.Dyn N.TVariadic returnedValues]
               _ -> returnedValues
           _ -> (: []) <$> valueDynAt storageAddress (N.cStorage calleeCtx) value
+
+dynamicEquals :: N.Dyn -> N.Dyn -> SM Bool
+dynamicEquals (N.Dyn N.TRaw [a]) b = dynamicEquals a b
+dynamicEquals a (N.Dyn N.TRaw [b]) = dynamicEquals a b
+dynamicEquals a@(N.Dyn t x) b@(N.Dyn u y)
+  | Just Refl <- N.tyEq t u, Just N.Dict <- N.equalityDict t = do
+      Operators.comparison (Size.gasSize a) (Size.gasSize b)
+      pure $! x == y
+  | otherwise = do
+      -- Mixed types follow the interpreter's equality rules, not cast rules.
+      lhs <- toValue a
+      rhs <- toValue b
+      Operators.comparison (valueSize lhs) (valueSize rhs)
+      info <- getCurrentCallInfo
+      pure $! valEquals (currentContract info) (codeCollection info) lhs rhs
 
 logValues :: [N.Dyn] -> SM ()
 logValues args = Control.logValues (showSM <=< forceValue) =<< traverse toValue args

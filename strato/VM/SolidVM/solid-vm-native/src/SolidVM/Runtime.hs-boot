@@ -13,6 +13,7 @@ internalFrame :: T.Text -> Sig args r -> Fn args r -> Fn args r
 messageSignature :: SM T.Text
 messageArguments :: SM [Dyn]
 callContract :: CallKind -> Address -> T.Text -> [Dyn] -> Maybe SomeTy -> SM [Dyn]
+dynamicEquals :: Dyn -> Dyn -> SM Bool
 logValues :: [Dyn] -> SM ()
 encodeArguments :: Bool -> [Dyn] -> SM B.ByteString
 hashInput :: [Dyn] -> SM (Either B.ByteString RLPObject)
