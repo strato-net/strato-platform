@@ -273,7 +273,7 @@ const RouterWidget = ({
   const quote =
     sourceMode === "external" ? compositeQuote.data : routeQuote.data;
   const quoteError = sourceMode === "external" ? compositeQuote.error : routeQuote.error;
-  const quoteLoading = !quote && amountWei !== "0" && !quoteError;
+  const quoteLoading = !quote && !!tokenOut && amountWei !== "0" && !quoteError;
   const routeExecute = useRouteExecute();
   const autoRouteDeposit = useAutoRouteDeposit();
   const pending = routeExecute.isPending || autoRouteDeposit.isPending;
