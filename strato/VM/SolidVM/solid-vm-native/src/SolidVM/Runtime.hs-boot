@@ -7,12 +7,13 @@ import Blockchain.Strato.Model.Address (Address)
 import qualified Data.ByteString as B
 import qualified Data.Text as T
 import SolidVM.Core (CallKind, Dyn, SomeTy, Sig, Fn, Ty)
+import qualified SolidVM.Model.Type as SVMType
 import SolidVM.Model.Storable (StoragePath)
 
 internalFrame :: T.Text -> Sig args r -> Fn args r -> Fn args r
 messageSignature :: SM T.Text
 messageArguments :: SM [Dyn]
-callContract :: CallKind -> Address -> T.Text -> [Dyn] -> Maybe SomeTy -> SM [Dyn]
+callContract :: CallKind -> Address -> T.Text -> [SVMType.ArgumentOrigin] -> [Dyn] -> Maybe SomeTy -> SM [Dyn]
 dynamicEquals :: Dyn -> Dyn -> SM Bool
 logValues :: [Dyn] -> SM ()
 encodeArguments :: Bool -> [Dyn] -> SM B.ByteString

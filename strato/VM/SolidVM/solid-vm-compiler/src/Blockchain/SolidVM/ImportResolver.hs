@@ -95,9 +95,12 @@ mergeUnresolvedFileUnits (UFU i p u) (UFU j q v) = do
       overloads = map (\(k, val) -> do
                         let otherVal = fromJust $ M.lookup k v
                           in case (val, otherVal) of
-                               (FUFunction v1, FUFunction v2) -> if (_funcArgs v1) == (_funcArgs v2)
-                                                                   then (False, k, FUFunction v1)
-                                                                   else (True, k, FUFunction v1{_funcOverload = (_funcOverload v1) ++ [v2]})
+                               (FUFunction v1, FUFunction v2) ->
+                                 let params = map overloadParams (v1 : _funcOverload v1)
+                                     incoming = v2{_funcOverload = []} : _funcOverload v2
+                                 in if any ((`elem` params) . overloadParams) incoming
+                                      then (False, k, val)
+                                      else (True, k, FUFunction v1{_funcOverload = _funcOverload v1 ++ incoming})
                                _ -> (False, k, val)
                           ) duplicates
       mergeAsOverloads = all (\(b, _, _) -> b) overloads

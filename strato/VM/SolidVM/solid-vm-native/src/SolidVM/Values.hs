@@ -111,15 +111,11 @@ resolveArgRefs src contract cc argDefs args =
 argumentTypesActive :: SM Bool
 argumentTypesActive = isArgumentTypeForkActive . BlockHeader.number . Env.blockHeader <$> getEnv
 
-validateFunctionArguments:: MonadSM m => CC.CodeCollection -> CC.Contract -> CC.Func -> ValList -> m (Maybe (CC.Func, ValList))
-validateFunctionArguments cc contract' func argVals = do
+validateFunctionArguments :: MonadSM m => CC.CodeCollection -> CC.Contract -> SolidString -> [SVMType.ArgumentOrigin] -> CC.Func -> ValList -> m (Maybe (CC.Func, ValList))
+validateFunctionArguments cc contract' functionName origins func argVals = do
   mapM_ chargeInnerAggregates argVals
-  checkFunc $ func : CC._funcOverload func
+  matchOverload functionName origins argVals func testMatch
   where
-    checkFunc [] = pure Nothing
-    checkFunc (x:xs) = testMatch x >>= \case
-      Just argVals' -> pure $ Just (x, argVals')
-      Nothing -> checkFunc xs
     argValsLength = length argVals
     testMatch :: MonadSM m => CC.Func -> m (Maybe ValList)
     testMatch tf = mapArgValues tf >>= \case
@@ -128,7 +124,7 @@ validateFunctionArguments cc contract' func argVals = do
         strict <- argumentTypesActive
         sequence <$> traverse (marshalValue strict contract') typedValues >>= \case
           Just vals' -> pure $ Just vals'
-          Nothing -> pure . bool Nothing (Just argVals) $ testValidVariadic tf
+          Nothing -> pure . bool Nothing (Just argVals) $ null (CC._funcOverload func) && testValidVariadic tf
     testValidVariadic :: CC.Func -> Bool
     testValidVariadic tf =
       case unsnoc (CC._funcArgs tf) of
@@ -331,7 +327,7 @@ referenceType ctx (StoragePath (Field name : rest)) = do
     descend st [] = Right st
     descend (N.SMap _ v) (Index _ : ps) = descend v ps
     descend (N.SArray _ v) (Index _ : ps) = descend v ps
-    descend (N.SArray _ _) [Field "length"] = Right $ N.SScalar $ N.SomeTy N.TInt
+    descend (N.SArray _ _) [Field "length"] = Right $ N.SScalar $ N.SomeTy N.TUInt
     descend (N.SStruct _ fs) (Field n : ps) =
       maybe (Left "native storage field missing") (\v -> descend v ps) $ lookup (TE.decodeUtf8 n) fs
     descend _ _ = Left "native storage path does not match its declaration"

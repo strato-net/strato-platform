@@ -16,6 +16,7 @@ import qualified Data.ByteString.Base16 as B16
 import qualified Data.Text.Encoding as TE
 import Blockchain.Strato.Model.Keccak256 (hash, keccak256ToByteString)
 import SolidVM.Model.CodeCollection (Func, funcArgs)
+import qualified SolidVM.Model.Type as Ty
 import Control.Lens ((^.))
 import qualified Data.Sequence
 import qualified Data.Foldable as Foldable
@@ -232,6 +233,28 @@ instance ToSource Decimal where toSource d = AppE (ConE 'Decimal) (LitE (Integer
 instance ToSource a => ToSource [a] where toSource = ListE . map toSource
 instance ToSource a => ToSource (Maybe a) where toSource Nothing = ConE 'Nothing; toSource (Just a) = AppE (ConE 'Just) (toSource a)
 instance (ToSource a, ToSource b) => ToSource (a,b) where toSource (a,b) = TupE [Just (toSource a),Just (toSource b)]
+instance ToSource Ty.ArgumentOrigin where
+  toSource Ty.Literal = ConE 'Ty.Literal
+  toSource Ty.FromValue = ConE 'Ty.FromValue
+  toSource (Ty.Declared t) = app 'Ty.Declared [toSource t]
+instance ToSource Ty.Type where
+  toSource = \case
+    Ty.Int s w -> app 'Ty.Int [toSource s, size w]
+    Ty.String d -> app 'Ty.String [toSource d]
+    Ty.Bytes d w -> app 'Ty.Bytes [toSource d, size w]
+    Ty.Decimal -> ConE 'Ty.Decimal
+    Ty.Bool -> ConE 'Ty.Bool
+    Ty.Address p -> app 'Ty.Address [toSource p]
+    Ty.UnknownLabel n -> app 'Ty.UnknownLabel [toSource n]
+    Ty.Struct w n -> app 'Ty.Struct [size w, toSource n]
+    Ty.UserDefined n t -> app 'Ty.UserDefined [toSource n, toSource t]
+    Ty.Enum w n ns -> app 'Ty.Enum [size w, toSource n, toSource ns]
+    Ty.Error w n -> app 'Ty.Error [size w, toSource n]
+    Ty.Array t l -> app 'Ty.Array [toSource t, toSource (toInteger <$> l)]
+    Ty.Contract n -> app 'Ty.Contract [toSource n]
+    Ty.Mapping d k v kn vn -> app 'Ty.Mapping [toSource d, toSource k, toSource v, toSource kn, toSource vn]
+    Ty.Variadic -> ConE 'Ty.Variadic
+    where size = toSource . fmap toInteger
 instance ToSource SomeTy where toSource (SomeTy t) = AppE (ConE 'SomeTy) (toSource t)
 instance ToSource SType where
   toSource = \case

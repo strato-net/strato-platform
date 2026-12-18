@@ -50,6 +50,7 @@ import Blockchain.SolidVM.SM hiding (action)
 import qualified SolidVM.Core as N
 import SolidVM.Storage
 import SolidVM.Values
+import SolidVM.Solidity.StaticAnalysis.Typechecker (argumentOrigin)
 import SolidVM.Gas
 import qualified SolidVM.Runtime as Runtime
 import Blockchain.Strato.Model.Address
@@ -344,7 +345,7 @@ callReturnEnv blockData codeAddress sender' proposer' availableGas origin' txHas
     argVals <- argsToVals argExps
 
     maybeVal <-
-      call' sender' codeAddress (fromMaybe CC.DefaultCall mFuncCallType) (textToLabel funcName) argVals
+      call' sender' codeAddress (fromMaybe CC.DefaultCall mFuncCallType) (textToLabel funcName) (map (argumentOrigin (const Nothing)) argExps) argVals
 
     finalAct <- Mod.get (Mod.Proxy @Action)
     finalEvs <- Mod.get (Mod.Proxy @(Q.Seq Event))
@@ -374,9 +375,10 @@ call' ::
   Address ->
   CC.FunctionCallType ->
   SolidString ->
+  [SVMType.ArgumentOrigin] ->
   ValList ->
   SM (Maybe Value)
-call' from to' fnCalltype functionName valList = do
+call' from to' fnCalltype functionName origins valList = do
   overloadDispatch <- isOverloadDispatchForkActive . BlockHeader.number . Env.blockHeader <$> getEnv
   currentCall <- getCurrentCallInfoIfExists
   (isExternal, storageAddress, codeAddress) <- case fnCalltype of
@@ -457,22 +459,22 @@ call' from to' fnCalltype functionName valList = do
         resolvedValList <- resolveArgs shouldPushSender theFunction valList
         (target, values, validation) <-
           if not overloadDispatch || null (CC._funcOverload theFunction)
-            then pure (theFunction, resolvedValList, if overloadDispatch then NeedsValidation else LegacyDirect)
-            else validateFunctionArguments cc contract theFunction resolvedValList >>= \case
+            then pure (theFunction, resolvedValList, if overloadDispatch then NeedsValidation origins else LegacyDirect origins)
+            else validateFunctionArguments cc contract functionName' origins theFunction resolvedValList >>= \case
               Just (matched, vals) -> pure (matched, vals, validatedCallMode matched vals)
-              Nothing -> pure (theFunction, resolvedValList, NeedsValidation)
+              Nothing -> pure (theFunction, resolvedValList, NeedsValidation origins)
         pure . bool id (pushSender from) shouldPushSender $
           runTheCallValidated validation storageAddress codeAddress contract functionName' hsh cc target values currentReadOnly False
       -- Handles .call() and .delegatecall() logic
       (Just declared, _) -> do
         theFunction <- reachable declared
-        validateFunctionArguments cc contract theFunction valList >>= \case
+        validateFunctionArguments cc contract functionName' origins theFunction valList >>= \case
           Just (theFunction', valList') -> do
             resolvedValList <- resolveArgs shouldPushSender theFunction' valList'
             let validation =
                   if fnCalltype == CC.DelegateCall && not shouldPushSender
                     then validatedCallMode theFunction valList'
-                    else NeedsValidation
+                    else NeedsValidation []
             pure . bool id (pushSender from) shouldPushSender $
               runTheCallValidated validation storageAddress codeAddress contract functionName' hsh cc theFunction' resolvedValList currentReadOnly False
           _ -> case lookupFunction "fallback" of
@@ -609,7 +611,7 @@ withConstructorFrame from to hsh cc contract' argVals' run = do
 
   argVals <- case contract' ^. CC.constructor of
     Nothing -> pure argVals'
-    Just theConstructor -> validateFunctionArguments cc contract' theConstructor argVals' >>= \case
+    Just theConstructor -> validateFunctionArguments cc contract' "<constructor>" [] theConstructor argVals' >>= \case
       Just (_, vals) -> pure vals
       Nothing -> throw (InvalidArguments "constructor arguments don't match" (format (contractName', map renderValueShallow argVals')))
 
@@ -666,38 +668,41 @@ argsToVals = traverse literalValue
         CC.ObjectLiteral _ fields -> SStruct "" . M.map Constant <$> traverse literalValue fields
         _ -> throw (InvalidArguments "transaction argument must be a literal" (unparseExpression expression))
 
-data CallValidation = NeedsValidation | AlreadyValidated | LegacyDirect
+data CallValidation = NeedsValidation [SVMType.ArgumentOrigin] | AlreadyValidated | LegacyDirect [SVMType.ArgumentOrigin]
 
 validatedCallMode :: CC.Func -> ValList -> CallValidation
 validatedCallMode original vals
   | null (CC._funcOverload original) && not (any isReference vals) = AlreadyValidated
-  | otherwise = NeedsValidation
+  | otherwise = NeedsValidation []
   where
     isReference SReference{} = True
     isReference _ = False
 
 runTheCall :: Address -> Address -> CC.Contract -> SolidString -> Keccak256 -> CC.CodeCollection -> CC.Func -> ValList -> Bool -> Bool -> SM ([(Maybe SolidString, CC.IndexedType)], Maybe Value)
-runTheCall = runTheCallValidated NeedsValidation
+runTheCall = runTheCallValidated (NeedsValidation [])
 
 runTheCallValidated :: CallValidation -> Address -> Address -> CC.Contract -> SolidString -> Keccak256 -> CC.CodeCollection -> CC.Func -> ValList -> Bool -> Bool -> SM ([(Maybe SolidString, CC.IndexedType)], Maybe Value)
 runTheCallValidated validation address codeAddress contract name hsh cc original args ro ff = do
   Metered.functionEntry (ValueArguments args)
   (values, missing) <- case validation of
     AlreadyValidated -> pure (args, [])
-    mode -> validateFunctionArguments cc contract original args >>= \case
+    NeedsValidation origins -> validate origins
+    LegacyDirect origins -> validate origins
+  fun <- Runtime.compiledFunction codeAddress hsh cc contract name original
+  result <- withCallInfo address codeAddress contract name hsh cc M.empty ro ff $
+    Runtime.runAction cc contract name fun values missing
+  pure (original ^. CC.funcVals, result)
+  where
+    validate origins = validateFunctionArguments cc contract name origins original args >>= \case
       -- A pre-fork direct call validated against any overload, but bound
       -- the resulting values positionally to the first declaration.
       Just (matched, vals)
-        | LegacyDirect <- mode, length (CC._funcArgs matched) /= length (CC._funcArgs original) ->
+        | LegacyDirect _ <- validation, length (CC._funcArgs matched) /= length (CC._funcArgs original) ->
             bindLegacyOverload cc contract original vals
         | otherwise -> pure (vals, [])
       Nothing ->
         let mismatchInfo = formatArgMismatch $ zip args (map (CC.indexedTypeType . snd) (CC._funcArgs original))
         in throw (TypeError ("argument type mismatch in '" ++ labelToString name ++ "'") mismatchInfo)
-  fun <- Runtime.compiledFunction codeAddress hsh cc contract name original
-  result <- withCallInfo address codeAddress contract name hsh cc M.empty ro ff $
-    Runtime.runAction cc contract name fun values missing
-  pure (original ^. CC.funcVals, result)
 
 createCode :: Maybe Value -> T.Text -> T.Text -> ValList -> SM Address
 createCode salt name source args = do

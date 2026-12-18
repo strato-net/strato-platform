@@ -88,10 +88,9 @@ solidityContract = do
     overload fs (name, new) = case Map.lookup name fs of
       Nothing -> pure (Map.insert name new fs)
       Just old
-        | params new `elem` map params (old : SolidVM._funcOverload old) ->
+        | SolidVM.overloadParams new `elem` map SolidVM.overloadParams (old : SolidVM._funcOverload old) ->
             failWith ("function " ++ labelToString name ++ " is already defined with these parameter types")
         | otherwise -> pure (Map.insert name old {SolidVM._funcOverload = SolidVM._funcOverload old ++ [new]} fs)
-    params f = map snd (SolidVM._funcArgs f)
 
 -- | Anything a contract declares; @free@ for a declaration at file level.
 declaration :: Bool -> P (SolidString, Declaration)

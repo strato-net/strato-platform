@@ -13,6 +13,7 @@ module SolidVM.Model.Value
     Value (.., SIntegral),
     undeterminedType,
     typeOfValue,
+    matchOverload,
     unsignedInteger,
     integerResult,
     coerceUnsignedValue,
@@ -173,6 +174,34 @@ typeOfValue value = case value of
   SArray element _ -> SVMType.Array element Nothing
   SMap k v _ -> SVMType.Mapping Nothing k v Nothing Nothing
   _ -> undeterminedType
+
+-- Test each candidate against the same evaluated arguments. Marshalling is
+-- engine-specific, but a second successful match is always ambiguous.
+matchOverload :: Monad m => SolidString -> [SVMType.ArgumentOrigin] -> ValList -> CC.Func ->
+  (CC.Func -> m (Maybe ValList)) -> m (Maybe (CC.Func, ValList))
+matchOverload name origins vals func testMatch = case CC._funcOverload func of
+  [] -> fmap (\vs -> (func, vs)) <$> testMatch func
+  others -> select Nothing (filter matches (func : others))
+  where
+    actual = zipWith accepts (origins ++ repeat SVMType.FromValue) vals
+    accepts SVMType.Literal (SString s) = SVMType.acceptsBytes (BC.length $ encodeUtf8 $ T.pack s)
+    accepts SVMType.Literal (SBytes bs) = SVMType.acceptsBytes (BC.length bs)
+    accepts SVMType.Literal _ = SVMType.acceptsType SVMType.Variadic
+    -- Integer parameters use the declared sign. For other
+    -- parameters the interpreter tests the value before marshalling it.
+    accepts (SVMType.Declared src) v = \case
+      dst@SVMType.Int{} -> SVMType.acceptsType src dst
+      dst | SIntegral _ <- v -> dst == SVMType.Decimal || dst == SVMType.Variadic
+      _ | SVMType.Int{} <- src -> True
+      dst -> SVMType.acceptsType src dst
+    accepts SVMType.FromValue v = SVMType.acceptsType (typeOfValue v)
+    matches f = SVMType.matchesParameters actual (map (CC.indexedTypeType . snd) $ CC._funcArgs f)
+    select found [] = pure found
+    select found (f:fs) = testMatch f >>= \case
+      Nothing -> select found fs
+      Just vs -> case found of
+        Nothing -> select (Just (f {CC._funcOverload = []}, vs)) fs
+        Just _ -> throw (TypeError "ambiguous overload" (labelToString name))
 
 integerValue :: Value -> Maybe Integer
 integerValue (SInteger n) = Just n

@@ -7,6 +7,7 @@
 
 module SolidVM.Runtime (compiledContract, compiledFunction, compiledConstructor, withCallArguments, runAction, getCodeAndCollection, internalFrame, messageSignature, messageArguments, callContract, dynamicEquals, logValues, encodeArguments, hashInput, createCode, derive, createContract, legacyChainedAssignment, copyStorage, copyReference, emitContractEvent, previousBlock, proposer) where
 
+import qualified SolidVM.Model.Type as SVMType
 import SolidVM.Model.Storable (StoragePath)
 import Blockchain.Data.RLP (RLPObject)
 import qualified Data.ByteString as B
@@ -76,9 +77,7 @@ compiledContractFor creating codeAddress hsh cc contract = do
   result <- case cached of
     Just (compiledFrom, value) | compiledFrom == collection -> pure value
     _ -> do
-      let value = if N.hasDuplicateArities contract
-            then Left $ InvalidArguments context "overloads with the same arity"
-            else either (Left . compilationFailure) Right (N.compileForBlock keepTypes typed copies cc contract)
+      let value = either (Left . compilationFailure) Right (N.compileForBlock keepTypes typed copies cc contract)
       liftIO $ atomicModifyIORef' compilationCache $ \cache -> (LRU.insert key (collection, value) cache, ())
       pure value
   either throwIO pure result
@@ -87,10 +86,9 @@ compiledFunction :: Address -> Keccak256 -> CC.CodeCollection -> CC.Contract -> 
 compiledFunction address hsh cc contract name selected = do
   compiled <- compiledContract address hsh cc contract
   let entryName = if M.member name (contract ^. CC.functions) then name else "fallback"
-      key = entryName <> "/" <> T.pack (show (length (CC._funcArgs selected)))
-  case M.lookup key (N.ccFuns compiled) of
+  case M.lookup (N.functionKey entryName selected) (N.ccFuns compiled) of
     Just (Right fun) -> pure fun
-    _ -> throwIO $ InternalError ("compiled function unavailable: " ++ T.unpack key)
+    _ -> throwIO $ InternalError ("compiled function unavailable: " ++ T.unpack entryName)
 
 compiledConstructor :: Address -> Keccak256 -> CC.CodeCollection -> CC.Contract -> SM N.Fun
 compiledConstructor address hsh cc contract = do
@@ -166,14 +164,14 @@ internalFrame name sig fun = go sig fun []
           (withCallArguments callName values (N.typedReturns signature action))
           `onException` trimCallStackToDepth depth
 
-callContract :: N.CallKind -> Address -> T.Text -> [N.Dyn] -> Maybe N.SomeTy -> SM [N.Dyn]
-callContract kind address name args expected = unwindLegacy $ do
+callContract :: N.CallKind -> Address -> T.Text -> [SVMType.ArgumentOrigin] -> [N.Dyn] -> Maybe N.SomeTy -> SM [N.Dyn]
+callContract kind address name origins args expected = unwindLegacy $ do
   info <- getCurrentCallInfo
   let ctx = N.mkCtx (codeCollection info) (currentContract info)
       storageAddress = case kind of N.DelegateCall -> currentAddress info; _ -> address
   values <- traverse toValue args
   result <- Blockchain.call' (currentAddress info) address
-    (case kind of N.Call -> CC.DefaultCall; N.RawCall -> CC.RawCall; N.DelegateCall -> CC.DelegateCall) name values
+    (case kind of N.Call -> CC.DefaultCall; N.RawCall -> CC.RawCall; N.DelegateCall -> CC.DelegateCall) name origins values
   case expected of
     Just (N.SomeTy N.TUnit) -> pure []
     Just (N.SomeTy ty) | not (isVariadic ty) -> case result of

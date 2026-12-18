@@ -38,7 +38,7 @@ data Type
   | Contract {typedef :: SolidString}
   | Mapping {dynamic :: Maybe Bool, key :: Type, value :: Type, keyName :: Maybe SolidString, valueName :: Maybe SolidString}
   | Variadic
-  deriving (Eq, Show, Generic, NFData)
+  deriving (Eq, Ord, Show, Generic, NFData)
 
 maybeEq :: Eq a => Maybe a -> Maybe a -> Bool
 maybeEq a b = fromMaybe True $ (==) <$> a <*> b
@@ -55,6 +55,42 @@ typeEquals (Mapping d1 k1 v1 kn1 vn1) (Mapping d2 k2 v2 kn2 vn2) = d1 `maybeEq` 
                                                                 && kn1 `maybeEq` kn2
                                                                 && vn1 `maybeEq` vn2
 typeEquals t1 t2 = t1 == t2
+
+-- ABI selectors need the original widths. SolidVM overloads only distinguish
+-- signed and unsigned integers, including inside compound types.
+overloadType :: Type -> Type
+overloadType (Int sign _) = Int sign Nothing
+overloadType (Array t n) = Array (overloadType t) n
+overloadType (Mapping d k v kn vn) = Mapping d (overloadType k) (overloadType v) kn vn
+overloadType (UserDefined ident t) = UserDefined ident (overloadType t)
+overloadType t = t
+
+data ArgumentOrigin = Literal | Declared Type | FromValue
+
+acceptsBytes :: Int -> Type -> Bool
+acceptsBytes size (Bytes _ width) = maybe True ((size <=) . fromIntegral) width
+acceptsBytes _ Int{} = False
+acceptsBytes _ _ = True
+
+acceptsType :: Type -> Type -> Bool
+acceptsType _ Variadic = True
+acceptsType (Int src _) (Int dst _) = src `maybeEq` dst
+acceptsType Int{} Decimal = True
+acceptsType Int{} _ = False
+acceptsType _ Int{} = False
+acceptsType (Address payable) (Address needsPayable) = payable || not needsPayable
+acceptsType String{} Bytes{} = False
+acceptsType (Bytes _ a) (Bytes _ b) = case (a, b) of
+  (Just n, Just m) -> n <= m
+  _ -> a == b
+acceptsType (Array src n) (Array dst m) = n == m && typeEquals (overloadType src) (overloadType dst)
+acceptsType _ _ = True
+
+matchesParameters :: [Type -> Bool] -> [Type] -> Bool
+matchesParameters _ [Variadic] = True
+matchesParameters [] [] = True
+matchesParameters (a:as) (t:ts) = a t && matchesParameters as ts
+matchesParameters _ _ = False
 
 instance Binary Type
 

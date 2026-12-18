@@ -59,7 +59,7 @@ import qualified Blockchain.SolidVM.Builtins.Signatures as PureSignatures
 import Blockchain.SolidVM.SM
 import Blockchain.SolidVM.SetGet
 import Blockchain.SolidVM.TraceTools
-import SolidVM.Solidity.StaticAnalysis.Typechecker (showType, expressionType, isIntegerLiteral)
+import SolidVM.Solidity.StaticAnalysis.Typechecker (showType, expressionType, isIntegerLiteral, argumentOrigin)
 import Blockchain.Strato.Model.Address
 import Blockchain.Strato.Model.Code
 import SolidVM.Model.Delta
@@ -115,7 +115,6 @@ import qualified SolidVM.Model.Type as SVMType
 import SolidVM.Model.Value
 import SolidVM.Solidity.Parse.ParserTypes
 import qualified SolidVM.Solidity.Parse.Fast.Parser as Fast
-import qualified SolidVM.Solidity.Parse.Fast.Types as Types
 import SolidVM.Solidity.Parse.UnParser hiding (sortWith)
 import System.Environment (lookupEnv)
 import System.IO.Unsafe (unsafePerformIO)
@@ -1847,20 +1846,11 @@ expToVar' (CC.FunctionCall _ e args) = do
               (hsh, cc) <- getCurrentCodeCollection
               -- Use runTheCallWithVars for internal calls to enable pass-by-reference for memory arrays/structs
               res <- case M.lookup funcName $ contract' ^. CC.functions of
-                Just func -> if (CC._funcIsFree func)
-                  then do
-                    validateFunctionArguments cc contract' funcName argExps func argVals >>= \case
-                      Just (mo, argVals') -> runTheCallWithVars address codeAddr contract' funcName hsh cc mo argVals' argVars (validatedCallMode func argVals') ro True
-                      Nothing -> runTheCallWithVars address codeAddr contract' funcName hsh cc func argVals argVars (NeedsValidation argExps) ro True
-                  else do
-                    validateFunctionArguments cc contract' funcName argExps func argVals >>= \case
-                      Just (mo, argVals') -> runTheCallWithVars address codeAddr contract' funcName hsh cc mo argVals' argVars (validatedCallMode func argVals') ro False
-                      Nothing -> case M.lookup funcName $ cc ^. CC.flFuncs of
-                        Just ff -> do
-                          validateFunctionArguments cc contract' funcName argExps ff argVals >>= \case
-                            Just (mo, argVals') -> runTheCallWithVars address codeAddr contract' funcName hsh cc mo argVals' argVars (validatedCallMode ff argVals') ro True
-                            Nothing -> runTheCallWithVars address codeAddr contract' funcName hsh cc func argVals argVars (NeedsValidation argExps) ro False
-                        Nothing -> runTheCallWithVars address codeAddr contract' funcName hsh cc func argVals argVars (NeedsValidation argExps) ro False
+                Just func -> do
+                  let free = CC._funcIsFree func
+                  validateFunctionArguments cc contract' funcName argExps func argVals >>= \case
+                    Just (mo, argVals') -> runTheCallWithVars address codeAddr contract' funcName hsh cc mo argVals' argVars (validatedCallMode func argVals') ro free
+                    Nothing -> runTheCallWithVars address codeAddr contract' funcName hsh cc func argVals argVars (NeedsValidation argExps) ro free
                 Nothing -> throw (UnknownFunction "regularFunctionCall/SFunction" (labelToString funcName))
               return . Constant . fromMaybe SNULL $ res
             Constant (SStructDef structName) -> do
@@ -3664,76 +3654,24 @@ solidVMExceptionHandler catchBlockMap ex =
           res <- runStatementBlock block
           return res
 
--- A literal may fit several parameter types. A typed integer may only widen
--- to a type that can represent its full range, regardless of its current value.
-acceptsArgument :: Maybe SVMType.Type -> Value -> SVMType.Type -> Bool
-acceptsArgument _ _ SVMType.Variadic = True
-acceptsArgument Nothing (SIntegral n) (SVMType.Int signed width) =
-  let bound = 2 ^ (8 * fromMaybe 32 width - if signed == Just True then 1 else 0)
-  in n >= (if signed == Just True then negate bound else 0) && n < bound
-acceptsArgument (Just (SVMType.Int src w)) _ (SVMType.Int dst w') =
-  let a = fromMaybe 32 w
-      b = fromMaybe 32 w'
-  in if src == dst then a <= b else src == Just False && dst == Just True && a < b
-acceptsArgument _ (SIntegral _) SVMType.Decimal = True
-acceptsArgument _ (SIntegral _) _ = False
-acceptsArgument _ _ SVMType.Int{} = False
-acceptsArgument (Just (SVMType.Address payable)) _ (SVMType.Address required) = payable || not required
-acceptsArgument Nothing (SString s) (SVMType.Bytes _ width) = fitsBytes width (DT.encodeUtf8 $ T.pack s)
-acceptsArgument Nothing (SBytes bs) (SVMType.Bytes _ width) = fitsBytes width bs
-acceptsArgument (Just SVMType.String{}) _ SVMType.Bytes{} = False
-acceptsArgument (Just (SVMType.Bytes _ a)) _ (SVMType.Bytes _ b) = case (a, b) of
-  (Just n, Just m) -> n <= m
-  _ -> a == b
-acceptsArgument (Just (SVMType.Array src n)) _ (SVMType.Array dst m) =
-  n == m && SVMType.typeEquals src dst
-acceptsArgument _ _ _ = True
-
-fitsBytes :: Integral n => Maybe n -> B.ByteString -> Bool
-fitsBytes width bs = maybe True ((B.length bs <=) . fromIntegral) width
-
 -- Keep the caller's expression types until dispatch. Never evaluate an
 -- argument again, including when a variadic argument supplied several values.
-overloadArguments :: MonadSM m => CC.ArgList -> ValList -> m [SVMType.Type -> Bool]
-overloadArguments exprs vals = do
+overloadArguments :: MonadSM m => CC.ArgList -> m [SVMType.ArgumentOrigin]
+overloadArguments exprs = do
   frame <- getCurrentCallInfoIfExists
   let local (TypedVariable t _) = Just t
       local (Variable t _) = Just t
       local _ = Nothing
       infer f = expressionType (codeCollection f) (currentContract f) (M.mapMaybe local $ NE.head $ localVariables f)
-      declared (CC.FunctionCall _ (CC.Variable _ n) _) | Just t <- Types.builtin n = Just t
-      declared e = case frame >>= (`infer` e) of
-        Just (SVMType.Int Nothing _) -> Nothing
-        Just SVMType.Variadic -> Nothing
-        t -> t
-      accepts (Just e) v | isIntegerLiteral e = acceptsArgument Nothing v
-      accepts (Just CC.StringLiteral{}) v = acceptsArgument Nothing v
-      accepts (Just CC.HexaLiteral{}) v = acceptsArgument Nothing v
-      accepts (Just CC.ArrayExpression{}) v = acceptsArgument Nothing v
-      accepts expr v = acceptsArgument (Just $ fromMaybe (typeOfValue v) (expr >>= declared)) v
-  pure $ zipWith accepts (map Just exprs ++ repeat Nothing) vals
+  pure $ map (argumentOrigin (\e -> frame >>= (`infer` e))) exprs
 
 -- checks if an argument list is valid for a given function signature
 validateFunctionArguments :: MonadSM m => CC.CodeCollection -> CC.Contract -> SolidString -> CC.ArgList -> CC.Func -> ValList -> m (Maybe (CC.Func, ValList))
 validateFunctionArguments cc contract' name exprs func argVals = do
   mapM_ chargeInnerAggregates argVals
-  case CC._funcOverload func of
-    [] -> fmap (func,) <$> testMatch func
-    others -> do
-      actual <- overloadArguments exprs argVals
-      let matches f = compatible actual (map (CC.indexedTypeType . snd) $ CC._funcArgs f)
-          compatible _ [SVMType.Variadic] = True
-          compatible [] [] = True
-          compatible (a:as) (t:ts) = a t && compatible as ts
-          compatible _ _ = False
-      select Nothing (filter matches (func : others))
+  origins <- if null (CC._funcOverload func) then pure [] else overloadArguments exprs
+  matchOverload name origins argVals func testMatch
   where
-    select found [] = pure found
-    select found (f:fs) = testMatch f >>= \case
-      Nothing -> select found fs
-      Just vs -> case found of
-        Nothing -> select (Just (f {CC._funcOverload = []}, vs)) fs
-        Just _ -> throw (TypeError "ambiguous overload" (labelToString name))
     argValsLength = length argVals
     testMatch :: MonadSM m => CC.Func -> m (Maybe ValList)
     testMatch tf = mapArgValues tf >>= \case

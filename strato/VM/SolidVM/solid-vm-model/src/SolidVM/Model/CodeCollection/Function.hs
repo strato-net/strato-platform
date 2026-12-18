@@ -22,6 +22,7 @@ module SolidVM.Model.CodeCollection.Function
     tShow,
     tRead,
     funcArgs,
+    overloadParams,
     funcVals,
     funcStateMutability,
     funcContents,
@@ -162,6 +163,11 @@ instance ToJSON a => ToJSON (FuncF a)
 instance FromJSON a => FromJSON (FuncF a)
 
 type Func = Positioned FuncF
+
+overloadParams :: FuncF a -> [SolidVM.IndexedType]
+overloadParams = map (normalize . snd) . _funcArgs
+  where
+    normalize t = t {SolidVM.indexedTypeType = SVMType.overloadType (SolidVM.indexedTypeType t)}
 
 data ModifierF a = Modifier
   { _modifierArgs     :: [(Text, SolidVM.IndexedType)],

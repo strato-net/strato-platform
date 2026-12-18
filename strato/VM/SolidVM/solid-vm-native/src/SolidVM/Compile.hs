@@ -32,7 +32,7 @@ import qualified SolidVM.Model.CodeCollection.Statement as S
 import SolidVM.Model.Storable (BasicValue (BDefault), StoragePath (..), StoragePathPiece (..))
 import qualified SolidVM.Model.Type as Ty
 import qualified SolidVM.Solidity.Parse.Fast.Types as Types
-import SolidVM.Solidity.StaticAnalysis.Typechecker (expressionType, isIntegerLiteral)
+import SolidVM.Solidity.StaticAnalysis.Typechecker (expressionType, isIntegerLiteral, argumentOrigin)
 import {-# SOURCE #-} qualified SolidVM.Blockchain as Blockchain
 import {-# SOURCE #-} qualified SolidVM.Runtime as Runtime
 import SolidVM.Core

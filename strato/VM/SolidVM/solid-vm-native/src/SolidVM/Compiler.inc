@@ -54,6 +54,12 @@ data FunEntry = FunEntry
   , referenceEntry :: Maybe FunEntry
   }
 
+type FunctionKey = (T.Text, [IndexedType])
+type FunctionTable a = M.Map FunctionKey a
+
+functionKey :: T.Text -> Func -> FunctionKey
+functionKey n f = (n, overloadParams f)
+
 data CCtx = CCtx
   { cName :: T.Text
   , cVariablesKeepTypes :: Bool
@@ -62,8 +68,8 @@ data CCtx = CCtx
   , cCC :: CodeCollection
   , cContract :: Contract
   , cStorage :: M.Map T.Text SType
-  , cFuns :: M.Map T.Text FunEntry      -- knot, keyed "name/arity"; values are lazy (bodied functions + getters)
-  , cSigs :: M.Map T.Text (C SomeSig)   -- every declared signature, incl. interface/abstract ones
+  , cFuns :: FunctionTable FunEntry      -- knot, keyed by name and argument types; values are lazy (bodied functions + getters)
+  , cSigs :: FunctionTable (C SomeSig)   -- every declared signature, incl. interface/abstract ones
   }
 
 data Var ls
@@ -76,12 +82,19 @@ data Scope ls r = Scope
   , sRet :: Ty r
   , sNamedRet :: [T.Text]              -- named return values (locals)
   , sInner :: Maybe (Code (Env ls -> SM (Flow r)))   -- body of the function when compiling a modifier
+  , sDeclared :: M.Map T.Text Ty.Type
   , sC :: CCtx
   }
 
 pushVar :: T.Text -> Ty t -> Scope ls r -> Scope (IORef t ': ls) r
-pushVar n t sc@(Scope vs r nr inner c) =
-  Scope (Var n t IZ : map weaken vs) r nr (fmap (\f -> typedBody (RefSlot t : scopeTypes sc) r (dropEnvironment f)) inner) c
+pushVar n t sc@(Scope vs r nr inner types c) =
+  Scope (Var n t IZ : map weaken vs) r nr (fmap (\f -> typedBody (RefSlot t : scopeTypes sc) r (dropEnvironment f)) inner) types c
+
+declareLocal :: T.Text -> Ty.Type -> Scope ls r -> Scope ls r
+declareLocal n t sc = sc { sDeclared = M.insert n t (sDeclared sc) }
+
+parameterTypes :: Func -> M.Map T.Text Ty.Type
+parameterTypes f = M.fromList [(n, indexedTypeType t) | (Just n,t) <- f ^. funcArgs ++ f ^. funcVals]
 
 weaken :: Var ls -> Var (u ': ls)
 weaken (Var n t i) = Var n t (IS i)
@@ -510,29 +523,29 @@ compileExpressionBody sc chargeDestination e = case e of
   S.MemberAccess _ x "length" | Right (ALV (TArr _) _ _ _) <- compileAliasLV sc x -> do
     Destination t prepare <- compileAliasDestination sc True x
     case t of
-      TArr _ -> pure $ CE TInt (CAPTURE prepare $ \compiled_prepare ->
+      TArr _ -> pure $ CE TUInt (CAPTURE prepare $ \compiled_prepare ->
         EMIT_BEGIN (\env -> do
           (path, get, _) <- compiled_prepare env
           case path of
-            Just location -> readSlot TInt (snocP location (Field "length"))
+            Just location -> readSlot TUInt (snocP location (Field "length"))
             Nothing -> fromIntegral . Seq.length <$> get)
         EMIT_END)
       _ -> err Internal "alias array length"
   S.MemberAccess _ x "length" | Right (SArray _ _, _) <- compileStorage sc x -> do
     LV t get _ <- compileLV sc e
-    Refl <- sameTy TInt t
-    pure (CE TInt get)
+    Refl <- sameTy TUInt t
+    pure (CE TUInt get)
   S.MemberAccess _ x "length" | Right (CE t f) <- compileE sc x, isSeqLike t -> case t of
-    TArr _ -> pure $ CE TInt (CAPTURE f $ \compiled_0 -> EMIT_BEGIN (fmap (fromIntegral . Seq.length) . compiled_0)
+    TArr _ -> pure $ CE TUInt (CAPTURE f $ \compiled_0 -> EMIT_BEGIN (fmap (fromIntegral . Seq.length) . compiled_0)
       EMIT_END)
-    TStr -> pure $ CE TInt (CAPTURE f $ \compiled_0 -> EMIT_BEGIN (\env_1 -> compiled_0 env_1 >>= (\s_2 -> fromIntegral <$> Operations.stringLength s_2))
+    TStr -> pure $ CE TUInt (CAPTURE f $ \compiled_0 -> EMIT_BEGIN (\env_1 -> compiled_0 env_1 >>= (\s_2 -> fromIntegral <$> Operations.stringLength s_2))
       EMIT_END)
-    TBytes -> pure $ CE TInt (CAPTURE f $ \compiled_0 -> EMIT_BEGIN (fmap (fromIntegral . B.length) . compiled_0)
+    TBytes -> pure $ CE TUInt (CAPTURE f $ \compiled_0 -> EMIT_BEGIN (fmap (fromIntegral . B.length) . compiled_0)
       EMIT_END)
     _ -> err Internal "length"
   S.MemberAccess _ _ _ -> do LV t g _ <- compileLV sc e; pure (CE t g)
   S.IndexAccess _ (S.FunctionCall _ (S.Variable _ "getUserCert") args) (Just ix)
-    | Nothing <- findFun (cFuns c) "getUserCert" (length args) -> do
+    | null (overloadCandidates sc args c cFuns "getUserCert") -> do
         argsF <- compileDynArgs sc args
         _ <- compileAs sc TStr ix
         pure $ CE TStr $ (CAPTURE argsF $ \compiled_0 -> EMIT_BEGIN (\env_1 -> do {_ <- compiled_0 env_1;
@@ -1394,7 +1407,7 @@ compileStorage' sc = \case
         EMIT_BEGIN (\env_1 -> (`snocP` Field (TE.encodeUtf8 f)) <$> compiled_0 env_1)
         EMIT_END))
                    | otherwise -> unknown ("struct field " <> f)
-      SArray _ _ | f == "length" -> pure (SScalar (SomeTy TInt), (CAPTURE pp $ \compiled_0 ->
+      SArray _ _ | f == "length" -> pure (SScalar (SomeTy TUInt), (CAPTURE pp $ \compiled_0 ->
         EMIT_BEGIN (\env_1 -> (`snocP` Field "length") <$> compiled_0 env_1)
         EMIT_END))
       _ -> typeErr ("member " <> f <> " of a non-struct storage value")
@@ -1778,15 +1791,17 @@ compileCall sc callee args = case callee of
                   EMIT_END))
                 _ -> typeErr ("cannot convert " <> showTy t <> " to contract " <> n)
     _ -> typeErr "contract conversion takes one argument"
-  S.Variable _ n | Just fe <- findFun (cFuns c) n (length args) -> linkCall fe
-  S.Variable _ n | Just f <- M.lookup n (cCC c ^. flFuncs), length (f ^. funcArgs) == length args ->
-    linkCall (functionEntry c n f)
+  S.Variable _ n | fs@(_:_) <- overloadCandidates sc args c cFuns n -> internalCall n fs
+  S.Variable _ n | M.notMember n (cContract c ^. functions), Just f <- M.lookup n (cCC c ^. flFuncs) ->
+    internalCall n (map (functionEntry (inContract c mempty) n) $ matchingDeclarations sc args f)
+  S.Variable _ n | Just f <- M.lookup n (cContract c ^. functions), not (null (f ^. funcOverload)) ->
+    typeErr ("no matching overload " <> n)
   S.Variable _ n -> unknown ("function " <> key n)
-  S.MemberAccess _ (S.Variable _ "super") n -> linkCall =<< superEntry c n (length args)
+  S.MemberAccess _ (S.Variable _ "super") n -> internalCall ("super." <> n) (superEntries sc n args)
   S.MemberAccess _ (S.Variable _ lib) n
     | Nothing <- lookupVar sc lib, Nothing <- M.lookup lib (cStorage c), Just libC <- M.lookup lib (cCC c ^. contracts) ->
         -- library / contract-qualified internal call, compiled in the library's own context
-        maybe (unknown ("function " <> lib <> "." <> key n)) linkCall (findFun (cFuns (inContract c libC)) n (length args))
+        internalCall (lib <> "." <> key n) (overloadCandidates sc args (inContract c libC) cFuns n)
   S.MemberAccess _ target "call" -> lowLevel RawCall target
   S.MemberAccess _ target "delegatecall" -> lowLevel DelegateCall target
   S.MemberAccess _ target "push" -> case compileStorage sc target of
@@ -1827,7 +1842,7 @@ compileCall sc callee args = case callee of
   S.MemberAccess _ target m -> do
     CE tt tf <- compileE sc target
     case tt of
-      TContract cn | Nothing <- usingLib tt m -> externalCall cn tf m
+      TContract cn | Nothing <- usingLib target tt m -> externalCall cn tf m
       TAddr | m == "balance" -> unsupported "address.balance"
       TDecimal | m == "truncate", [places] <- args -> do
         placesF <- compileAs sc TInt places
@@ -1836,8 +1851,9 @@ compileCall sc callee args = case callee of
           value_4 <- compiled_1 env_2;
           pure $ roundTo' truncate (fromInteger n_3) value_4})
           EMIT_END)
-      _ -> case usingLib tt m of
-        Just (lib, fe) -> do
+      _ -> case usingLib target tt m of
+        Just (lib, fs) -> do
+          fe <- selectOverload sc (target : args) entrySignature m fs
           -- `using L for T`: x.f(args) == L.f(x, args)
           let selected = selectEntry sc (target : args) fe
           SomeSig sig <- entrySignature selected
@@ -1873,8 +1889,9 @@ compileCall sc callee args = case callee of
     c = sC sc
     key n = n <> "/" <> T.pack (show (length args))
 
-    linkCall :: FunEntry -> C (CE ls)
-    linkCall entry = do
+    internalCall :: T.Text -> [FunEntry] -> C (CE ls)
+    internalCall name entries = do
+      entry <- selectOverload sc args entrySignature name entries
       let selected = selectEntry sc args entry
           efun = entryFunction selected
       SomeSig sig <- entrySignature selected
@@ -1897,14 +1914,15 @@ compileCall sc callee args = case callee of
         else applyCall sc sig (constantFunction linked) args
 
     -- `using L for T` lookup: first library whose f/(1+n) exists and whose first param matches
-    usingLib :: Ty t -> T.Text -> Maybe (T.Text, FunEntry)
-    usingLib tt m = listToMaybe
-      [ (lib, fe)
+    usingLib :: Expression -> Ty t -> T.Text -> Maybe (T.Text, [FunEntry])
+    usingLib target tt m = listToMaybe
+      [ (lib, fs)
       | u <- cContract c ^. usings ++ cCC c ^. flUsings
       , let lib = u ^. usingContract
       , Just libC <- [M.lookup lib (cCC c ^. contracts)]
-      , Just fe@(FunEntry (Right (SomeSig (SigCons t0 _))) _ _) <- [M.lookup (m <> "/" <> T.pack (show (1 + length args))) (cFuns (inContract c libC))]
-      , isJust (tyEq t0 tt) ]
+      , let entries = overloadCandidates sc (target : args) (inContract c libC) cFuns m
+            fs = [fe | fe@(FunEntry (Right (SomeSig (SigCons t0 _))) _ _) <- entries, isJust (tyEq t0 tt)]
+      , not (null fs) ]
 
     requireLike :: T.Text -> C (CE ls)
     requireLike nm = case args of
@@ -2039,12 +2057,13 @@ compileCall sc callee args = case callee of
         [] -> typeErr ".call needs a function name"
       CE nameTy nameF <- compileE sc nameE
       argsF <- dynArgs rest
+      let origins = map (overloadOrigin sc) rest
       case nameTy of
         TStr -> pure $ CE TRaw $ (CAPTURE3 nameF argsF addrOf $ \compiled_0 compiled_1 compiled_2 ->
           EMIT_BEGIN (\env_3 -> do {n_4 <- compiled_0 env_3;
           ds_5 <- compiled_1 env_3;
           a_6 <- compiled_2 env_3;
-          Runtime.callContract kind a_6 n_4 ds_5 (Just (SomeTy TRaw))})
+          Runtime.callContract kind a_6 n_4 origins ds_5 (Just (SomeTy TRaw))})
           EMIT_END)
         _ -> pure $ CE TRaw $ (CAPTURE3 nameF argsF addrOf $ \compiled_0 compiled_1 compiled_2 ->
           EMIT_BEGIN (\env_3 -> do {n_4 <- compiled_0 env_3;
@@ -2056,15 +2075,21 @@ compileCall sc callee args = case callee of
     externalCall :: T.Text -> (Code (Env ls -> SM Address)) -> T.Text -> C (CE ls)
     externalCall cn addrOf m = do
       target <- maybe (unknown ("contract " <> cn)) pure (M.lookup cn (cCC c ^. contracts))
-      esig <- maybe (unknown ("function " <> cn <> "." <> key m)) pure (findSig (cSigs (inContract c target)) m (length args))
+      let choices = overloadCandidates sc args (inContract c target) cSigs m
+      -- The source type checker checks access on the first declaration.
+      esig <- case M.lookup m (target ^. functions) of
+        Just f | not (null (f ^. funcOverload)), Just v <- f ^. funcVisibility, v `notElem` [Public, External] ->
+          typeErr ("cannot access function " <> m <> " because it is marked as " <> tShowVisibility v)
+        _ -> selectOverload sc args id (cn <> "." <> key m) choices
       SomeSig sig <- esig
       argsF <- typedArgs sig args
       let r = sigRet sig
+          origins = map (overloadOrigin sc) args
       pure $ CE r $ (CAPTURE2 argsF addrOf $ \compiled_0 compiled_1 ->
         EMIT_BEGIN (\env_2 -> do {ds_3 <- compiled_0 env_2;
         _ <- compiled_1 env_2;
         a_4 <- compiled_1 env_2;
-        out_6 <- Runtime.callContract Call a_4 m ds_3 (Just (SomeTy r));
+        out_6 <- Runtime.callContract Call a_4 m origins ds_3 (Just (SomeTy r));
         case r of
         {TUnit -> pure ();
         TRaw -> pure out_6;
@@ -2155,14 +2180,61 @@ combineDynArgs fs =
     _ -> values_2})))
     EMIT_END)
 
--- exact "name/arity" first, else a declaration whose last parameter is `variadic`
-findSig :: M.Map T.Text (C SomeSig) -> T.Text -> Int -> Maybe (C SomeSig)
-findSig m n k = M.lookup (n <> "/" <> T.pack (show k)) m `mplus` listToMaybe
-  [es | (key', es@(Right (SomeSig sig))) <- M.toList m, T.takeWhile (/= '/') key' == n, variadicTail sig, sigArity sig - 1 <= k]
+overloadOrigin :: Scope ls r -> Expression -> Ty.ArgumentOrigin
+overloadOrigin sc = argumentOrigin (expressionType (cCC c) (cContract c) (sDeclared sc))
+  where c = sC sc
 
-findFun :: M.Map T.Text FunEntry -> T.Text -> Int -> Maybe FunEntry
-findFun m n k = M.lookup (n <> "/" <> T.pack (show k)) m `mplus` listToMaybe
-  [fe | (key', fe@(FunEntry (Right (SomeSig sig)) _ _)) <- M.toList m, T.takeWhile (/= '/') key' == n, variadicTail sig, sigArity sig - 1 <= k]
+-- Filter before compileAs can change the sign or erase a fixed byte width.
+matchingDeclarations :: Scope ls r -> [Expression] -> Func -> [Func]
+matchingDeclarations sc args f = case f ^. funcOverload of
+  [] -> [f | case reverse (params f) of
+               Ty.Variadic : fixed -> length args >= length fixed
+               ts -> length args == length ts]
+  others -> filter (Ty.matchesParameters actual . params) (f : others)
+  where
+    params = map (indexedTypeType . snd) . (^. funcArgs)
+    actual = map accepts args
+    accepts e = case overloadOrigin sc e of
+      Ty.Declared t -> Ty.acceptsType t
+      Ty.Literal -> case e of
+        S.StringLiteral _ s -> Ty.acceptsBytes (B.length $ TE.encodeUtf8 $ T.pack s)
+        S.HexaLiteral _ h -> Ty.acceptsBytes (T.length h `div` 2)
+        _ -> Ty.acceptsType Ty.Variadic
+      Ty.FromValue -> case compileE sc e of
+        Right (CE TInt _) -> Ty.acceptsType (Ty.Int (Just True) Nothing)
+        Right (CE TUInt _) -> Ty.acceptsType (Ty.Int (Just False) Nothing)
+        _ -> const True
+
+overloadCandidates :: Scope ls r -> [Expression] -> CCtx -> (CCtx -> FunctionTable a) -> T.Text -> [a]
+overloadCandidates sc args c table n = case M.lookup n (cContract c ^. functions) of
+  Nothing -> do
+    vd <- maybeToList (M.lookup n (cContract c ^. storageDefs))
+    let ts = getterParams (vd ^. varType)
+    guard (length ts == length args)
+    maybeToList (M.lookup (n, ts) (table c))
+  Just f -> mapMaybe (\candidate -> M.lookup (functionKey n candidate) (table c)) (matchingDeclarations sc args f)
+
+selectOverload :: Scope ls r -> [Expression] -> (a -> C SomeSig) -> T.Text -> [a] -> C a
+selectOverload _ _ _ _ [f] = pure f
+selectOverload sc args signature name fs = filterM matches fs >>= \case
+  [] -> typeErr ("no matching overload " <> name)
+  [f] -> pure f
+  _ -> typeErr ("ambiguous overload " <> name)
+  where
+    matches f = do
+      SomeSig sig <- signature f
+      case check sig args of
+        Left Err{eKind = TypeError} -> pure False
+        Left e -> Left e
+        Right () -> pure True
+    check :: Sig ts result -> [Expression] -> C ()
+    check (SigNil _) [] = pure ()
+    check (SigCons TVariadic (SigNil _)) _ = pure ()
+    -- A string literal also counts towards ambiguity with bytes. The
+    -- selected call must still typecheck without an implicit cast.
+    check (SigCons TBytes rest) (S.StringLiteral{} : xs) = check rest xs
+    check (SigCons t rest) (x:xs) = compileAs sc t x >> check rest xs
+    check _ _ = typeErr "argument count mismatch"
 
 variadicTail :: Sig args r -> Bool
 variadicTail (SigCons TVariadic (SigNil _)) = True
@@ -2345,15 +2417,14 @@ throwFn (SigCons _ rest) msg = \_ -> throwFn rest msg
 
 -- super.f: first parent (declaration order) that has f; its body is compiled in the *current*
 -- contract's context, i.e. internal calls inside it dispatch virtually (Solidity semantics).
-superEntry :: CCtx -> T.Text -> Int -> C FunEntry
-superEntry c n arity = do
-  let ps = mapMaybe (\p -> M.lookup p (cCC c ^. contracts)) (cContract c ^. parents)
-      cands = [(p, f') | p <- ps, Just f <- [M.lookup n (p ^. functions)], f' <- f : (f ^. funcOverload), length (f' ^. funcArgs) == arity, isJust (f' ^. funcContents)]
-  case cands of
-    ((parent, f) : _) ->
-      let parentCtx = inContract c parent
-       in pure (functionEntry parentCtx ("super." <> n) f)
-    [] -> unknown ("super." <> n)
+superEntries :: Scope ls r -> T.Text -> [Expression] -> [FunEntry]
+superEntries sc n args = fromMaybe [] $ listToMaybe
+  [ map (functionEntry (inContract c parent) ("super." <> n)) fs
+  | p <- cContract c ^. parents, Just parent <- [M.lookup p (cCC c ^. contracts)]
+  , Just declared <- [M.lookup n (parent ^. functions)]
+  , let fs = [f | f <- matchingDeclarations sc args declared, isJust (f ^. funcContents)]
+  , not (null fs) ]
+  where c = sC sc
 
 -- ---------------------------------------------------------------- functions
 
@@ -2391,7 +2462,7 @@ funSig c f = do
 
 -- Scope with the parameters as typed locals (first parameter at IZ); storage pointers carry their layout.
 paramScope :: CCtx -> Sig args r -> [T.Text] -> Scope (RefTypes args) r
-paramScope c (SigNil r) _ = Scope [] r [] Nothing c
+paramScope c (SigNil r) _ = Scope [] r [] Nothing M.empty c
 paramScope c (SigCons t rest) (n : ns) = pushVar n t (paramScope c rest ns)
 paramScope c (SigCons t rest) [] = pushVar "" t (paramScope c rest [])
 
@@ -2431,7 +2502,7 @@ compileBody c name f slots signature = inFun (cName c <> "." <> name) $ do
   SomeSig sig <- signature
   body <- maybe (unsupported "function without a body") pure (f ^. funcContents)
   let argNames = [fromMaybe "" n | (n, _) <- f ^. funcArgs]
-      sc0 = paramScope c sig argNames
+      sc0 = (paramScope c sig argNames) { sDeclared = parameterTypes f }
       r = sigRet sig
   let names = [n | (Just n, _) <- f ^. funcVals, not (T.null n)]
   let framed
@@ -2476,7 +2547,7 @@ compileBody c name f slots signature = inFun (cName c <> "." <> name) $ do
       SigNil TUnit | null (f ^. funcModifiers), null names,
         Just compiled <- compileLinearInteger c body -> pure compiled
       _ | null (f ^. funcModifiers), null names, valueParameters c sig argNames body -> do
-        arguments <- compileValueParameters sig argNames (Scope [] r [] Nothing c) body
+        arguments <- compileValueParameters sig argNames (Scope [] r [] Nothing (parameterTypes f) c) body
         pure (applyCode arguments emptyEnvironment)
       _ -> compileArguments sig <$> framed
 
@@ -2485,7 +2556,7 @@ compileBody c name f slots signature = inFun (cName c <> "." <> name) $ do
 valueParameters :: CCtx -> Sig args r -> [T.Text] -> [Statement] -> Bool
 valueParameters c signature names body = go signature names
   where
-    sc = Scope [] (sigRet signature) [] Nothing c
+    sc = Scope [] (sigRet signature) [] Nothing M.empty c
     go :: Sig as result -> [T.Text] -> Bool
     go (SigNil _) _ = True
     go (SigCons t rest) (name : remaining) =
@@ -2496,7 +2567,7 @@ compileValueParameters :: Sig args r -> [T.Text] -> Scope ls r -> [Statement]
   -> C (Code (Env ls -> Fn args r))
 compileValueParameters (SigNil _) _ sc body = compileBlockWith ReturnValue sc body
 compileValueParameters (SigCons t signature) (name : names) sc body = do
-  let scope = Scope (ValueVar name t IZ Nothing : map weaken (sVars sc)) (sRet sc) [] Nothing (sC sc)
+  let scope = Scope (ValueVar name t IZ Nothing : map weaken (sVars sc)) (sRet sc) [] Nothing (sDeclared sc) (sC sc)
   next <- compileValueParameters signature names scope body
   pure (extendValueFunction next)
 compileValueParameters SigCons{} [] _ _ = typeErr "missing parameter name"
@@ -2589,7 +2660,8 @@ withModifier sc mn margs inner = do
           {_ :& (_ :& env_2) -> compiled_0 env_2})
           EMIT_END)) }
   k <- withParams @_ @_ @(Flow r) sc1 params $ \sc2 -> do
-    bodyK <- compileBlock sc2 mbody
+    let types = M.fromList [(n, indexedTypeType t) | (n,t) <- modi ^. modifierArgs]
+    bodyK <- compileBlock sc2 { sDeclared = M.union types (sDeclared sc2) } mbody
     retSlot <- maybe (err Internal "lost $ret") pure (lookupVar sc2 "$ret")
     case retSlot of
       Var _ (TMaybe rt') ix -> do
@@ -2696,9 +2768,9 @@ compileLinearInteger :: CCtx -> [Statement] -> Maybe (Code (SM ()))
 compileLinearInteger c (S.SimpleStatement (S.VariableDefinition [S.VarDefEntry (Just ty) loc name _] (Just initial)) _ : rest) = do
   guard (loc /= Just S.Storage && name `notElem` ["this", "now"])
   guard $ case resolveTy c ty of Right (SomeTy TInt) -> True; _ -> False
-  (IntegerLiteral value, units) <- integerAtom (Scope [] TUnit [] Nothing c) initial
+  (IntegerLiteral value, units) <- integerAtom (Scope [] TUnit [] Nothing M.empty c) initial
   let initializer = beforeAction (fromIntegral units + Operations.localWriteCost) (pureAction (integerCode value))
-      sc = Scope [ValueVar name TInt IZ (Just value)] TUnit [] Nothing c
+      sc = Scope [ValueVar name TInt IZ (Just value)] TUnit [] Nothing M.empty c
   case fusedIntegerSequence sc name value units rest of
     Just action -> Just action
     Nothing -> do
@@ -2873,7 +2945,7 @@ compileBlockStatements exit sc (s : rest) = case s of
     let c = sC sc
         bind :: Ty t -> Code (Env ls -> SM t) -> C (Code (Env ls -> SM a))
         bind t initial = do
-          k <- compileBlockWith exit (pushVar n t sc) rest
+          k <- compileBlockWith exit (declareLocal n ty $ pushVar n t sc) rest
           pure $ CAPTURE2 initial k $ \compiled_init compiled_next -> EMIT_BEGIN (\env -> do
             value <- compiled_init env
             Operations.localWrite
@@ -2901,7 +2973,7 @@ compileBlockStatements exit sc (s : rest) = case s of
           Nothing | valueLocalIn c t && immutable -> do
             let known = maybe (Just (defaultOf t)) (knownValue sc t) mInit
                 sc' = Scope (ValueVar n t IZ known : map weaken (sVars sc)) (sRet sc) (sNamedRet sc)
-                  (fmap (\f -> (dropEnvironment f)) (sInner sc)) (sC sc)
+                  (fmap (\f -> (dropEnvironment f)) (sInner sc)) (M.insert n ty (sDeclared sc)) (sC sc)
             k <- compileBlockWith exit sc' rest
             initF <- meterLocalValue . bindMemory t <$> initial
             pure (bindEnvironment initF k)
@@ -3022,7 +3094,7 @@ destructureBody sc (FCons _ t fs) (en : ens) rest = case en of
       (TUInt, TInt) -> pure ()
       (TInt, TUInt) -> pure ()
       _ -> void (sameTy declared t)
-    k <- destructure (pushVar n declared sc) fs ens rest
+    k <- destructure (maybe id (declareLocal n) mty $ pushVar n declared sc) fs ens rest
     pure (CAPTURE k $ \compiled_0 -> EMIT_BEGIN (\env_1 hl_2 -> case hl_2 of
       {HCons cell vs_4 -> do {Operations.localWrite; v_3 <- readCell t cell; value_5 <- fromDyn declared (Dyn t v_3);
       stored <- if copy then detachStorage declared value_5 else pure value_5;
@@ -3046,7 +3118,7 @@ destructureRaw sc (S.BlankEntry : entries) rest = do
     EMIT_END)
 destructureRaw sc (S.VarDefEntry (Just ty) _ name _ : entries) rest = do
   SomeTy t <- resolveTy (sC sc) ty
-  k <- destructureRaw (pushVar name t sc) entries rest
+  k <- destructureRaw (declareLocal name ty $ pushVar name t sc) entries rest
   pure $ (CAPTURE k $ \compiled_0 -> EMIT_BEGIN (\env_1 ds_2 -> case ds_2 of
     {d_3 : values_4 -> do {value_5 <- fromDyn t d_3;
     Operations.localWrite;
@@ -3096,7 +3168,7 @@ compileCatch sc name params body = do
     bindParams scope ((param, ty) : rest) = do
       SomeTy t <- resolveTy (sC scope) ty
       let inner = Scope (CatchVar param t IZ : map weaken (sVars scope)) (sRet scope) (sNamedRet scope)
-                    (fmap dropEnvironment (sInner scope)) (sC scope)
+                    (fmap dropEnvironment (sInner scope)) (M.insert param ty (sDeclared scope)) (sC scope)
       k <- bindParams inner rest
       pure (CAPTURE k $ \compiled_next -> EMIT_BEGIN (\env args -> do
         {slot <- bindCatchArgument t (listToMaybe args);
@@ -3142,7 +3214,7 @@ compileStmtBody sc s = atLine (S.extractStatement s) $ case s of
     Just (S.VariableDefinition [S.VarDefEntry (Just ty) _ n _] mInitE) -> atLine a $ do
       SomeTy t <- resolveTy (sC sc) ty
       initF <- meterLocalValue <$> maybe (pure (constantCode t (defaultOf t))) (compileAs sc t) mInitE
-      k <- forBody (pushVar n t sc)
+      k <- forBody (declareLocal n ty $ pushVar n t sc)
       pure $ (CAPTURE2 initF k $ \compiled_0 compiled_1 -> EMIT_BEGIN (\env_2 -> do {v_3 <- compiled_0 env_2;
         rr_4 <- liftIO (newIORef v_3);
         compiled_1 (rr_4 :& env_2)})
@@ -3234,7 +3306,7 @@ compileStmtBody sc s = atLine (S.extractStatement s) $ case s of
       Just [(name, ty)] -> do
         SomeTy dt <- resolveTy (sC sc) ty
         Refl <- sameTy dt t
-        k <- compileBlock (pushVar name t sc) success
+        k <- compileBlock (declareLocal name ty $ pushVar name t sc) success
         pure (CAPTURE k $ \compiled_0 -> EMIT_BEGIN (\env_1 value_2 -> do {Operations.localWrite; rr_3 <- liftIO (newIORef value_2);
           compiled_0 (rr_3 :& env_1)})
           EMIT_END)
@@ -3306,7 +3378,7 @@ setRawRet sc = case lookupVar sc "$rawRet" of
 data CompiledContract = CompiledContract
   { ccName :: T.Text
   , ccStorage :: M.Map T.Text (C SType)
-  , ccFuns :: M.Map T.Text (C Fun)        -- "name/arity"
+  , ccFuns :: FunctionTable (C Fun)
   , ccConstructor :: C Fun
   }
 
@@ -3324,22 +3396,23 @@ mkCtxWith keepTypes typed copies cc c = ctx
     ctx0 = CCtx (c ^. contractName) keepTypes typed copies cc c M.empty M.empty M.empty
     storageE = M.map (storageTy ctx0 . (^. varType)) (c ^. storageDefs)
     ctx = ctx0 { cStorage = M.mapMaybe (either (const Nothing) Just) storageE, cFuns = funs, cSigs = sigs }
-    key n f = n <> "/" <> T.pack (show (length (f ^. funcArgs)))
     allFuncs = [(n, f', scope) | (n, f) <- M.toList (c ^. functions)
                , let owner = declarationOwner cc c (\base -> M.lookup n (base ^. functions) == Just f)
                      scope = if owner ^. contractType == LibraryType && owner ^. contractName /= c ^. contractName
                                then inContract ctx owner else ctx
                , f' <- f : (f ^. funcOverload)]
-    getters = M.fromList [(n <> "/" <> T.pack (show (getterArity st)), getterEntry ctx n st) | (n, vd) <- M.toList (c ^. storageDefs), vd ^. varVisibility == Just Public, Right st <- [storageTy ctx0 (vd ^. varType)]]
+    getters = M.fromList [((n, getterParams (vd ^. varType)), getterEntry ctx n st) | (n, vd) <- M.toList (c ^. storageDefs), vd ^. varVisibility == Just Public, Right st <- [storageTy ctx0 (vd ^. varType)]]
     -- declarations without a body (interfaces, abstract) have a signature but no code
-    funs = M.union (M.fromList [(key n f, functionEntry scope n f) | (n, f, scope) <- allFuncs, isJust (f ^. funcContents)]) getters
-    sigs = M.union (M.fromList [(key n f, funSig scope f) | (n, f, scope) <- allFuncs]) (M.map entrySignature getters)
+    funs = M.union (M.fromList [(functionKey n f, functionEntry scope n f) | (n, f, scope) <- allFuncs, isJust (f ^. funcContents)]) getters
+    sigs = M.union (M.fromList [(functionKey n f, funSig scope f) | (n, f, scope) <- allFuncs]) (M.map entrySignature getters)
 
 -- Solidity auto-getter for a public state variable: one argument per mapping key / array index.
-getterArity :: SType -> Int
-getterArity (SMap _ v) = 1 + getterArity v
-getterArity (SArray _ v) = 1 + getterArity v
-getterArity _ = 0
+getterParams :: Ty.Type -> [IndexedType]
+getterParams = zipWith (\i t -> IndexedType i (Ty.overloadType t) Nothing) [0..] . keys
+  where
+    keys Ty.Mapping{Ty.key = k, Ty.value = v} = k : keys v
+    keys (Ty.Array v _) = Ty.Int (Just False) Nothing : keys v
+    keys _ = []
 
 data Getter = forall args r. Getter (Sig args r) (Code (StoragePath -> Env (RefTypes args) -> SM r))
 
@@ -3386,13 +3459,6 @@ getterEntry c n st = FunEntry (fst <$> g) (snd <$> g) Nothing
     scalarField SMap{} = False
     scalarField _ = True
 
-hasDuplicateArities :: Contract -> Bool
-hasDuplicateArities c = any duplicateArities (M.elems (c ^. functions))
-  where
-    duplicateArities f =
-      let arities = map (length . (^. funcArgs)) (f : f ^. funcOverload)
-       in length arities /= M.size (M.fromList [(a, ()) | a <- arities])
-
 compileContract :: CodeCollection -> Contract -> CompiledContract
 compileContract = compileContractWith True False True
 
@@ -3414,7 +3480,7 @@ compileConstructor ctx = inFun (cName ctx <> ".constructor") $ do
       ctor = c ^. constructor
       names = maybe [] (map (fromMaybe "" . fst) . (^. funcArgs)) ctor
   SomeSig sig <- maybe (pure (SomeSig (SigNil TUnit))) (funSig ctx) ctor
-  let sc = paramScope ctx sig names
+  let sc = (paramScope ctx sig names) { sDeclared = maybe M.empty parameterTypes ctor }
   initializers <- forM [(n, e) | (n, vd) <- M.toList (c ^. storageDefs), Just e <- [vd ^. varInitialVal]] $ \(n, e) -> do
     CE _ action <- compileExpression sc False (S.Binary (S.extractExpression e) "=" (S.Variable (S.extractExpression e) n) e)
     pure (functionMap (constantFunction unitCode) action)
@@ -3431,7 +3497,6 @@ compileConstructor ctx = inFun (cName ctx <> ".constructor") $ do
         let baseCtx = inContract ctx base
         -- Keep the admission checks previously performed when loading a concrete base.
         when (base ^. contractType /= AbstractType) $ do
-          when (hasDuplicateArities base) $ typeErr "overloads with the same arity"
           mapM_ (storageTy baseCtx . (^. varType)) (base ^. storageDefs)
           mapM_ entryFunction (cFuns baseCtx)
         SomeFunction baseSig action <- compileConstructor baseCtx
@@ -3479,6 +3544,6 @@ compileForBlock keepTypes typed copies cc c =
 collectionErrors :: CompiledCollection -> [(T.Text, Err)]
 collectionErrors (CompiledCollection cs) = concat
   [ [(ccName c <> "." <> k, e) | (k, Left e) <- M.toList (ccStorage c)]
-    ++ [(ccName c <> "." <> k, e) | (k, Left e) <- M.toList (ccFuns c)]
+    ++ [(ccName c <> "." <> k, e) | ((k, _), Left e) <- M.toList (ccFuns c)]
     ++ [(ccName c <> ".constructor", e) | Left e <- [ccConstructor c]]
   | c <- M.elems cs ]

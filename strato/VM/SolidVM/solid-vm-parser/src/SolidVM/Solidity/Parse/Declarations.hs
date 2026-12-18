@@ -107,13 +107,10 @@ solidityContract = do
       }
   where
     parseOverloads :: SolidVM.Func -> SolidVM.Func -> SolidVM.Func
-    parseOverloads new old = do
-      let oldParamTypes = fmap snd $ SolidVM._funcArgs old
-          newParamTypes = fmap snd $ SolidVM._funcArgs new
-          overloadParamTypes = concatMap (\x -> [fmap snd $ SolidVM._funcArgs x]) $ SolidVM._funcOverload old
-       in if ((oldParamTypes == newParamTypes) || (newParamTypes `elem` overloadParamTypes))
-            then throw (InvalidArguments ("Function is already defined with similar params.") $ "(" ++ intercalate ", " [maybe "<unnamed>" labelToString name | (name, _) <- SolidVM._funcArgs new] ++ ")")
-            else old {SolidVM._funcOverload = SolidVM._funcOverload old ++ [new]}
+    parseOverloads new old
+      | SolidVM.overloadParams new `elem` map SolidVM.overloadParams (old : SolidVM._funcOverload old) =
+          throw (InvalidArguments ("Function is already defined with similar params.") $ "(" ++ intercalate ", " [maybe "<unnamed>" labelToString name | (name, _) <- SolidVM._funcArgs new] ++ ")")
+      | otherwise = old {SolidVM._funcOverload = SolidVM._funcOverload old ++ [new]}
 
 -- | Parses a free function
 solidityFreeFunction :: SolidityParser SourceUnit

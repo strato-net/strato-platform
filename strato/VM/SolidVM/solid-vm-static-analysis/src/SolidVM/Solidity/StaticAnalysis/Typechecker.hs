@@ -12,6 +12,7 @@ module SolidVM.Solidity.StaticAnalysis.Typechecker
   , showType
   , expressionType
   , isIntegerLiteral
+  , argumentOrigin
   )
 where
 
@@ -19,9 +20,10 @@ import Control.Exception (throw)
 import Control.Applicative ((<|>))
 import Control.Arrow ((&&&))
 import Control.Lens hiding (enum)
-import Control.Monad (forM, msum)
+import Control.Monad (forM, guard, msum)
 import Control.Monad.Reader
 import Control.Monad.Trans.State
+import Data.Bits (shiftR, xor, (.&.), (.|.))
 import Data.Bool (bool)
 import Data.Either (isRight)
 import Data.Foldable (traverse_)
@@ -40,6 +42,7 @@ import qualified SolidVM.Model.CodeCollection.Contract as Con
 import SolidVM.Model.SolidString
 import SolidVM.Model.Type (Type)
 import qualified SolidVM.Model.Type as SVMType
+import qualified SolidVM.Solidity.Parse.Fast.Types as Types
 import SolidVM.Solidity.StaticAnalysis.Types
 import Text.Read (readMaybe)
 import Blockchain.VM.SolidException
@@ -55,6 +58,58 @@ isIntegerLiteral = \case
   Binary _ operator a b | operator `elem` ["+", "-", "*", "/", "%", "**", "|", "&", "^", "<<", ">>"] ->
     isIntegerLiteral a && isIntegerLiteral b
   _ -> False
+
+-- A negative constant requires int. If the sign is unknown both overloads
+-- remain candidates. Never expand a power or left shift during type checking.
+literalSign :: Expression -> Maybe Integer
+literalSign (InlineBoundsCheck _ _ _ e) = literalSign e
+literalSign (Unitary _ "-" e) = negate <$> literalSign e
+literalSign (Binary _ "*" l r) = (*) <$> literalSign l <*> literalSign r
+literalSign (Binary _ "<<" l r) | Just n <- constantInteger r, n >= 0 = literalSign l
+literalSign (Binary _ "**" l r) = do
+  base <- literalSign l
+  power <- constantInteger r
+  guard (power >= 0)
+  pure $ if power == 0 then 1 else if odd power then base else abs base
+literalSign e = signum <$> constantInteger e
+
+constantInteger :: Expression -> Maybe Integer
+constantInteger (NumberLiteral _ n unit) = Just $ n * case unit of
+  Just Szabo -> 10 ^ (12 :: Int)
+  Just Finney -> 10 ^ (15 :: Int)
+  Just Ether -> 10 ^ (18 :: Int)
+  _ -> 1
+constantInteger (InlineBoundsCheck _ _ _ e) = constantInteger e
+constantInteger (Unitary _ "-" e) = negate <$> constantInteger e
+constantInteger (Binary _ operator l r) = do
+  x <- constantInteger l
+  y <- constantInteger r
+  case operator of
+    "+" -> Just (x + y)
+    "-" -> Just (x - y)
+    "*" -> Just (x * y)
+    "/" | y /= 0 -> Just (x `div` y)
+    "%" | y /= 0 -> Just (x `rem` y)
+    "|" -> Just (x .|. y)
+    "&" -> Just (x .&. y)
+    "^" -> Just (xor x y)
+    ">>" | y >= 0 -> Just (shiftR x (fromInteger $ min y $ toInteger (maxBound :: Int)))
+    _ -> Nothing
+constantInteger _ = Nothing
+
+argumentOrigin :: (Expression -> Maybe Type) -> Expression -> SVMType.ArgumentOrigin
+argumentOrigin _ e | isIntegerLiteral e =
+  let sign = if literalSign e == Just (-1) then Just True else Nothing
+  in SVMType.Declared (SVMType.Int sign Nothing)
+argumentOrigin _ StringLiteral{} = SVMType.Literal
+argumentOrigin _ HexaLiteral{} = SVMType.Literal
+argumentOrigin _ ArrayExpression{} = SVMType.Literal
+argumentOrigin _ (FunctionCall _ (Variable _ n) _) | Just t <- Types.builtin n = SVMType.Declared t
+argumentOrigin infer e = case infer e of
+  Just (SVMType.Int Nothing _) -> SVMType.FromValue
+  Just SVMType.Variadic -> SVMType.FromValue
+  Just t -> SVMType.Declared t
+  Nothing -> SVMType.FromValue
 
 expressionType :: CodeCollection -> Contract -> M.Map SolidString SVMType.Type -> Expression -> Maybe SVMType.Type
 expressionType cc ct locals expression = concrete result
@@ -283,18 +338,13 @@ lookupError name = do
   where
     f (t, ft, _) = (t, indexedTypeType ft)
 
-functionType :: CodeCollectionF a -> a -> SolidString -> FuncF a -> TypeF' a
-functionType cc x name f =
+functionType :: a -> FuncF a -> TypeF' a
+functionType x f =
   let ind a = Static (indexedTypeType $ snd a) x
       fArgs = toType' ind x $ _funcArgs f
       fRets = toType' ind x $ _funcVals f
       fArgNames = fst <$> _funcArgs f
-      overloads = case M.lookup name $ _flFuncs cc of
-        Just freeFunc ->
-          (functionType cc x name <$> _funcOverload f)
-            ++ [functionType cc x name freeFunc]
-            ++ (functionType cc x name <$> _funcOverload freeFunc)
-        Nothing -> functionType cc x name <$> _funcOverload f
+      overloads = functionType x <$> _funcOverload f
    in Function fArgs fRets x overloads fArgNames False
 
 modifierType :: a -> ModifierF a -> TypeF' a
@@ -313,11 +363,11 @@ eventType x f =
       fArgNames = Just . textToLabel . _eventLogName <$> _eventLogs f
    in Function fArgs fRets x [] fArgNames False
 
-filterFuncs :: Annotated CodeCollectionF -> SourceAnnotation Text -> SolidString -> Annotated FuncF -> [Visibility] -> Type'
-filterFuncs cc x name f visibilities = case f ^. funcVisibility of
+filterFuncs :: SourceAnnotation Text -> SolidString -> Annotated FuncF -> [Visibility] -> Type'
+filterFuncs x name f visibilities = case f ^. funcVisibility of
   Just v | v `elem` visibilities ->
     bottom $ "cannot access function " <> labelToText name <> " because it is marked as " <> tShowVisibility v <$ x
-  _ -> functionType cc x name $ ("" <$) <$> f
+  _ -> functionType x $ ("" <$) <$> f
 
 getParentsAnnotated :: Annotated CodeCollectionF -> Annotated ContractF -> Maybe [Annotated ContractF]
 getParentsAnnotated cc c = either (const Nothing) (Just . map (fmap . fmap $ const "")) $
@@ -389,7 +439,7 @@ lookupContractFunction x cName fName = do
                     )
                       <$ x
           Just ConstantDecl {..} -> pure $ Static _constType x
-        Just f -> pure . filterFuncs cc x fName f $
+        Just f -> pure . filterFuncs x fName f $
           case filter (\(Using n _ _ _) -> n == cName) $ ctract ^. usings ++ cc ^. flUsings of
             [] -> case c ^. contractType of
               LibraryType -> [Private]  -- Library internal functions are callable directly
@@ -924,7 +974,7 @@ typecheckMember (Static (SVMType.UnknownLabel "super") x) method = do
       [] -> bottom $ "cannot use super without a parent contract" <$ x
       ps -> case M.lookup method . _functions $ last ps of
         Nothing -> bottom $ ("super does not have a function called " <> labelToText method) <$ x
-        Just f -> filterFuncs cc x method f $ Private
+        Just f -> filterFuncs x method f $ Private
           : (bool [External] [] $ maybe False (== method) mf)
 typecheckMember (Static e@(SVMType.Enum _ enum mNames) x) n = do
   names <- case mNames of
@@ -1029,8 +1079,8 @@ typecheckMember t@(Static svmType x) n = do
       pure $ pickType' x results
 typecheckMember x n = pure . bottom $ ("Unknown member: " <> showType' x <> "." <> labelToText n) <$ context' x
 
-typecheckFuncs :: Annotated CodeCollectionF -> SourceAnnotation Text -> SolidString -> Annotated FuncF -> Annotated FuncF -> Type'
-typecheckFuncs cc x n f g = runIdentity $ typecheck' (Rules False True False) ignoreTops (functionType cc x n f) (functionType cc x n g)
+typecheckFuncs :: SourceAnnotation Text -> Annotated FuncF -> Annotated FuncF -> Type'
+typecheckFuncs x f g = runIdentity $ typecheck' (Rules False True False) ignoreTops (functionType x f) (functionType x g)
 
 getConstructorType' :: MonadReader R m => SourceAnnotation Text -> SolidString -> m Type'
 getConstructorType' x l = do
@@ -1146,7 +1196,7 @@ checkOverrides cc c funcName f =
       parentsWithSameFunc = filter ((`notElem` grandparents) . fst) parentsWithSameFunc'
    in case parentsWithSameFunc of
         [] -> case mOs of
-          Nothing -> functionType cc ctx funcName f
+          Nothing -> functionType ctx f
           Just _ -> bottom $ "Function " <> tFuncName <> " is declared override, but none of its parents have a function by the same name" <$ ctx
         ps@((n, (parent, p)) : _) -> case mOs of
           Nothing ->
@@ -1161,7 +1211,7 @@ checkOverrides cc c funcName f =
                 <$ ctx
           Just [] -> case S.toList . S.fromList $ fst <$> ps of
             [_] -> if p ^. funcVirtual || parent ^. contractType == InterfaceType
-                    then typecheckFuncs cc ctx funcName f p
+                    then typecheckFuncs ctx f p
                     else bottom $
                       T.concat
                         [ "Function ",
@@ -1189,7 +1239,7 @@ checkOverrides cc c funcName f =
                         (o, Nothing) -> (o : ns, vs, es)
                         (o, Just (_, f')) ->
                           if f' ^. funcVirtual
-                            then case typecheckFuncs cc ctx funcName f f' of
+                            then case typecheckFuncs ctx f f' of
                               Bottom e -> (ns, vs, (o, e) : es)
                               _ -> (ns, vs, es)
                             else (ns, o : vs, es)
@@ -1197,7 +1247,7 @@ checkOverrides cc c funcName f =
                     ([], [], [])
                     $ zip os parentFuncs
              in case invalidParentFuncs of
-                  ([], [], []) -> functionType cc ctx funcName f
+                  ([], [], []) -> functionType ctx f
                   (ns, vs, es) ->
                     let nMsg =
                           T.concat
@@ -1864,10 +1914,9 @@ getFunctionByNameRecursively name ctx = do
   cName <- asks $ _contractName . contract
   recursively ctx $ do
     c <- asks contract
-    cc <- asks codeCollection
     let isParent = cName /= c ^. contractName
     case M.lookup name $ c ^. functions of
-      Just theFunc -> pure $ filterFuncs cc ctx name theFunc $ External : bool [] [Private] isParent
+      Just theFunc -> pure $ filterFuncs ctx name theFunc $ External : bool [] [Private] isParent
       Nothing -> case M.lookup name $ c ^. events of
         Just theEvent -> pure $ eventType ctx theEvent
         Nothing -> pure . bottom $ "Unknown variable " <> labelToText name <$ ctx
@@ -1883,7 +1932,7 @@ getModifierByNameRecursively funcName name ctx = recursively ctx $ do
         Just c' -> if funcName /= "constructor"
           then pure . bottom $ "Parent constructors can only be invoked from the contract's constructor" <$ ctx
           else case c' ^. constructor of
-            Just f -> pure $ functionType cc ctx name f
+            Just f -> pure $ functionType ctx f
             Nothing -> pure $ Function (Unit ctx) (Unit ctx) ctx [] [] False
         Nothing -> pure . bottom $ "Could not find contract modifier " <> labelToText name <$ ctx
 
@@ -1953,7 +2002,7 @@ getVarTypeByName' name ctx = do
                              ]
                 Nothing -> pure $ do
                   case M.lookup name $ _flFuncs cc of
-                    Just f -> functionType cc ctx name f
+                    Just f -> functionType ctx f
                     Nothing -> b
             t -> pure t
   where

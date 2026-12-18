@@ -31,7 +31,7 @@ data IndexedType = IndexedType
   , indexedTypeType :: Type
   , indexedTypeLocation :: Maybe Location  -- memory/storage/calldata annotation
   }
-  deriving (Eq, Show, Generic, NFData)
+  deriving (Eq, Ord, Show, Generic, NFData)
 
 -- instance ToJSON Person where
 --     -- this generates a Value

@@ -37,7 +37,7 @@ import qualified SolidVM.Model.CodeCollection.Statement as S
 import SolidVM.Model.Storable (BasicValue (BDefault), StoragePath (..), StoragePathPiece (..))
 import qualified SolidVM.Model.Type as Ty
 import qualified SolidVM.Solidity.Parse.Fast.Types as Types
-import SolidVM.Solidity.StaticAnalysis.Typechecker (expressionType, isIntegerLiteral)
+import SolidVM.Solidity.StaticAnalysis.Typechecker (expressionType, isIntegerLiteral, argumentOrigin)
 import qualified SolidVM.Runtime as Runtime
 import SolidVM.Core hiding (Fun(..))
 import SolidVM.SourceCode
@@ -103,9 +103,9 @@ renderAccepted :: Maybe T.Text -> CodeCollection -> CompiledCollection -> IO T.T
 renderAccepted selection cc collection = do
   let contracts' = M.elems (colContracts collection)
       entries = [f | c <- contracts', Right f <- ccConstructor c : M.elems (ccFuns c)]
-      extra = [f | contract <- M.elems (cc ^. contracts),
-        (n, declaration) <- M.toList (cc ^. flFuncs),
-        Right f <- [compileFunction (mkCtx cc contract) n declaration]]
+      extra = [f | (n, declaration) <- M.toList (cc ^. flFuncs),
+        variant <- declaration : (declaration ^. funcOverload),
+        Right f <- [compileFunction (mkCtx cc mempty) n variant]]
         ++ [f | base <- M.elems (getTopLevelAbstracts cc),
           FunEntry _ (Right f) _ <- M.elems (cFuns (mkCtx cc base))]
         ++ [f | contract <- M.elems (cc ^. contracts),
