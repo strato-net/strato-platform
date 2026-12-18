@@ -115,6 +115,7 @@ import qualified SolidVM.Model.Type as SVMType
 import SolidVM.Model.Value
 import SolidVM.Solidity.Parse.ParserTypes
 import qualified SolidVM.Solidity.Parse.Fast.Parser as Fast
+import qualified SolidVM.Solidity.Parse.Fast.Types as Types
 import SolidVM.Solidity.Parse.UnParser hiding (sortWith)
 import System.Environment (lookupEnv)
 import System.IO.Unsafe (unsafePerformIO)
@@ -432,7 +433,7 @@ callReturnEnv blockData codeAddress sender' proposer' availableGas origin' txHas
     argVals <- argsToVals argExps
 
     maybeVal <-
-      call' sender' codeAddress (fromMaybe CC.DefaultCall mFuncCallType) (textToLabel funcName) argVals
+      call' sender' codeAddress (fromMaybe CC.DefaultCall mFuncCallType) (textToLabel funcName) argExps argVals
 
     finalAct <- Mod.get (Mod.Proxy @Action)
     finalEvs <- Mod.get (Mod.Proxy @(Q.Seq Event))
@@ -463,9 +464,10 @@ call' ::
   Address ->
   CC.FunctionCallType ->
   SolidString ->
+  CC.ArgList ->
   ValList ->
   m (Maybe Value)
-call' from to' fnCalltype functionName valList = do
+call' from to' fnCalltype functionName argExps valList = do
   currentCall <- getCurrentCallInfoIfExists
   (isExternal, storageAddress, codeAddress) <- case fnCalltype of
     CC.DelegateCall -> return (True, from, to')
@@ -562,16 +564,16 @@ call' from to' fnCalltype functionName valList = do
         -- An overloaded name runs the function that matches the arguments.
         (matched, vals, validation) <-
           if not overloadDispatch || null (CC._funcOverload theFunction)
-            then pure (theFunction, resolvedValList, NeedsValidation)
-            else validateFunctionArguments cc contract theFunction resolvedValList >>= \case
+            then pure (theFunction, resolvedValList, NeedsValidation argExps)
+            else validateFunctionArguments cc contract functionName' argExps theFunction resolvedValList >>= \case
               Just (overload, vals') -> pure (overload, vals', validatedCallMode overload vals')
-              Nothing -> pure (theFunction, resolvedValList, NeedsValidation)
+              Nothing -> pure (theFunction, resolvedValList, NeedsValidation argExps)
         pure . bool id (pushSender from) shouldPushSender $
           runTheCallValidated validation storageAddress codeAddress contract functionName' hsh cc matched vals currentReadOnly False
       -- Handles .call() and .delegatecall() logic
       (Just declared, _) -> do
         theFunction <- reachable declared
-        validateFunctionArguments cc contract theFunction valList >>= \case
+        validateFunctionArguments cc contract functionName' argExps theFunction valList >>= \case
           Just (theFunction', valList') -> do
             resolvedValList <-
               if fnCalltype == CC.DelegateCall
@@ -580,7 +582,7 @@ call' from to' fnCalltype functionName valList = do
             let validation =
                   if fnCalltype == CC.DelegateCall && not shouldPushSender
                     then validatedCallMode theFunction valList'
-                    else NeedsValidation
+                    else NeedsValidation []
             pure . bool id (pushSender from) shouldPushSender $
               runTheCallValidated validation storageAddress codeAddress contract functionName' hsh cc theFunction' resolvedValList currentReadOnly False
           _ -> case lookupFunction "fallback" of
@@ -666,9 +668,6 @@ call' from to' fnCalltype functionName valList = do
         SAddress a _ -> Just $ MS.Index $ BC.pack $ show a
         SBool b -> Just $ MS.Index $ bool "false" "true" b
         _ -> Nothing
-
-callWithResult :: MonadSM m => Address -> Address -> CC.FunctionCallType -> SolidString -> ValList -> m (Maybe Value)
-callWithResult from to fnCalltype functionName valList = call' from to fnCalltype functionName valList
 
 logFunctionCall :: MonadSM m => ValList -> Address -> CC.Contract -> SolidString -> m (Maybe Value) -> m (Maybe Value)
 logFunctionCall args address contract functionName f = do
@@ -1459,10 +1458,10 @@ expToVar' x@(CC.MemberAccess _ expr name) = do
     (SNULL, "push") -> case var of
       Constant r -> pure . Constant $ SPush r Nothing
       _ -> pure . Constant $ SPush (SArray undeterminedType V.empty) (Just var)
-    (SArray _ theVector, "length") -> return $ Constant $ SInteger $ fromIntegral $ V.length theVector
-    (SString s, "length") -> Constant . SInteger . fromIntegral <$> Metered.stringLength (T.pack s)
-    (SBytes bs, "length") -> return . Constant . SInteger . fromIntegral $ B.length bs
-    (SNULL, "length") -> return . Constant $ SInteger 0
+    (SArray _ theVector, "length") -> return $ Constant $ SUnsigned $ fromIntegral $ V.length theVector
+    (SString s, "length") -> Constant . SUnsigned . fromIntegral <$> Metered.stringLength (T.pack s)
+    (SBytes bs, "length") -> return . Constant . SUnsigned . fromIntegral $ B.length bs
+    (SNULL, "length") -> return . Constant $ SUnsigned 0
     (SReference p, itemName) -> placeIn var (MS.snoc p $ MS.Field $ BC.pack $ labelToString itemName) (Just itemName)
     ((SUserDefined alias notSure actualType), "wrap") -> return . Constant $ (SUserDefined alias notSure actualType) -- return $ Constant . SUserDefined alias val actualType
     (SNULL, _) -> return $ Constant SNULL
@@ -1740,7 +1739,7 @@ expToVar' (CC.FunctionCall _ e args) = do
       let passByRefEnabled = not (Conf.networkID (networkConfig ethConf) == 114784819836269 && currentBlockNum < heliumPassByRefForkBlock)
       let argVars = if passByRefEnabled then argVarsRaw else []
       case e of -- FunctionCall Special Case when calling a function via Member Access
-        (CC.MemberAccess _ (CC.Variable _ "Util") _) -> regularFunctionCall e argVals argVars Nothing --Because of the hardcoded Util functions
+        (CC.MemberAccess _ (CC.Variable _ "Util") _) -> regularFunctionCall e args argVals argVars Nothing --Because of the hardcoded Util functions
         (CC.MemberAccess ctx' expr name) -> do
           var1 <- expToVar expr
           val1 <- getMemberBase var1
@@ -1776,7 +1775,7 @@ expToVar' (CC.FunctionCall _ e args) = do
                     (SString fname : a) -> (fname, a)
                     _ -> throw (TypeError "delegate call needs first argument to be a string" $ intercalate ", " (map unparseExpression args))
               fromAddress <- getCurrentAddress
-              res <- callWithResult fromAddress toAddress CC.DelegateCall (stringToLabel funcName) args'
+              res <- call' fromAddress toAddress CC.DelegateCall (stringToLabel funcName) (drop 1 args) args'
               case res of
                 Just a -> return $ Constant a
                 Nothing -> return $ Constant SNULL
@@ -1785,7 +1784,7 @@ expToVar' (CC.FunctionCall _ e args) = do
                     (SString fname : as) -> (fname, as)
                     _ -> throw (TypeError "call needs first argument to be a string" $ intercalate ", " (map unparseExpression args))
               fromAddress <- getCurrentAddress
-              res <- callWithResult fromAddress toAddress CC.RawCall (stringToLabel funcName) args'
+              res <- call' fromAddress toAddress CC.RawCall (stringToLabel funcName) (drop 1 args) args'
               case res of
                 -- TODO: call() should return (bool, variadic)... (Constant BBool , Constant a)
                 Just a -> return $ Constant a
@@ -1795,15 +1794,15 @@ expToVar' (CC.FunctionCall _ e args) = do
                     (SString fname : a) -> (fname, a)
                     _ -> throw (TypeError "staticcall needs first argument to be a string" $ intercalate ", " (map unparseExpression args))
               fromAddress <- getCurrentAddress
-              res <- withStaticCallInfo $ callWithResult fromAddress toAddress CC.RawCall (stringToLabel funcName) args'
+              res <- withStaticCallInfo $ call' fromAddress toAddress CC.RawCall (stringToLabel funcName) (drop 1 args) args'
               case res of
                 Just a -> return $ Constant a
                 Nothing -> return $ Constant SNULL
-            (SAddress addr _, itemName) -> regularFunctionCall e argVals argVars $ Just (return $ Constant $ SContractItem addr itemName)
+            (SAddress addr _, itemName) -> regularFunctionCall e args argVals argVars $ Just (return $ Constant $ SContractItem addr itemName)
             (SDecimal v, "truncate") -> case argVals of
               (SIntegral n:_) -> return . Constant $ SDecimal $ roundTo' truncate (fromInteger n) v
               _ -> throw (InvalidArguments ("truncate() called with non-integer value as argument") (format (map renderValueShallow argVals)))
-            (SContractDef _, _) -> regularFunctionCall e argVals argVars Nothing
+            (SContractDef _, _) -> regularFunctionCall e args argVals argVars Nothing
             _ -> do
               ctrct <- getCurrentContract
               cc <- snd <$> getCurrentCodeCollection
@@ -1812,14 +1811,14 @@ expToVar' (CC.FunctionCall _ e args) = do
                     (flip M.lookup contracts . CC._usingContract)
                     (ctrct ^. CC.usings ++ cc ^. CC.flUsings)
               case mapMaybe (\y -> y <$ M.lookup name (y ^. CC.functions)) usingContracts of
-                [] -> regularFunctionCall e argVals argVars Nothing
+                [] -> regularFunctionCall e args argVals argVars Nothing
                 c:_ -> regularFunctionCall
                   (CC.MemberAccess ctx' (CC.Variable ctx' $ c ^. CC.contractName) name)
-                  (val1 : argVals) (var1 : argVars) Nothing
-        _ -> regularFunctionCall e argVals argVars Nothing
+                  (expr : args) (val1 : argVals) (var1 : argVars) Nothing
+        _ -> regularFunctionCall e args argVals argVars Nothing
       where
-        regularFunctionCall :: MonadSM m => CC.Expression -> ValList -> [Variable] -> Maybe (m Variable) -> m Variable
-        regularFunctionCall expr argVals argVars mSCI = do
+        regularFunctionCall :: MonadSM m => CC.Expression -> CC.ArgList -> ValList -> [Variable] -> Maybe (m Variable) -> m Variable
+        regularFunctionCall expr argExps argVals argVars mSCI = do
           var <- case mSCI of
             Just sci -> sci
             Nothing -> expToVar' expr
@@ -1829,13 +1828,13 @@ expToVar' (CC.FunctionCall _ e args) = do
               case (val', last pieces) of
                 (SContract _ toAddress, MS.Field funcName) -> do
                   fromAddress <- getCurrentAddress
-                  res <- callWithResult fromAddress toAddress CC.DefaultCall (stringToLabel $ BC.unpack funcName) argVals
+                  res <- call' fromAddress toAddress CC.DefaultCall (stringToLabel $ BC.unpack funcName) argExps argVals
                   case res of
                     Just v -> return $ Constant $ v
                     Nothing -> return $ Constant SNULL
                 (SAddress toAddress _, MS.Field funcName) -> do
                   fromAddress <- getCurrentAddress
-                  res <- callWithResult fromAddress toAddress CC.DefaultCall (stringToLabel $ BC.unpack funcName) argVals
+                  res <- call' fromAddress toAddress CC.DefaultCall (stringToLabel $ BC.unpack funcName) argExps argVals
                   case res of
                     Just v -> return $ Constant $ v
                     Nothing -> return $ Constant SNULL
@@ -1850,18 +1849,18 @@ expToVar' (CC.FunctionCall _ e args) = do
               res <- case M.lookup funcName $ contract' ^. CC.functions of
                 Just func -> if (CC._funcIsFree func)
                   then do
-                    validateFunctionArguments cc contract' func argVals >>= \case
+                    validateFunctionArguments cc contract' funcName argExps func argVals >>= \case
                       Just (mo, argVals') -> runTheCallWithVars address codeAddr contract' funcName hsh cc mo argVals' argVars (validatedCallMode func argVals') ro True
-                      Nothing -> runTheCallWithVars address codeAddr contract' funcName hsh cc func argVals argVars NeedsValidation ro True
+                      Nothing -> runTheCallWithVars address codeAddr contract' funcName hsh cc func argVals argVars (NeedsValidation argExps) ro True
                   else do
-                    validateFunctionArguments cc contract' func argVals >>= \case
+                    validateFunctionArguments cc contract' funcName argExps func argVals >>= \case
                       Just (mo, argVals') -> runTheCallWithVars address codeAddr contract' funcName hsh cc mo argVals' argVars (validatedCallMode func argVals') ro False
                       Nothing -> case M.lookup funcName $ cc ^. CC.flFuncs of
                         Just ff -> do
-                          validateFunctionArguments cc contract' ff argVals >>= \case
+                          validateFunctionArguments cc contract' funcName argExps ff argVals >>= \case
                             Just (mo, argVals') -> runTheCallWithVars address codeAddr contract' funcName hsh cc mo argVals' argVars (validatedCallMode ff argVals') ro True
-                            Nothing -> runTheCallWithVars address codeAddr contract' funcName hsh cc func argVals argVars NeedsValidation ro False
-                        Nothing -> runTheCallWithVars address codeAddr contract' funcName hsh cc func argVals argVars NeedsValidation ro False
+                            Nothing -> runTheCallWithVars address codeAddr contract' funcName hsh cc func argVals argVars (NeedsValidation argExps) ro False
+                        Nothing -> runTheCallWithVars address codeAddr contract' funcName hsh cc func argVals argVars (NeedsValidation argExps) ro False
                 Nothing -> throw (UnknownFunction "regularFunctionCall/SFunction" (labelToString funcName))
               return . Constant . fromMaybe SNULL $ res
             Constant (SStructDef structName) -> do
@@ -1984,11 +1983,11 @@ expToVar' (CC.FunctionCall _ e args) = do
               Constant . SString <$> Builtin.contractCode codeSnippets -- Discourage creating/calling contract instances willy nilly
             Constant (SContractItem address itemName) -> do
               from <- getCurrentAddress
-              result <- callWithResult from address CC.DefaultCall itemName argVals
+              result <- call' from address CC.DefaultCall itemName argExps argVals
               return . Constant . fromMaybe SNULL $ result
             Constant (SContractFunction address functionName) -> do
               from <- getCurrentAddress
-              result <- callWithResult from address CC.DefaultCall functionName argVals
+              result <- call' from address CC.DefaultCall functionName argExps argVals
               return . Constant . fromMaybe SNULL $ result
             Constant (SEnum enumName) -> do
               case argVals of
@@ -2139,7 +2138,7 @@ evaluateAddressMember a True funcName = return $ Constant $ SContractFunction a 
 evaluateAddressMember a False itemName = do
   --return $ Constant $ SContractItem addr itemName
   from <- getCurrentAddress
-  result <- callWithResult from a CC.DefaultCall itemName []
+  result <- call' from a CC.DefaultCall itemName [] []
   return . Constant . fromMaybe SNULL $ result
 
 defaultToInt :: Value -> Value
@@ -2696,7 +2695,7 @@ runTheConstructors from to hsh cc contractName' argVals' = do
 
   argVals <- case contract' ^. CC.constructor of
     Nothing -> pure argVals'
-    Just theConstructor -> validateFunctionArguments cc contract' theConstructor argVals' >>= \case
+    Just theConstructor -> validateFunctionArguments cc contract' "<constructor>" [] theConstructor argVals' >>= \case
       Just (_, vals) -> pure vals
       Nothing -> throw (InvalidArguments "constructor arguments don't match" (format (contractName', map renderValueShallow argVals')))
 
@@ -2973,7 +2972,7 @@ runTheCall ::
   Bool ->
   m ([(Maybe SolidString, CC.IndexedType)], Maybe Value)
 runTheCall addr cAddr cont fName h coll func vals r f = (func ^. CC.funcVals,) <$>
-  runTheCallWithVars addr cAddr cont fName h coll func vals [] NeedsValidation r f
+  runTheCallWithVars addr cAddr cont fName h coll func vals [] (NeedsValidation []) r f
 
 runTheCallValidated ::
   MonadSM m =>
@@ -2992,12 +2991,12 @@ runTheCallValidated ::
 runTheCallValidated validation addr cAddr cont fName h coll func vals r f = (func ^. CC.funcVals,) <$>
   runTheCallWithVars addr cAddr cont fName h coll func vals [] validation r f
 
-data CallValidation = NeedsValidation | AlreadyValidated
+data CallValidation = NeedsValidation CC.ArgList | AlreadyValidated
 
 validatedCallMode :: CC.Func -> ValList -> CallValidation
 validatedCallMode original vals
   | null (CC._funcOverload original) && not (any isReference vals) = AlreadyValidated
-  | otherwise = NeedsValidation
+  | otherwise = NeedsValidation []
   where
     isReference SReference{} = True
     isReference _ = False
@@ -3107,7 +3106,7 @@ runTheCallWithVars address' codeAddr contract' funcName hsh cc theFunction argVa
 
   argVals <- case validation of
     AlreadyValidated -> pure argVals'
-    NeedsValidation -> validateFunctionArguments cc contract' theFunction argVals' >>= \case
+    NeedsValidation argExps -> validateFunctionArguments cc contract' funcName argExps theFunction argVals' >>= \case
       Just (_, av) -> pure av
       Nothing ->
         let mismatchInfo = formatArgMismatch $ zip argVals' (map (CC.indexedTypeType . snd) (CC._funcArgs theFunction))
@@ -3665,21 +3664,83 @@ solidVMExceptionHandler catchBlockMap ex =
           res <- runStatementBlock block
           return res
 
+-- A literal may fit several parameter types. A typed integer may only widen
+-- to a type that can represent its full range, regardless of its current value.
+acceptsArgument :: Maybe SVMType.Type -> Value -> SVMType.Type -> Bool
+acceptsArgument _ _ SVMType.Variadic = True
+acceptsArgument Nothing (SIntegral n) (SVMType.Int signed width) =
+  let bound = 2 ^ (8 * fromMaybe 32 width - if signed == Just True then 1 else 0)
+  in n >= (if signed == Just True then negate bound else 0) && n < bound
+acceptsArgument (Just (SVMType.Int src w)) _ (SVMType.Int dst w') =
+  let a = fromMaybe 32 w
+      b = fromMaybe 32 w'
+  in if src == dst then a <= b else src == Just False && dst == Just True && a < b
+acceptsArgument _ (SIntegral _) SVMType.Decimal = True
+acceptsArgument _ (SIntegral _) _ = False
+acceptsArgument _ _ SVMType.Int{} = False
+acceptsArgument (Just (SVMType.Address payable)) _ (SVMType.Address required) = payable || not required
+acceptsArgument Nothing (SString s) (SVMType.Bytes _ width) = fitsBytes width (DT.encodeUtf8 $ T.pack s)
+acceptsArgument Nothing (SBytes bs) (SVMType.Bytes _ width) = fitsBytes width bs
+acceptsArgument (Just SVMType.String{}) _ SVMType.Bytes{} = False
+acceptsArgument (Just (SVMType.Bytes _ a)) _ (SVMType.Bytes _ b) = case (a, b) of
+  (Just n, Just m) -> n <= m
+  _ -> a == b
+acceptsArgument (Just (SVMType.Array src n)) _ (SVMType.Array dst m) =
+  n == m && SVMType.typeEquals src dst
+acceptsArgument _ _ _ = True
+
+fitsBytes :: Integral n => Maybe n -> B.ByteString -> Bool
+fitsBytes width bs = maybe True ((B.length bs <=) . fromIntegral) width
+
+-- Keep the caller's expression types until dispatch. Never evaluate an
+-- argument again, including when a variadic argument supplied several values.
+overloadArguments :: MonadSM m => CC.ArgList -> ValList -> m [SVMType.Type -> Bool]
+overloadArguments exprs vals = do
+  frame <- getCurrentCallInfoIfExists
+  let local (TypedVariable t _) = Just t
+      local (Variable t _) = Just t
+      local _ = Nothing
+      infer f = expressionType (codeCollection f) (currentContract f) (M.mapMaybe local $ NE.head $ localVariables f)
+      declared (CC.FunctionCall _ (CC.Variable _ n) _) | Just t <- Types.builtin n = Just t
+      declared e = case frame >>= (`infer` e) of
+        Just (SVMType.Int Nothing _) -> Nothing
+        Just SVMType.Variadic -> Nothing
+        t -> t
+      accepts (Just e) v | isIntegerLiteral e = acceptsArgument Nothing v
+      accepts (Just CC.StringLiteral{}) v = acceptsArgument Nothing v
+      accepts (Just CC.HexaLiteral{}) v = acceptsArgument Nothing v
+      accepts (Just CC.ArrayExpression{}) v = acceptsArgument Nothing v
+      accepts expr v = acceptsArgument (Just $ fromMaybe (typeOfValue v) (expr >>= declared)) v
+  pure $ zipWith accepts (map Just exprs ++ repeat Nothing) vals
+
 -- checks if an argument list is valid for a given function signature
-validateFunctionArguments:: MonadSM m => CC.CodeCollection -> CC.Contract -> CC.Func -> ValList -> m (Maybe (CC.Func, ValList))
-validateFunctionArguments cc contract' func argVals = mapM_ chargeInnerAggregates argVals >> checkFunc (func : CC._funcOverload func)
+validateFunctionArguments :: MonadSM m => CC.CodeCollection -> CC.Contract -> SolidString -> CC.ArgList -> CC.Func -> ValList -> m (Maybe (CC.Func, ValList))
+validateFunctionArguments cc contract' name exprs func argVals = do
+  mapM_ chargeInnerAggregates argVals
+  case CC._funcOverload func of
+    [] -> fmap (func,) <$> testMatch func
+    others -> do
+      actual <- overloadArguments exprs argVals
+      let matches f = compatible actual (map (CC.indexedTypeType . snd) $ CC._funcArgs f)
+          compatible _ [SVMType.Variadic] = True
+          compatible [] [] = True
+          compatible (a:as) (t:ts) = a t && compatible as ts
+          compatible _ _ = False
+      select Nothing (filter matches (func : others))
   where
-    checkFunc [] = pure Nothing
-    checkFunc (x:xs) = testMatch x >>= \case
-      Just argVals' -> pure $ Just (x, argVals')
-      Nothing -> checkFunc xs
+    select found [] = pure found
+    select found (f:fs) = testMatch f >>= \case
+      Nothing -> select found fs
+      Just vs -> case found of
+        Nothing -> select (Just (f {CC._funcOverload = []}, vs)) fs
+        Just _ -> throw (TypeError "ambiguous overload" (labelToString name))
     argValsLength = length argVals
     testMatch :: MonadSM m => CC.Func -> m (Maybe ValList)
     testMatch tf = mapArgValues tf >>= \case
       Nothing -> pure Nothing
       Just typedValues -> sequence <$> traverse marshalValue typedValues >>= \case
         Just vals' -> pure $ Just vals'
-        Nothing -> pure . bool Nothing (Just argVals) $ testValidVariadic tf
+        Nothing -> pure . bool Nothing (Just argVals) $ null (CC._funcOverload func) && testValidVariadic tf
     testValidVariadic :: CC.Func -> Bool
     testValidVariadic tf =
       case unsnoc (CC._funcArgs tf) of

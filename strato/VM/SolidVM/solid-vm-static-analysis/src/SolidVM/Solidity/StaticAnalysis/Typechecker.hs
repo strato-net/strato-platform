@@ -877,12 +877,12 @@ typecheckMember (Mutable t) member = do
     Static{} -> Mutable t'
     Top{} -> Mutable t'
     _ -> t'
-typecheckMember (Static (SVMType.Array _ _) x) "length" = pure . Mutable $ Static (SVMType.Int Nothing Nothing) x
+typecheckMember (Static (SVMType.Array _ _) x) "length" = pure . Mutable $ Static (SVMType.Int (Just False) Nothing) x
 typecheckMember (Static (SVMType.Array t _) x) "push" = pure . Sum $ Function (Static t x) (Unit x) x [] [] False
                                                                   :| [Function (Unit x) (Unit x) x [] [] False]
 typecheckMember (Static (SVMType.Array _ _) x) n = pure . bottom $ ("Unknown member of SVMType.Array: " <> labelToText n) <$ x
-typecheckMember (Static (SVMType.String _) x) "length" = pure $ Static (SVMType.Int Nothing Nothing) x
-typecheckMember (Static (SVMType.Bytes _ _) x) "length" = pure $ Static (SVMType.Int Nothing Nothing) x
+typecheckMember (Static (SVMType.String _) x) "length" = pure $ Static (SVMType.Int (Just False) Nothing) x
+typecheckMember (Static (SVMType.Bytes _ _) x) "length" = pure $ Static (SVMType.Int (Just False) Nothing) x
 typecheckMember (Static (SVMType.UnknownLabel "Util") x) "bytes32ToString" = pure $ Function (Static (SVMType.Bytes Nothing (Just 32)) x) (Static (SVMType.String Nothing) x) x [] [] False
 typecheckMember (Static (SVMType.UnknownLabel "Util") x) "b32" = pure $ Function (Static (SVMType.Bytes Nothing (Just 32)) x) (Static (SVMType.Bytes Nothing (Just 32)) x) x [] [] False
 typecheckMember (Static (SVMType.UnknownLabel "string") x) "concat" = pure $ Function (stringConcatArgs x) (Static (SVMType.String Nothing) x) x [] [] False

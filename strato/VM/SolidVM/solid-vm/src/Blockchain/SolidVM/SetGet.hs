@@ -232,7 +232,7 @@ declaredType cc contract (MS.StoragePath pieces) =
           _ -> pure ()
         descend owner element rest
       descend owner (SVMType.Array element _) (MS.Index _ : rest) = descend owner element rest
-      descend _ (SVMType.Array _ _) [MS.Field "length"] = Just (SVMType.Int Nothing Nothing)
+      descend _ (SVMType.Array _ _) [MS.Field "length"] = Just (SVMType.Int (Just False) Nothing)
       descend owner (SVMType.Struct _ name) rest = descend owner (SVMType.UnknownLabel name) rest
       descend _ (SVMType.UnknownLabel name) rest | prefix : names <- T.splitOn "." name, not (null names), Just ct <- M.lookup prefix (cc ^. CC.contracts) =
         descend ct (SVMType.UnknownLabel $ T.intercalate "." names) rest
@@ -433,7 +433,7 @@ placeIn parent path member = do
   if not forked || isJust declared
     then pure place
     else case (parent, member) of
-      (TypedVariable (SVMType.Array _ Nothing) _, Just "length") -> typedVariable (SVMType.Int Nothing Nothing) place
+      (TypedVariable (SVMType.Array _ Nothing) _, Just "length") -> typedVariable (SVMType.Int (Just False) Nothing) place
       (TypedVariable _ _, Just field) -> typedStructField parent "" field place
       (TypedVariable _ _, Nothing) -> typedElement parent place
       _ -> pure place
