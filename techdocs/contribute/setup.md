@@ -33,7 +33,7 @@ You need:
 
 - **git**
 - **Docker** with the Compose plugin. On Linux, run Docker as your own user (member of the `docker` group), not as root.
-- **Haskell Stack 2.15.1 or later**. Older versions can silently miss `BUILD_METADATA` changes with the project's GHC 9.8 compiler, leaving `strato-setup` with stale image tags. The minimum is enforced by `strato/stack.yaml`.
+- **Haskell Stack 2.15.1 or later**. The minimum is enforced by `strato/stack.yaml`.
 - **System libraries**: LevelDB, secp256k1, libsodium, libpq, librdkafka, xz/lzma, GMP, zlib, and `logrotate`.
 - **Node.js 22.12 or later, below 23**, only if you run the app backend or UI outside Docker. Both `app/backend/package.json` and `app/ui/package.json` declare `"node": ">=22.12 <23.0"`.
 - **OAuth client credentials** to run a node against the shared Keycloak. Request them at [support.blockapps.net](https://support.blockapps.net/). You don't need them if you run the node with `--localAuth` (see [Log in](#4-log-in)).
@@ -122,7 +122,7 @@ NIX=true make
 The default target does the following:
 
 1. Writes `BUILD_METADATA`: the version plus a content hash for each image.
-2. Runs `stack install` in `strato/`. This installs every Haskell executable to `~/.local/bin`, including `strato-setup`, `convoke`, the node processes and `solid-vm-cli`.
+2. Runs `stack install` in `strato/`. This installs every Haskell executable to `~/.local/bin`, including `strato-setup`, `convoke`, the node processes and `solid-vm-cli`. It also installs `BUILD_METADATA` to `~/.local/share/strato/`. The programs read that file when they run, so a new commit does not rebuild any Haskell package. `strato-setup` takes the image tags from it and refuses to set up a node without it. The node reports its `VERSION` from it, or `unknown` when the file is missing. To use another copy, set `STRATO_BUILD_METADATA` to its path. The strato image carries its own copy at `/etc/strato/BUILD_METADATA`.
 3. Installs the `bin/` scripts to `~/.local/bin`: `strato-login`, `strato-up`, `strato-down`, `strato-ps`, `strato-patch-app`, `strato-user-add`, `strato-snapshot` and `strato-logrotate`.
 4. Builds these Docker images: apex, nginx, postgrest, prometheus, smd, app-backend, app-ui, bridge, bridge-nginx, tracking, tracking-nginx, tracking-ui and local-auth.
 
