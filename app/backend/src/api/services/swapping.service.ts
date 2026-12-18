@@ -14,6 +14,7 @@ import {
   buildPoolList,
   fetchPoolTokenAddresses,
   fetchPoolBalances,
+  fetchPoolDepositState,
   buildTokenApprovalTx,
   getTradingVolume24hForPools,
   getTokenBalance,
@@ -35,6 +36,7 @@ import {
   getUserPoolLiquidityFlowTotals,
 } from "../helpers/swapping.helper";
 import * as stable from "../helpers/stablePoolMath.helper";
+import { getV2AddLiquidityQuote, getV2SingleTokenLiquidityQuote } from "../helpers/poolV2Math.helper";
 import { getOraclePrices } from "./oracle.service";
 import {
   fetchPairSwapHistory as fetchV3PairSwapHistory,
@@ -918,6 +920,35 @@ export const createPool = async (
 
 // --- Liquidity Operations ---
 
+type PoolDepositState = Awaited<ReturnType<typeof fetchPoolDepositState>>;
+
+// What a V2 deposit must still get when it executes: the quote less 1%, as removeLiquidity allows
+const withSlippageTolerance = (amount: bigint): bigint => (amount * 99n) / 100n;
+
+// The pool rejects a zero LP minimum
+const toMinLpOut = (amount: bigint): string => (amount > 0n ? amount : 1n).toString();
+
+const v2DualTokenMinimums = (pool: PoolDepositState, tokenBAmount: string, maxTokenAAmount: string) => {
+  const quote = getV2AddLiquidityQuote(BigInt(tokenBAmount), BigInt(maxTokenAAmount), pool.reserveA, pool.reserveB, pool.lpSupply);
+  // The first deposit sets the ratio, so it is held to its exact amounts
+  const floor = pool.lpSupply === 0n ? (amount: bigint) => amount : withSlippageTolerance;
+
+  return { minTokenAAmount: floor(quote.tokenAAmount).toString(), minLpOut: toMinLpOut(floor(quote.lpOut)) };
+};
+
+const v2SingleTokenMinimum = (pool: PoolDepositState, amountIn: string, isAToB: boolean) => {
+  const lpOut = getV2SingleTokenLiquidityQuote(
+    BigInt(amountIn),
+    isAToB ? pool.reserveA : pool.reserveB,
+    isAToB ? pool.reserveB : pool.reserveA,
+    pool.lpSupply,
+    pool.zapSwapFeesEnabled ? pool.swapFeeBps : 0n,
+    pool.lpShareBps
+  );
+
+  return { minLpOut: toMinLpOut(withSlippageTolerance(lpOut)) };
+};
+
 export const addLiquidityDualToken = async (
   accessToken: string,
   params: LiquidityParams,
@@ -925,7 +956,7 @@ export const addLiquidityDualToken = async (
 ): Promise<TransactionResponse> => {
   const { poolAddress, tokenBAmount, maxTokenAAmount, deadline } = params;
 
-  const pool = await fetchPoolTokenAddresses(accessToken, poolAddress);
+  const pool = await fetchPoolDepositState(accessToken, poolAddress);
 
   // Execute liquidity deposit
   const tx = await buildFunctionTx([
@@ -934,8 +965,13 @@ export const addLiquidityDualToken = async (
     {
       contractName: extractContractName(PoolTable),
       contractAddress: poolAddress,
-      method: "addLiquidity",
-      args: { tokenBAmount, maxTokenAAmount, deadline }
+      // A stable pool sets its own floor on the LP it mints; a V2 pool is given one
+      ...(pool.isStable
+        ? { method: "addLiquidity", args: { tokenBAmount, maxTokenAAmount, deadline } }
+        : {
+            method: "addLiquidityWithMin",
+            args: { tokenBAmount, maxTokenAAmount, ...v2DualTokenMinimums(pool, tokenBAmount, maxTokenAAmount), deadline }
+          })
     }
   ], userAddress, accessToken);
 
@@ -951,7 +987,7 @@ export const addLiquiditySingleToken = async (
 ): Promise<TransactionResponse> => {
   const { poolAddress, singleTokenAmount, isAToB, deadline } = params;
 
-  const pool = await fetchPoolTokenAddresses(accessToken, poolAddress);
+  const pool = await fetchPoolDepositState(accessToken, poolAddress);
   const depositTokenAddress = isAToB ? pool.tokenA : pool.tokenB;
 
   // Execute liquidity deposit
@@ -960,8 +996,13 @@ export const addLiquiditySingleToken = async (
     {
       contractName: extractContractName(PoolTable),
       contractAddress: poolAddress,
-      method: "addLiquiditySingleToken",
-      args: { isAToB, amountIn: singleTokenAmount, deadline }
+      // A stable pool sets its own floor on the LP it mints; a V2 pool is given one
+      ...(pool.isStable
+        ? { method: "addLiquiditySingleToken", args: { isAToB, amountIn: singleTokenAmount, deadline } }
+        : {
+            method: "addLiquiditySingleTokenWithMin",
+            args: { isAToB, amountIn: singleTokenAmount, ...v2SingleTokenMinimum(pool, singleTokenAmount, isAToB), deadline }
+          })
     }
   ], userAddress, accessToken);
 

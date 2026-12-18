@@ -6,7 +6,7 @@ import { toUTCTime } from "./cirrusHelpers";
 import { getOraclePrices } from "../services/oracle.service";
 import JSONBig from "json-bigint";
 
-const { Pool, PoolSwap, StablePoolCoins, StablePoolTokenBalances, swapHistorySelectFields, swapTokenSelectFields, LendingRegistry } = constants;
+const { Pool, PoolFactory, PoolSwap, StablePoolCoins, StablePoolTokenBalances, swapHistorySelectFields, swapTokenSelectFields, LendingRegistry } = constants;
 const WAD = 10n ** 18n;
 const JSONbigString = JSONBig({ storeAsString: true });
 
@@ -558,6 +558,41 @@ export const fetchPoolBalances = async (accessToken: string, poolAddress: string
   });
 
   return poolData[0];
+};
+
+/**
+ * Fetches what a deposit into a pool is sized against: its tokens, reserves and LP supply, and the
+ * fee settings a V2 pool applies (its own, or the factory's when it has none)
+ */
+export const fetchPoolDepositState = async (accessToken: string, poolAddress: string) => {
+  const [{ data: poolData }, { data: factoryData }] = await Promise.all([
+    cirrus.get(accessToken, `/${Pool}`, {
+      params: {
+        poolFactory: "eq." + constants.poolFactory,
+        address: "eq." + poolAddress,
+        select: "tokenA,tokenB,isStable,zapSwapFeesEnabled,swapFeeRate,lpSharePercent,tokenABalance::text,tokenBBalance::text,lpToken:lpToken_fkey(_totalSupply::text)"
+      }
+    }),
+    cirrus.get(accessToken, `/${PoolFactory}`, {
+      params: { address: "eq." + constants.poolFactory, select: "swapFeeRate,lpSharePercent" }
+    }),
+  ]);
+
+  const pool = poolData[0];
+  if (!pool) throw new Error(`Pool not found: ${poolAddress}`);
+  const factory = (factoryData as RawPoolFactory[])[0];
+
+  return {
+    tokenA: pool.tokenA as string,
+    tokenB: pool.tokenB as string,
+    isStable: pool.isStable as boolean,
+    reserveA: BigInt(pool.tokenABalance),
+    reserveB: BigInt(pool.tokenBBalance),
+    lpSupply: BigInt(pool.lpToken._totalSupply),
+    zapSwapFeesEnabled: pool.zapSwapFeesEnabled as boolean,
+    swapFeeBps: BigInt(pool.swapFeeRate || factory.swapFeeRate),
+    lpShareBps: BigInt(pool.lpSharePercent || factory.lpSharePercent),
+  };
 };
 
 /**
