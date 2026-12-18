@@ -187,10 +187,10 @@ emitFunction steps end =
      in function `seq` Code function (FunctionSequence steps end)
 
 hlistCode :: Code a -> Code (HL ls) -> Code (HL (a ': ls))
-hlistCode a b = withCode a $ \x -> withCode b $ \y -> Code (x :* y) (HListValue a b)
+hlistCode a b = withCode a $ \x -> withCode b $ \y -> Code (x Core.:* y) (HListValue a b)
 
 hlistConstructor :: Code (a -> HL ls -> HL (a ': ls))
-hlistConstructor = plainCode (:*)
+hlistConstructor = plainCode (Core.:*)
 
 writePrimitiveResidual :: Ty a -> Code (StoragePath -> a -> SM ())
 writePrimitiveResidual = plainCode . writeVal

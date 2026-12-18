@@ -238,14 +238,14 @@ instance ToSource SType where
     SScalar t -> app 'SScalar [toSource t]
     SMap k v -> app 'SMap [toSource k,toSource v]
     SStruct n fs -> app 'SStruct [toSource n,toSource fs]
-    SArray e -> app 'SArray [toSource e]
+    SArray size e -> app 'SArray [toSource size, toSource e]
 instance ToSource (Ty a) where
   toSource = \case
     TUInt -> ConE 'TUInt; TInt -> ConE 'TInt; TDecimal -> ConE 'TDecimal; TBool -> ConE 'TBool
-    TAddr -> ConE 'TAddr; TStr -> ConE 'TStr; TBytes -> ConE 'TBytes; TUnit -> ConE 'TUnit
+    TAddr -> ConE 'TAddr; TStr -> ConE 'TStr; TByteString size -> app 'TByteString [toSource size]; TUnit -> ConE 'TUnit
     TEnum n ns -> app 'TEnum [toSource n,toSource ns]
     TContract n -> app 'TContract [toSource n]
-    TArr t -> app 'TArr [toSource t]
+    TArray size t -> app 'TArray [toSource size, toSource t]
     TStruct n fs -> app 'TStruct [toSource n,toSource fs]
     TTuple fs -> app 'TTuple [toSource fs]
     TVariadic -> ConE 'TVariadic; TRaw -> ConE 'TRaw; TWireArray -> ConE 'TWireArray
@@ -368,7 +368,7 @@ literal TVariadic = toSource
 literal TRaw = toSource
 literal TWireArray = toSource
 literal (TWireEnum _ _) = toSource
-literal (TArr t) = AppE (VarE 'Data.Sequence.fromList) . ListE . map (literal t) . Foldable.toList
+literal (TArr t) = AppE (VarE 'Data.Sequence.fromList) . ListE . map (\(Cell x _) -> AppE (VarE 'plainCell) (literal t x)) . Foldable.toList
 literal (TStruct _ fs) = literalFields fs
 literal (TTuple fs) = literalFields fs
 literal (TMaybe t) = maybe (ConE 'Nothing) (AppE (ConE 'Just) . literal t)
@@ -427,7 +427,7 @@ haskellType = \case
   TBytes -> ConT ''B.ByteString
   TEnum _ _ -> ConT ''EnumValue
   TUnit -> TupleT 0
-  TArr t -> AppT (ConT ''Data.Sequence.Seq) (haskellType t)
+  TArr t -> AppT (ConT ''Data.Sequence.Seq) (AppT (ConT ''Cell) (haskellType t))
   TStruct _ fs -> AppT (ConT ''HL) (fieldTypes fs)
   TTuple fs -> AppT (ConT ''HL) (fieldTypes fs)
   TVariadic -> AppT ListT (ConT ''Dyn)
@@ -530,9 +530,6 @@ signatureEnvironment = environmentType . types
     types :: Sig args r -> [EnvTy]
     types (SigNil _) = []
     types (SigCons t rest) = RefSlot t : types rest
-
-typedSnapshot :: Sig args r -> Code (Env (RefTypes args) -> SM [Dyn]) -> Code (Env (RefTypes args) -> SM [Dyn])
-typedSnapshot sig = annotate (arrow (signatureEnvironment sig) (monadType (AppT ListT (ConT ''Dyn))))
 
 typedDestructure :: [EnvTy] -> Fields ts -> Ty r -> Code (Env ls -> HL ts -> SM (Flow r)) -> Code (Env ls -> HL ts -> SM (Flow r))
 typedDestructure env fs r = annotate (arrow (environmentType env)

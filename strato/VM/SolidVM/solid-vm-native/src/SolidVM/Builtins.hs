@@ -4,7 +4,7 @@ module SolidVM.Builtins where
 
 import Blockchain.SolidVM.SM (SM)
 import Text.Format (format)
-import Blockchain.Data.RLP
+import Blockchain.Data.RLP (rlpEncode)
 import qualified Blockchain.SolidVM.Exception as E
 import Blockchain.Strato.Model.Address (Address (..))
 import Control.Exception (throwIO)
@@ -13,12 +13,16 @@ import qualified Data.ByteString as B
 import qualified Data.ByteString.Char8 as BC
 import Data.Decimal
 import Data.Foldable (toList)
+import Data.Sequence (Seq)
+import Numeric.Natural (Natural)
 import qualified Data.Text as T
 import {-# SOURCE #-} qualified SolidVM.Runtime as Runtime
 import {-# SOURCE #-} qualified SolidVM.Blockchain as Blockchain
 import SolidVM.Core
 import qualified Blockchain.SolidVM.Builtins.Casts as Casts
+import qualified Blockchain.SolidVM.Builtins.Crypto.Metered as Crypto
 import qualified Blockchain.SolidVM.Builtins.Functions.Metered as Metered
+import qualified Blockchain.SolidVM.Builtins.Hashing as Hashing
 import qualified Blockchain.SolidVM.Builtins.Casts.Metered as MeteredCasts
 import qualified Blockchain.SolidVM.Builtins.Operations.Metered as Operations
 import qualified Blockchain.SolidVM.Builtins.ABI as ABI
@@ -108,8 +112,19 @@ recover ds = case flatten ds of
   [Dyn ht h, Dyn TInt v, Dyn rt' r, Dyn st s] -> Dyn TAddr <$> recoverValue ht rt' st h v r s
   xs -> bad "ecrecover" xs
 
-keccak :: [Dyn] -> SM Dyn
-keccak ds = Runtime.hashInput (flatten ds) >>= either (fmap (Dyn TBytes) . Metered.keccak256) (fmap (Dyn TStr) . keccakValue)
+legacyKeccak :: [Dyn] -> SM T.Text
+legacyKeccak ds = Runtime.hashInput (flatten ds) >>= either
+  (\bs -> Metered.keccak256 bs >>= fromDyn TStr . Dyn TBytes)
+  (fmap T.pack . Metered.hashHex Hashing.keccak256)
+
+keccakRLP :: [Dyn] -> SM B.ByteString
+keccakRLP ds = Runtime.hashInput (flatten ds) >>= Metered.keccak256RLP . either rlpEncode id
+
+ecPoint :: (Natural, Natural) -> HL '[Natural, Natural]
+ecPoint (x, y) = x :* y :* HNil
+
+ecPairing :: Seq (Cell Natural) -> SM Bool
+ecPairing xs = Crypto.ecPairing . map toInteger =<< traverse (readCell TUInt) (toList xs)
 
 addmodValue, mulmodValue :: Integer -> Integer -> Integer -> SM Integer
 addmodValue = Metered.addmod
@@ -210,9 +225,6 @@ deployValue salt name source args
   | otherwise = do
       Runtime.createCode salt name source args
 
-keccakValue :: RLPObject -> SM T.Text
-keccakValue = fmap T.pack . Metered.keccak256Hex
-
 -- These factories select and compose typed encoders once, while compiling.
 abiEncoder :: Bool -> Ty a -> a -> SM (Bool, B.ByteString)
 abiEncoder packed t = case t of
@@ -229,7 +241,7 @@ abiEncoder packed t = case t of
   TArr element ->
     let encodeElement = abiEncoder packed element
     in encodeElement `seq` \values -> do
-      fields <- traverse encodeElement $ toList values
+      fields <- traverse (\cell -> readCell element cell >>= encodeElement) $ toList values
       let encoded = if packed then ABI.abiEncodePacked (map snd fields) else ABI.abiEncode fields
       pure (not packed, if packed then encoded else ABI.encodeDynamicArray (length fields) encoded)
   TRaw -> unknown t
@@ -267,4 +279,4 @@ arguments _ FNil = const $ pure []
 arguments convert (FCons _ t fields) =
   let first = convert t
       remaining = arguments convert fields
-  in first `seq` remaining `seq` \(value :* values) -> (:) <$> first value <*> remaining values
+  in first `seq` remaining `seq` \(HCons cell values) -> (:) <$> (readCell t cell >>= first) <*> remaining values

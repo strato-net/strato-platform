@@ -95,6 +95,7 @@ test-suite arg-reference-fork-check
   other-modules:
       ArgReferenceForkSpec
       CodelessImportForkSpec
+      OverloadDispatchForkSpec
       StorageCopyForkSpec
   hs-source-dirs:
       fork-test
@@ -121,6 +122,7 @@ test-suite caught-failure-fork-check
   main-is: ForkMain.hs
   other-modules:
       CaughtFailureForkSpec
+      TypedHashesForkSpec
   hs-source-dirs:
       fork-test
       tests
@@ -175,11 +177,13 @@ test-suite solid-vm-spec
       CodelessImportForkSpec
       ErrorHandlingSpec
       OptimizerSpec
+      OverloadDispatchForkSpec
       SolidVMSpec
       Spec
       StaticAnalysisSpec
       StorageCopyForkSpec
       TypecheckerSpec
+      TypedHashesForkSpec
       Paths_solid_vm
   hs-source-dirs:
       tests/

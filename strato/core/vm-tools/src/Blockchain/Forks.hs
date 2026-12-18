@@ -36,11 +36,17 @@ module Blockchain.Forks
     isArgumentTypeForkActive,
     argReferenceForkBlock,
     isArgReferenceForkActive,
+    overloadDispatchForkBlock,
+    isOverloadDispatchForkActive,
     codelessImportForkBlock,
     isCodelessImportForkActive,
     storageCopyForkBlock,
+    recursiveDeleteForkBlock,
+    isRecursiveDeleteForkActive,
     variableTypeForkBlock,
     isVariableTypeForkActive,
+    typedHashesForkBlock,
+    isTypedHashesForkActive,
     isStorageCopyForkActive,
     forkNotScheduled,
     heliumNetworkID,
@@ -214,6 +220,13 @@ isEmitArgForkActive blockNum =
 forkNotScheduled :: Integer
 forkNotScheduled = 2 ^ (62 :: Int)
 
+-- | Helium's next SolidVM flag day. The rules once scheduled at 1265000 ran on
+-- no Helium validator: 19.18 activates storage copy and operator precedence at
+-- this height and 19.16 activates neither, so every validator has to run one
+-- build before Helium reaches it.
+heliumSolidVMForkBlock :: Integer
+heliumSolidVMForkBlock = 1300000
+
 -- | Block from which the SolidVM parser uses Solidity's operator precedence.
 --
 -- Before it, the expression parser ranked assignment above @&&@ and @||@ and
@@ -227,7 +240,7 @@ forkNotScheduled = 2 ^ (62 :: Int)
 -- AST on every node at every height, so this needs a fork height on any network
 -- that already has blocks. The code-collection cache is keyed by the flag.
 heliumOperatorPrecedenceForkBlock :: Integer
-heliumOperatorPrecedenceForkBlock = 1265000
+heliumOperatorPrecedenceForkBlock = heliumSolidVMForkBlock
 
 upquarkOperatorPrecedenceForkBlock :: Integer
 upquarkOperatorPrecedenceForkBlock = 1100000
@@ -302,7 +315,7 @@ isCaughtFailureForkActive blockNum =
 -- one-coin withdrawal that does.
 memoryReferenceForkBlock :: Integer -> Integer
 memoryReferenceForkBlock net
-  | net == heliumNetworkID = 1265000
+  | net == heliumNetworkID = heliumSolidVMForkBlock
   | net == upquarkNetworkID = 1100000
   | net == forktestNetworkID = forktestForkBlock
   | otherwise = 0
@@ -345,6 +358,25 @@ isArgReferenceForkActive :: Integer -> Bool
 isArgReferenceForkActive blockNum =
   blockNum >= argReferenceForkBlock (Conf.networkID $ networkConfig ethConf)
 
+-- | A call by name runs the overload its arguments match, among the functions
+-- the caller may reach. A direct call used to run the first function declared
+-- with the name, whatever the arguments, and a .call or .delegatecall checked
+-- only that first function's visibility before matching every overload. Helium
+-- block 1259235 calls burn(uint256) on a Token whose owner-only
+-- burn(address,uint256) is declared first: the validators ran that one and
+-- recorded its owner check failing. No validator on either network runs the new
+-- rule yet: Helium switches on its SolidVM flag day, Upquark at 1200000.
+overloadDispatchForkBlock :: Integer -> Integer
+overloadDispatchForkBlock net
+  | net == heliumNetworkID = heliumSolidVMForkBlock
+  | net == upquarkNetworkID = 1200000
+  | net == forktestNetworkID = forktestForkBlock
+  | otherwise = 0
+
+isOverloadDispatchForkActive :: Integer -> Bool
+isOverloadDispatchForkActive blockNum =
+  blockNum >= overloadDispatchForkBlock (Conf.networkID $ networkConfig ethConf)
+
 -- | A creation whose source imports an address without SolidVM code fails.
 -- Such an import used to be dropped, and resolved once code was deployed at
 -- the address: the importing contract then changed behaviour on whichever
@@ -375,9 +407,10 @@ isCodelessImportForkActive blockNum =
 -- local names its place; what passes between contracts is a copy; delete
 -- clears everything inside. It needs 'isMemoryReferenceForkActive' at the same
 -- height or earlier.
+-- On Upquark, recursive deletion has its own activation at 'recursiveDeleteForkBlock'.
 storageCopyForkBlock :: Integer -> Integer
 storageCopyForkBlock net
-  | net == heliumNetworkID = 1265000
+  | net == heliumNetworkID = heliumSolidVMForkBlock
   | net == upquarkNetworkID = 1100000
   | net == forktestNetworkID = forktestForkBlock
   | otherwise = 0
@@ -385,6 +418,17 @@ storageCopyForkBlock net
 isStorageCopyForkActive :: Integer -> Bool
 isStorageCopyForkActive blockNum =
   blockNum >= storageCopyForkBlock (Conf.networkID $ networkConfig ethConf)
+
+-- Upquark activated storage copying without recursive delete. At block
+-- 1107105, deleting orders[58] cleared one slot and left its fields intact.
+recursiveDeleteForkBlock :: Integer -> Integer
+recursiveDeleteForkBlock net
+  | net == upquarkNetworkID = forkNotScheduled
+  | otherwise = storageCopyForkBlock net
+
+isRecursiveDeleteForkActive :: Integer -> Bool
+isRecursiveDeleteForkActive blockNum =
+  blockNum >= recursiveDeleteForkBlock (Conf.networkID $ networkConfig ethConf)
 
 -- | Block from which source is refused when it assigns one variable to
 -- another of a different type, or compares the two with @==@ or @!=@.
@@ -396,7 +440,7 @@ isStorageCopyForkActive blockNum =
 -- one line of StablePool that assigns an address to a PriceOracle.
 variableTypeForkBlock :: Integer -> Integer
 variableTypeForkBlock net
-  | net == heliumNetworkID = 1265000
+  | net == heliumNetworkID = heliumSolidVMForkBlock
   | net == upquarkNetworkID = 1100000
   | net == forktestNetworkID = forktestForkBlock
   | otherwise = 0
@@ -404,6 +448,17 @@ variableTypeForkBlock net
 isVariableTypeForkActive :: Integer -> Bool
 isVariableTypeForkActive blockNum =
   blockNum >= variableTypeForkBlock (Conf.networkID $ networkConfig ethConf)
+
+-- New code collections on the fork rehearsal network use typed hashes.
+-- No activation is scheduled on a live network.
+typedHashesForkBlock :: Integer -> Integer
+typedHashesForkBlock net
+  | net == forktestNetworkID = forktestForkBlock
+  | otherwise = forkNotScheduled
+
+isTypedHashesForkActive :: Integer -> Bool
+isTypedHashesForkActive blockNum =
+  blockNum >= typedHashesForkBlock (Conf.networkID $ networkConfig ethConf)
 
 -- | Publish SolidVM runtime code only after construction succeeds.
 constructorPublicationForkBlock :: Integer -> Integer

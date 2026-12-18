@@ -10,7 +10,7 @@ import Blockchain.VMContext (runMemContextM)
 import Blockchain.VMOptions ()
 import Blockchain.Strato.Model.Options ()
 import Blockchain.Wiring ()
-import Control.Lens
+import Control.Lens hiding (simple)
 import Control.Monad (forM_, unless, void)
 import Control.Monad.Composable.Base (runEff)
 import Control.Monad.IO.Class (liftIO)
@@ -40,7 +40,7 @@ source = T.unlines
   , "function abiArrays() returns (bool) { uint[] values = [1,2,3]; variadic args = variadic(values); return abi.encode(values) == abi.encode(args) && abi.encodePacked(values) == abi.encodePacked(args); }"
   , "function structFields() returns (bool) { Pair pair = Pair(3,5); variadic args = variadic(pair); uint[] values = [1,2,3]; variadic arrayArgs = variadic(values); return keccak256(pair) == keccak256(args) && keccak256(values) == keccak256(arrayArgs); }"
   , "function casts() returns (bool) { return int(decimal(\"2.75\")) == 3 && address(\"0xabc\") == address(0xabc) && string(255,16,2) == \"0x00ff\" && string(hex\"616263\",\"raw\") == \"abc\"; }"
-  , "function inlineCasts() returns (bool) { uint x = 42; bytes v = bytes(x++); string s = \"abc\"; bytes raw = bytes(s); bool b = true; address a = address(42); return x == 43 && v == hex\"000000000000000000000000000000000000000000000000000000000000002a\" && bytes(raw) == hex\"616263\" && uint(raw) == 0x616263 && int(x) == 43 && uint(a) == 42 && address(a) == a && bool(b) == b && string(x) == \"43\" && string(a) == \"000000000000000000000000000000000000002a\" && string(b) == \"true\" && string(s) == \"abc\"; }"
+  , "function inlineCasts() returns (bool) { uint x = 42; bytes v = bytes(x++); string s = \"abc\"; bytes raw = bytes(s); bool b = true; address a = address(42); return x == 43 && v == hex\"2a\" && bytes2(x) == hex\"002b\" && bytes1(416) == hex\"a0\" && bytes32(x).length == 32 && bytes2(raw) == hex\"6162\" && bytes1(s) == hex\"61\" && bytes(raw) == hex\"616263\" && uint(raw) == 0x616263 && int(x) == 43 && uint(a) == 42 && address(a) == a && bool(b) == b && string(x) == \"43\" && string(a) == \"000000000000000000000000000000000000002a\" && string(b) == \"true\" && string(s) == \"abc\"; }"
   , "function castArguments() returns (bool) { variadic value = variadic(42); variadic number = variadic(255,16,2); return int(value) == 42 && string(number) == string(255,16,2); }"
   , "function invalidValue() returns (bool) { bool caught = false; try { string(1,2); } catch { caught = true; } return caught; }"
   , "function invalidEncoding() returns (bool) { bool caught = false; try { string(hex\"ff\",\"utf-8\"); } catch { caught = true; } return caught; }"
@@ -124,6 +124,14 @@ main = do
         forM_ ["internalFrame", "typedReturns", "fromDyn"] $ \helper ->
           unless (not $ helper `T.isInfixOf` code) $ fail $ "scalar calls retain dynamic machinery: " ++ T.unpack helper
         putStrLn "TYPED scalar calls use no dynamic arguments or returns"
+    (_, mixed) <- codeCollectionFromSource False False "contract Route { enum Action { NONE, SWAP } function check(uint x) returns (bool) { return x == Action.SWAP && Action.NONE != x; } }"
+    let route = (mixed ^. CC.contracts) Map.! "Route"
+    liftIO $ do
+      case Native.compileContractCheckedWith False False mixed route of
+        Left errors -> fail $ show errors
+        Right _ -> pure ()
+      unless (isLeft $ Native.compileContractCheckedWith True False mixed route) $ fail "integer-enum equality accepted after the variable type fork"
+      putStrLn "TYPED integer-enum equality follows the variable type fork"
     (_, collection) <- codeCollectionFromSource False True staticSource
     rendered <- liftIO $ Source.renderContract "TypedStatic" collection
     liftIO $ case rendered of

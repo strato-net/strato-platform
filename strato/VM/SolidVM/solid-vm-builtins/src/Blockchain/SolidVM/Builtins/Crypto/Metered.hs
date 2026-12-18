@@ -19,6 +19,7 @@ import Blockchain.SolidVM.Builtins.Size (wordsFor)
 import Blockchain.Strato.Model.Gas (Gas (..))
 import Blockchain.VM.SolidException (SolidException (InvalidArguments, TypeError))
 import Control.Exception (evaluate, throw)
+import Numeric.Natural (Natural)
 import Text.Format (Format, format)
 import Control.Monad.IO.Class (MonadIO, liftIO)
 import qualified Data.ByteString as B
@@ -26,7 +27,7 @@ import qualified Data.ByteString as B
 force :: MonadIO m => a -> m a
 force = liftIO . evaluate
 
-forcePair :: MonadIO m => (Integer, Integer) -> m (Integer, Integer)
+forcePair :: MonadIO m => (a, b) -> m (a, b)
 forcePair value = do
   (!x, !y) <- force value
   pure (x, y)
@@ -58,14 +59,14 @@ modExp b e m = do
   _ <- traverse force [b, e, m]
   force $ Crypto.modExp b e m
 
-ecAdd :: MonadBuiltinGas m => Integer -> Integer -> Integer -> Integer -> m (Integer, Integer)
+ecAdd :: MonadBuiltinGas m => Integer -> Integer -> Integer -> Integer -> m (Natural, Natural)
 ecAdd a b c d = do
   chargeBuiltinGas gasEcAdd
   _ <- traverse force [a, b, c, d]
   -- forced here so validation failures surface as this call's revert
   forcePair $ Crypto.ecAdd (a, b) (c, d)
 
-ecMul :: MonadBuiltinGas m => Integer -> Integer -> Integer -> m (Integer, Integer)
+ecMul :: MonadBuiltinGas m => Integer -> Integer -> Integer -> m (Natural, Natural)
 ecMul a b k = do
   chargeBuiltinGas gasEcMul
   _ <- traverse force [a, b, k]

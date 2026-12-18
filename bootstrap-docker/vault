@@ -43,6 +43,7 @@ sslCertFileType    - (default: pem) [pem|crt] the SSL certificate type and file 
 INITIAL_OAUTH_DISCOVERY_URL       - (required) OpenID Connect discovery URL for initial OAuth2 provider. Additional ones can be added at run time.
 INITIAL_OAUTH_ISSUER              - (required) Issuer value for initial OAuth2 provider.
 INITIAL_OAUTH_JWT_USER_ID_CLAIM   - (default: sub) The claim (payload property) of JWT token to use as unique user id within STRATO Vault.
+TRUSTED_PROXY_CIDRS               - (default: none) Comma-separated addresses or CIDR ranges of the proxies in front of the Vault (load balancer, CDN). For requests from them the client address is taken from X-Forwarded-For.
 
 ${Yellow}Database environment variables:${NC}
 COMPOSE_PROFILES   - Set to local-postgres to run the bundled PostgreSQL container. Leave unset to use an external database.
@@ -199,6 +200,7 @@ echo "sslCertFileType: $sslCertFileType"
 echo "INITIAL_OAUTH_DISCOVERY_URL: ${INITIAL_OAUTH_DISCOVERY_URL}"
 echo "INITIAL_OAUTH_ISSUER: ${INITIAL_OAUTH_ISSUER}"
 echo "INITIAL_OAUTH_JWT_USER_ID_CLAIM: ${INITIAL_OAUTH_JWT_USER_ID_CLAIM:-'using default'}"
+echo "TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-'not set'}"
 echo "PASSWORD: $(if [ -z ${PASSWORD} ]; then echo "not provided (to be set in stdin)"; else echo "provided in env var"; fi)"
 
 
