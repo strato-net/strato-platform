@@ -643,3 +643,17 @@ if (require.main === module) {
 }
 
 module.exports = main;
+// Shared with sunset-stablepools.js (same discovery, validation and governed-call plumbing).
+Object.assign(module.exports, {
+  PROFILES,
+  normalizeAddr,
+  isZeroAddr,
+  sleep,
+  makeCirrus,
+  cirrusIn,
+  discover,
+  issueIdFromReceipt,
+  awaitReceipt,
+  callContract,
+  waitForEffect,
+});

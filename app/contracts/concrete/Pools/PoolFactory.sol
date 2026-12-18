@@ -42,6 +42,9 @@ contract record PoolFactory is Ownable {
     /// @notice Event emitted when stable pools are merged into a new multi-token pool
     event PoolsMerged(address[] oldPools, address newPool);
 
+    /// @notice Event emitted when sunset stable pools are unlisted
+    event StablePoolsRemoved(address[] pools);
+
     /// @notice Event emitted when the admin registry is updated
     event AdminRegistryUpdated(address newRegistry);
 
@@ -690,6 +693,43 @@ contract record PoolFactory is Ownable {
         emit NewPool(_coin, address(pool.coins(0)), poolAddress);
 
         return mintAmount;
+    }
+
+    /// @notice Unlist sunset StablePools so pool lookups (TokenRouter, backend)
+    ///         stop finding them.
+    /// @param poolAddresses StablePools to remove; each must already be disabled.
+    /// @dev Clears the pair mapping in both directions where it still points at
+    ///      the pool and drops the pool from allPools, as mergeStablePools does
+    ///      for merged pools. Pools that are not listed are a no-op, so the call
+    ///      can be repeated. Must run before the pool proxies lose their logic:
+    ///      it reads isDisabled and the coin list through them.
+    function removeStablePools(address[] poolAddresses) external onlyOwner {
+        for (uint i = 0; i < poolAddresses.length; i++) {
+            StablePool pool = StablePool(poolAddresses[i]);
+            require(pool.isDisabled(), "Pool is not disabled");
+            uint numCoins = pool.getNumCoins();
+            for (uint j = 0; j < numCoins; j++) {
+                for (uint k = j + 1; k < numCoins; k++) {
+                    address tokenJ = address(pool.coins(j));
+                    address tokenK = address(pool.coins(k));
+                    if (pools[tokenJ][tokenK] == poolAddresses[i]) {
+                        pools[tokenJ][tokenK] = address(0);
+                    }
+                    if (pools[tokenK][tokenJ] == poolAddresses[i]) {
+                        pools[tokenK][tokenJ] = address(0);
+                    }
+                }
+            }
+            for (uint a = 0; a < allPools.length; a++) {
+                if (allPools[a] == poolAddresses[i]) {
+                    allPools[a] = allPools[allPools.length - 1];
+                    allPools[allPools.length - 1] = address(0);
+                    allPools.length--;
+                    break;
+                }
+            }
+        }
+        emit StablePoolsRemoved(poolAddresses);
     }
 
     /// @dev G6: the Curve convention, 10**(36 - decimals), so every coin's

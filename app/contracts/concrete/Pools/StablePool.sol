@@ -41,6 +41,10 @@ contract record StablePool is Ownable {
 
     event TokensMigrated(address indexed receiver, uint[] amounts, uint lpSupplyAtMigration);
 
+    event StablePoolRefund(address indexed holder, uint lpBurned, uint[] amounts);
+
+    event Sunset(address dustReceiver, uint[] amounts);
+
     uint constant MAX_COINS = 8;
 
     uint constant PRECISION = 1e18;
@@ -1567,5 +1571,103 @@ contract record StablePool is Ownable {
 
         _updateRatios(rates, xp, amp, d);
         upkeepOracles(xp, amp, d);
+    }
+
+    // ============ SUNSET ============
+
+    /// @notice Close the listed holders' positions on their behalf: burn each
+    ///         holder's full LP balance and send them their pro-rata share of
+    ///         every coin, exactly what removeLiquidityGeneral would pay.
+    /// @param holders LP holders to refund. address(0), the MINIMUM_LIQUIDITY
+    ///        lock at address(0xdead), duplicates and zero balances are skipped.
+    /// @return lpBurned LP burned per entry of `holders` (0 where skipped).
+    /// @dev Owner only, and only while the pool is paused (so no swap or deposit
+    ///      can move the reserves between batches) and not yet sunset. Admin
+    ///      fees are deliberately not swept here: _balances() already nets them
+    ///      off, and sweeping mid-batch would shift the pro-rata base. They
+    ///      leave with the residue in finalizeSunset.
+    function refundAllFor(address[] holders) external onlyOwner nonReentrant returns (uint[]) {
+        require(isPaused, "Pause the pool before refunding");
+        require(!isDisabled, "Pool is disabled");
+
+        uint[] lpBurned;
+        for (uint h = 0; h < holders.length; h++) {
+            lpBurned.push(_refundHolder(holders[h]));
+        }
+        return lpBurned;
+    }
+
+    /// @dev One holder of refundAllFor. Returns the LP burned (0 if skipped).
+    function _refundHolder(address holder) internal returns (uint) {
+        if (holder == address(0) || holder == address(0xdead)) {
+            return 0;
+        }
+        uint bal = lpToken.balanceOf(holder);
+        if (bal == 0) {
+            return 0;   // not a holder, or already refunded earlier in this batch
+        }
+
+        // Same maths as _removeLiquidityGeneral. Re-read per holder: each refund
+        // shrinks the reserves and the supply in the same proportion.
+        uint supply = lpToken.totalSupply();
+        uint[] balances = _balances();
+        uint[] amounts;
+        uint[] fees;
+        for (uint i = 0; i < coins.length; i++) {
+            amounts.push((balances[i] * bal) / supply);
+            fees.push(0);
+        }
+
+        // Burn first, pay out second (F9).
+        AdminRegistry(lpToken.owner()).castVoteOnIssue(address(lpToken), "burn", holder, bal);
+
+        for (uint t = 0; t < coins.length; t++) {
+            if (amounts[t] > 0) {
+                _transferOut(t, amounts[t], holder);
+            }
+        }
+
+        emit RemoveLiquidity(holder, amounts, fees, supply - bal);
+        emit StablePoolRefund(holder, bal, amounts);
+        return bal;
+    }
+
+    /// @notice Final step of the sunset, once every LP holder has been refunded:
+    ///         send what the pool still holds (unswept admin fees, the share
+    ///         backing the MINIMUM_LIQUIDITY lock, rounding dust and any direct
+    ///         donations) to `dustReceiver`, zero the ledgers and disable the
+    ///         pool for good.
+    /// @dev Reverts while any LP other than the locked address(0xdead) share is
+    ///      outstanding, so an incomplete holder list can never strand a refund.
+    function finalizeSunset(address dustReceiver) external onlyOwner nonReentrant {
+        require(isPaused, "Pause the pool before finalizing");
+        require(!isDisabled, "Pool is disabled");
+        require(dustReceiver != address(0), "Zero dust receiver");
+        require(lpToken.totalSupply() == lpToken.balanceOf(address(0xdead)), "LP holders remain");
+
+        uint[] amounts;
+        for (uint i = 0; i < coins.length; i++) {
+            address tokenAddr = address(coins[i]);
+            // The pool's actual holding, not its ledger: covers admin fees,
+            // rebases and coins sent to the pool directly.
+            uint held = ERC20(tokenAddr).balanceOf(address(this));
+            amounts.push(held);
+            tokenBalances[tokenAddr] = 0;
+            adminBalances[tokenAddr] = 0;
+        }
+        tokenABalance = 0;
+        tokenBBalance = 0;
+        aToBRatio = 0.0;
+        bToARatio = 0.0;
+        isPaused = true;
+        isDisabled = true;
+
+        for (uint t = 0; t < coins.length; t++) {
+            if (amounts[t] > 0) {
+                ERC20(address(coins[t])).transfer(dustReceiver, amounts[t]);
+            }
+        }
+
+        emit Sunset(dustReceiver, amounts);
     }
 }

@@ -365,6 +365,27 @@ node deploy/upgrade-stablepools.js --env prod --execute --with-factory
 
 Options: `--with-factory` also upgrades the PoolFactory proxy so pools created afterwards use the patched source (without it, `createStablePool` keeps using the factory's embedded, old StablePool); `--pools a,b,c` restricts the run; `--pool-impl` / `--factory-impl` reuse implementations you already deployed; `--skip-disabled` leaves migrated pools alone; `--env-file` selects the credentials file (default `app/contracts/.env`). Every address is verified to be a Proxy whose current logic is a StablePool before it is touched. Implementation addresses and in-flight vote issues are recorded in `deploy/upgrade-stablepools.state.<env>.json`.
 
+#### `sunset-stablepools.js`
+Retires every StablePool: refunds each LP holder their pro-rata share of the pool's coins (`StablePool.refundAllFor`), burns their LP, sends the residue to a dust receiver and disables the pool (`finalizeSunset`), pauses the LP token, unlists the pool from the PoolFactory (`removeStablePools`), and finally points the pool and LP token proxies at `address(0)` and renounces their ownership. Dry run by default; idempotent (a re-run skips every phase already in effect in Cirrus); governance-aware (exit code 2 while votes are pending; issues that passed but sit in the registry timelock are executed by the first re-run after `executableAt`).
+
+Runbook (rehearse the whole sequence on testnet first):
+1. Deploy the sunset-capable logic: `node deploy/upgrade-stablepools.js --env <env> --execute --with-factory` (the factory upgrade provides `removeStablePools`; without it run the sunset with `--skip-factory`). Re-run after admins vote until it exits 0.
+2. Dry run and review the plan: holders, the refund each will receive, holders flagged as contracts (confirm each can receive and move the coins), pools refused because their proxy does not run StablePool logic:
+   ```bash
+   node deploy/sunset-stablepools.js --env testnet
+   node deploy/sunset-stablepools.js --env prod
+   ```
+3. Phases 1-4 (pause, refund in deterministic batches, finalize, pause LP, unlist). Every admin runs the same command; re-run until it exits 0:
+   ```bash
+   node deploy/sunset-stablepools.js --env prod --execute
+   ```
+4. Phase 5, irreversible: `setLogicContract(address(0))` and then `renounceOwnership()` on every pool and LP token proxy. The script refuses a pool unless Cirrus shows it settled (no LP beyond the `0xdead` lock, coins swept, LP paused):
+   ```bash
+   node deploy/sunset-stablepools.js --env prod --execute --renounce
+   ```
+
+Options: `--pools a,b,c` restricts the run; `--batch-size <n>` holders per `refundAllFor` vote (default 10; batches are sorted by LP balance then address so every admin votes byte-identical arguments); `--dust-receiver <addr>` (default the factory's `feeCollector`); `--skip-factory`; `--poll-timeout <ms>`; `--env-file`. A failing batch is retried holder by holder and the failing holder is reported. A pool disabled before the sunset (e.g. drained by `mergeStablePools`) is re-enabled with `setDisabled(false)`, which keeps it paused, so its remaining LP is burned too. In-flight vote issues are recorded in `deploy/sunset-stablepools.state.<env>.json`. Check `votingThresholds` for `setLogicContract`/`renounceOwnership` before phase 5.
+
 #### `sweep-withdrawal.js`
 One-command incident response for the MercataBridge (0x1008): cancels in-flight withdrawals (`INITIATED` or `PENDING_REVIEW`) and moves their escrow to a triage wallet, so stolen funds cannot bridge out and can be returned to victims. With `--execute` it also upgrades the bridge logic to the sweep-capable implementation if needed (deploying it, or reusing one another admin already deployed), then prints the custody Safe proposals to reject. Dry run by default; safe to re-run; on multi-admin networks every admin runs the same command until it reports done. `--force-upgrade` redeploys the logic whenever the proxy's on-chain code hash differs from the hash of the local `BaseCodeCollection.sol` build. Full steps: `deploy/RUNBOOK-sweep-withdrawal.md`.
 
@@ -383,6 +404,7 @@ deploy/
 ├── contract.js     # Contract compilation and deployment
 ├── deploy.js       # Main code collection deployment script
 ├── README.md       # This file
+├── sunset-stablepools.js # Retire every StablePool: refund LPs, burn LP, lock, zero the proxies' logic, renounce
 ├── sweep-withdrawal.js # Incident response: cancel bridge withdrawals and move escrow to a triage wallet
 ├── upgrade.js      # Proxy upgrade script
 ├── upgrade-stablepools.js # Repoint every StablePool proxy (and optionally the factory) at a fresh implementation

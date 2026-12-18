@@ -226,5 +226,34 @@ contract Describe_BadDebt_Basic {
         Proxy(address(nowAFunction)).setLogicContract(address(newMemberVarsImpl));
         require_equal(NewMemberVars(address(nowAFunction)).doMath(), 1, "function might be taken as integer");
     }
+
+    // The end state of a sunset (StablePool sunset, step 5): no logic contract and
+    // no owner. Every delegated call fails and nobody can repoint or reclaim it.
+    function it_proxy_is_dead_after_zero_logic_and_renounce() public {
+        OldMemberVars dead = OldMemberVars(address(new Proxy(address(new OldMemberVars()), this)));
+        dead.initialize();
+        require_equal(dead.favoriteNumber(), 42, "proxy should work before the sunset");
+
+        Proxy(address(dead)).setLogicContract(address(0));
+        Ownable(address(dead)).renounceOwnership();
+        require(Ownable(address(dead)).owner() == address(0), "proxy should have no owner");
+
+        bool ok = false;
+        try { dead.favoriteNumber(); ok = true; } catch { ok = false; }
+        require(!ok, "reads through a proxy without logic should fail");
+        ok = false;
+        try { dead.initialize(); ok = true; } catch { ok = false; }
+        require(!ok, "writes through a proxy without logic should fail");
+        ok = false;
+        try { Proxy(address(dead)).setLogicContract(address(new OldMemberVars())); ok = true; } catch { ok = false; }
+        require(!ok, "a proxy without owner cannot be repointed");
+        ok = false;
+        try { user1.do(address(dead), "setLogicContract", address(new OldMemberVars())); ok = true; } catch { ok = false; }
+        require(!ok, "nobody else can repoint it either");
+        ok = false;
+        try { Ownable(address(dead)).transferOwnership(address(user1)); ok = true; } catch { ok = false; }
+        require(!ok, "a renounced proxy cannot be reclaimed");
+        require(Ownable(address(dead)).owner() == address(0), "still no owner");
+    }
 }
 
