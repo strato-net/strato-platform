@@ -71,7 +71,7 @@ contract Describe_Pool {
         uint256 liquidity = pool.addLiquidity(amountB, amountA, block.timestamp + 3600);
 
         require(liquidity > 0, "Liquidity should be greater than zero");
-        require(ERC20(pool.lpToken()).totalSupply() == liquidity, "Total supply should equal liquidity");
+        require(ERC20(pool.lpToken()).totalSupply() == liquidity + 1000, "Total supply should equal liquidity plus the locked minimum");
         require(ERC20(pool.lpToken()).balanceOf(address(this)) == liquidity, "Owner should have LP tokens");
     }
 
@@ -124,7 +124,7 @@ contract Describe_Pool {
 
         require(tokenAReceived > 0, "Should receive token A");
         require(tokenBReceived > 0, "Should receive token B");
-        require(ERC20(pool.lpToken()).totalSupply() == 0, "Total supply should be zero after removal");
+        require(ERC20(pool.lpToken()).totalSupply() == 1000, "Only the locked minimum should remain after removal");
     }
 
     function it_pool_can_sync_balances() {
@@ -1675,15 +1675,8 @@ contract Describe_Pool {
         // Note: addLiquidity calculates the required tokenA amount based on ratio,
         // so it may not use all of remainingTokenA. We'll compare final states directly.
 
-        // Reset: Remove ALL liquidity (both initial and what we just added)
-        uint256 totalLPTokens = ERC20(pool.lpToken()).balanceOf(address(this));
-        require(ERC20(pool.lpToken()).approve(address(pool), totalLPTokens), "Remove all approval failed");
-        pool.removeLiquidity(totalLPTokens, 1, 1, block.timestamp + 3600);
-
-        // Verify pool is empty
-        require(ERC20(pool.lpToken()).totalSupply() == 0, "Pool should be empty after removing all liquidity");
-        require(pool.tokenABalance() == 0, "TokenA balance should be 0");
-        require(pool.tokenBBalance() == 0, "TokenB balance should be 0");
+        // Reset: start from a fresh pool, because the locked minimum liquidity means a pool can no longer be emptied
+        beforeEach();
 
         // Re-add the original initial liquidity
         require(ERC20(tokenAAddress).approve(address(pool), amountA), "Reset Token A approval failed");
@@ -2015,6 +2008,146 @@ function it_single_token_a_zap_matches_swap_then_add_with_fees() {
         // Unpause
         m.adminRegistry().castVoteOnIssue(address(pool), "setPaused", false);
         require(pool.isPaused() == false, "Pool should be unpaused");
+    }
+
+    // ============ MINIMUM LIQUIDITY & SLIPPAGE BOUND TESTS ============
+
+    function it_pool_first_deposit_locks_minimum_liquidity() {
+        uint256 amountA = 1000e18;
+        uint256 amountB = 2000e18;
+        uint256 minimum = 1000; // Pool.MINIMUM_LIQUIDITY
+        require(ERC20(tokenAAddress).approve(address(pool), amountA), "Token A approval failed");
+        require(ERC20(tokenBAddress).approve(address(pool), amountB), "Token B approval failed");
+
+        // A first deposit that does not exceed the minimum is rejected
+        bool reverted = false;
+        try {
+            pool.addLiquidity(minimum, 1, block.timestamp + 3600);
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "Dust first deposit should revert");
+
+        uint256 liquidity = pool.addLiquidity(amountB, amountA, block.timestamp + 3600);
+        require(liquidity == amountB - minimum, "First depositor should receive the deposit minus the locked minimum");
+        require(ERC20(pool.lpToken()).balanceOf(address(0xdead)) == minimum, "Minimum should be locked at the dead address");
+    }
+
+    function it_pool_lp_burn_cannot_take_next_deposit() {
+        uint256 amount = 1000e18;
+        address lpToken = address(pool.lpToken());
+        User attacker = new User();
+        m.adminRegistry().castVoteOnIssue(tokenAAddress, "mint", address(attacker), amount);
+        m.adminRegistry().castVoteOnIssue(tokenBAddress, "mint", address(attacker), amount);
+        attacker.do(tokenAAddress, "approve", address(pool), amount);
+        attacker.do(tokenBAddress, "approve", address(pool), amount);
+        attacker.do(address(pool), "addLiquidity", amount, amount, block.timestamp + 3600);
+
+        // The only LP burns its LP tokens down to 1 wei while the reserves stay in the pool
+        attacker.do(lpToken, "burn", ERC20(lpToken).balanceOf(address(attacker)) - 1);
+
+        // A smaller deposit used to mint no LP at all; it now mints a share worth the deposit less rounding
+        uint256 deposit = 999e18;
+        require(ERC20(tokenAAddress).approve(address(pool), deposit), "Token A approval failed");
+        require(ERC20(tokenBAddress).approve(address(pool), deposit), "Token B approval failed");
+        uint256 liquidity = pool.addLiquidity(deposit, deposit, block.timestamp + 3600);
+        require(liquidity > 0, "Depositor should receive LP");
+        require(ERC20(lpToken).approve(address(pool), liquidity), "LP token approval failed");
+        (uint256 tokenBReceived, uint256 tokenAReceived) = pool.removeLiquidity(liquidity, 1, 1, block.timestamp + 3600);
+        // Rounding costs less than one LP unit, which is about 1e18 of each token here
+        require(tokenAReceived > deposit - 1e18 && tokenBReceived > deposit - 1e18, "Depositor should recover its deposit less rounding");
+
+        // The burn gave the attacker's value away to the locked minimum
+        attacker.do(lpToken, "approve", address(pool), 1);
+        attacker.do(address(pool), "removeLiquidity", 1, 1, 1, block.timestamp + 3600);
+        require(ERC20(tokenAAddress).balanceOf(address(attacker)) < 2e18, "Attacker should be left with about one LP unit of token A");
+        require(ERC20(tokenBAddress).balanceOf(address(attacker)) < 2e18, "Attacker should be left with about one LP unit of token B");
+    }
+
+    function it_pool_add_liquidity_with_min_enforces_bounds() {
+        uint256 amountA = 1000e18;
+        uint256 amountB = 2000e18;
+        uint256 minimum = 1000; // Pool.MINIMUM_LIQUIDITY
+        require(ERC20(tokenAAddress).approve(address(pool), amountA + 100e18), "Token A approval failed");
+        require(ERC20(tokenBAddress).approve(address(pool), amountB + 200e18), "Token B approval failed");
+
+        // First deposit: the LP bound accounts for the locked minimum
+        bool reverted = false;
+        try {
+            pool.addLiquidityWithMin(amountB, amountA, amountA, amountB, block.timestamp + 3600);
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "First deposit below minLpOut should revert");
+        pool.addLiquidityWithMin(amountB, amountA, amountA, amountB - minimum, block.timestamp + 3600);
+
+        // Later deposit: 200 token B needs 100 token A and mints 200 LP
+        reverted = false;
+        try {
+            pool.addLiquidityWithMin(200e18, 100e18, 100e18, 200e18 + 1, block.timestamp + 3600);
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "LP below minLpOut should revert");
+
+        reverted = false;
+        try {
+            pool.addLiquidityWithMin(200e18, 100e18, 100e18 + 1, 200e18, block.timestamp + 3600);
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "Token A below minTokenAAmount should revert");
+
+        reverted = false;
+        try {
+            pool.addLiquidityWithMin(200e18, 100e18, 100e18, 0, block.timestamp + 3600);
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "Zero minLpOut should revert");
+
+        uint256 liquidity = pool.addLiquidityWithMin(200e18, 100e18, 100e18, 200e18, block.timestamp + 3600);
+        require(liquidity == 200e18, "Bounded deposit should mint the expected LP");
+    }
+
+    function it_pool_single_token_with_min_rejects_skewed_pool() {
+        uint256 amountA = 1000e18;
+        uint256 amountB = 2000e18;
+        uint256 zapAmount = 100e18;
+        uint256 minLpOut = 95e18; // a 100 token A zap into the unskewed pool mints about 97 LP
+        require(ERC20(tokenAAddress).approve(address(pool), amountA), "Token A approval failed");
+        require(ERC20(tokenBAddress).approve(address(pool), amountB), "Token B approval failed");
+        pool.addLiquidity(amountB, amountA, block.timestamp + 3600);
+
+        // A front-runner pushes the price before the zap
+        uint256 skewAmount = 500e18;
+        require(ERC20(tokenAAddress).approve(address(pool), skewAmount), "Skew approval failed");
+        uint256 skewOut = pool.swap(true, skewAmount, 1, block.timestamp + 3600);
+
+        require(ERC20(tokenAAddress).approve(address(pool), zapAmount), "Zap approval failed");
+        uint256 balanceBefore = ERC20(tokenAAddress).balanceOf(address(this));
+        bool reverted = false;
+        try {
+            pool.addLiquiditySingleTokenWithMin(true, zapAmount, minLpOut, block.timestamp + 3600);
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "Zap into a skewed pool should revert on minLpOut");
+        require(ERC20(tokenAAddress).balanceOf(address(this)) == balanceBefore, "Reverted zap should not move tokens");
+
+        reverted = false;
+        try {
+            pool.addLiquiditySingleTokenWithMin(true, zapAmount, 0, block.timestamp + 3600);
+        } catch {
+            reverted = true;
+        }
+        require(reverted, "Zero minLpOut should revert");
+
+        // Once the price is back, the same bounded zap goes through
+        require(ERC20(tokenBAddress).approve(address(pool), skewOut), "Unskew approval failed");
+        pool.swap(false, skewOut, 1, block.timestamp + 3600);
+        uint256 liquidity = pool.addLiquiditySingleTokenWithMin(true, zapAmount, minLpOut, block.timestamp + 3600);
+        require(liquidity >= minLpOut, "Bounded zap should mint at least minLpOut");
     }
 
 
