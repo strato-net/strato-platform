@@ -117,7 +117,10 @@ strato-barometer exportblocks /absolute/path/upquark.blocks
 strato-barometer verifyblocks /absolute/path/upquark.blocks
 ```
 
-Use `--end-block=NUMBER` to record a fixed prefix. Export checks canonical hashes,
+Export reads block history from the node's Postgres database (as the node serves
+its peers) and the indexed tip from Redis, so only those two services need to run.
+Use `--end-block=NUMBER` to record a fixed prefix. Export checks each block's
+encoding against its hash and its stored transactions against the header's root,
 consecutive block numbers and parent links, and publishes the file only after
 completion. It refuses to overwrite an existing file. Verification reads the
 file without querying Redis and checks numbering, parent links, RLP round trips,

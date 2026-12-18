@@ -18,6 +18,7 @@ library:
   dependencies:
     - composable-monads-base
     - aeson
+    - containers
     - blockapps-data
     - blockapps-datadefs
     - blockapps-mpdbs
