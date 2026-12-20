@@ -129,13 +129,13 @@ The liquid supply at TGE comes from the pre-TGE public sales, airdrop, and a por
 
 ### 8.2 Utilities
 
-**Gas.** Today every transaction pays a flat fee of 0.01 USDST, or one voucher. Paying gas in $STRATO is part of the planned design.
+**Gas.** Every transaction pays a flat fee of $0.01, with one voucher or in $STRATO.
 
-**Fee discounts for borrowers.** Holding $STRATO reduces certain fees on certain on-platform actions.
+**Fee discounts for borrowers (planned).** Holding $STRATO is designed to reduce certain fees on certain on-platform actions.
 
 **Validator staking.** Validators stake a minimum amount of $STRATO, set on-chain, to join the validator set, and block proposers are selected in proportion to stake. Non-operators can delegate stake and earn pro-rata rewards, net of validator commission.
 
-**Governance.** Tokenholders stake $STRATO to vote on parameters like fees, collateral types, risk limits, treasury allocation, and incentive design.
+**Governance (planned).** Tokenholders are intended to stake $STRATO to vote on parameters like fees, collateral types, risk limits, treasury allocation, and incentive design.
 
 ### 8.3 Revenue Flywheel
 

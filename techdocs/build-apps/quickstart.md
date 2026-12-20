@@ -11,7 +11,7 @@ Develop against **testnet**:
 | Chain ID | `195049586845898` (`0xb165855668ca`) | `123354377739506` (`0x7030addddcf2`) |
 
 !!! info "Fees"
-    Every transaction costs **0.01 USDST**, or **one voucher** if the sender holds one. The fee is charged before execution, so reverted transactions still pay. You don't need ETH and there is no gas price to tune. See [Transactions and Fees](../platform/transactions-and-fees.md).
+    Every transaction costs **one voucher** if the sender holds one, otherwise **$0.01 worth of STRATO**. The fee is charged before execution, so reverted transactions still pay. You don't need ETH and there is no gas price to tune. See [Transactions and Fees](../platform/transactions-and-fees.md).
 
 ---
 

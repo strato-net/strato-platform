@@ -46,7 +46,7 @@ References: [Core Platform API](../reference/strato-node-api.md), [Cirrus](../re
 Options A and B use an OAuth 2.0 / OIDC access token from Keycloak (realm `mercata`). Request client credentials at [support.blockapps.net](https://support.blockapps.net). See the [Integration Guide](integration.md) for each option.
 
 !!! info "Fees are paid in USDST, not ETH"
-    Every transaction costs **0.01 USDST**, or **one voucher** if the sender holds one. The fee is charged before execution, so reverted transactions still pay. There is no gas price to tune. A batch of N transactions costs N fees, so an approve followed by an action costs 0.02 USDST. See [Transactions and Fees](../platform/transactions-and-fees.md).
+    Every transaction costs **one voucher** if the sender holds one, otherwise **$0.01 worth of STRATO**. The fee is charged before execution, so reverted transactions still pay. There is no gas price to tune. A batch of N transactions costs N fees, so an approve followed by an action pays twice. See [Transactions and Fees](../platform/transactions-and-fees.md).
 
 ## Key concepts
 

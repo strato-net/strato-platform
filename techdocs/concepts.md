@@ -29,19 +29,19 @@ On-chain, usernames are registered in the `UserRegistry` system contract. See [I
 Every transaction pays a flat fee through the **Decider** system contract (`0xDEC1DE`), before the transaction runs:
 
 - **1 voucher**, if you hold one, otherwise
-- **0.01 USDST**
+- **$0.01 worth of STRATO**, priced once per block from the STRATO/USDST pool. If you hold too little STRATO, your USDST buys the shortfall.
 
-There is no gas price or fee market. If neither a voucher nor 0.01 USDST is available, the transaction is rejected. A transaction that reverts still pays its fee. App actions that send several transactions (for example approve plus supply) pay the fee once per transaction.
+There is no gas price or fee market. If none of these is available, the transaction is rejected. A transaction that reverts still pays its fee. App actions that send several transactions (for example approve plus supply) pay the fee once per transaction.
 
-With Staking V2, part of each USDST fee is credited to the block proposer's validator and its delegators. The rest goes to the protocol fee collector. See [Transactions & Fees](platform/transactions-and-fees.md).
+STRATO paid as a fee goes to a fixed fee address. It is not shared with validators. See [Transactions & Fees](platform/transactions-and-fees.md).
 
 ### Transaction Vouchers
 
 **Definition:** Prepaid fee credits.
 
-- One voucher pays one transaction fee in place of 0.01 USDST
-- Used automatically before USDST
-- The bridge service credits **25 vouchers** for each confirmed bridge deposit
+- One voucher pays one transaction fee
+- Used automatically before STRATO or USDST
+- A confirmed bridge deposit worth $4 or more tops your balance up to **10 vouchers**
 - Vouchers cannot be transferred
 
 ### USDST
@@ -56,11 +56,11 @@ With Staking V2, part of each USDST fee is credited to the block proposer's vali
 
 STRATO uses **PBFT-style consensus** (blockstanbul). A block is final once the validators commit it. Validators are tracked by the `MercataGovernance` system contract.
 
-With **Staking V2** (active on testnet; on mainnet it activates at block 1,000,000):
+With **Staking V2** (active on testnet, and on mainnet since block 1,010,000):
 
 - Operators register, stake $STRATO (self-bond plus delegations), and activate to join the validator set
 - The block proposer is chosen in proportion to stake
-- The proposer can earn a flat block reward, when the fee contract is funded
+- Validators and delegators earn STRATO from the staking emission schedule
 
 See [Consensus & Staking](platform/consensus.md).
 

@@ -13,7 +13,7 @@ There are five ways to integrate with STRATO. They differ in who holds the signi
 All examples use testnet (`https://app.testnet.strato.nexus`). For mainnet, use `https://app.strato.nexus`. Chain IDs and addresses are in the [Quick Reference](quick-reference.md).
 
 !!! info "Fees"
-    Each transaction costs **0.01 USDST**, or **one voucher** if the sender holds one. The fee is charged before execution, so reverted transactions still pay. Gas price doesn't affect the fee. A request that submits N transactions costs N fees, so approve plus an action costs 0.02 USDST. See [Transactions and Fees](../platform/transactions-and-fees.md).
+    Each transaction costs **one voucher** if the sender holds one, otherwise **$0.01 worth of STRATO**. The fee is charged before execution, so reverted transactions still pay. Gas price doesn't affect the fee. A request that submits N transactions costs N fees, so approve plus an action pays twice. See [Transactions and Fees](../platform/transactions-and-fees.md).
 
 ---
 

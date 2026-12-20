@@ -68,7 +68,7 @@ Before you start, make sure that:
 
 1. Go to **Trade**, choose USDST → your asset.
 2. Check price impact and slippage. The app routes to the best-rate pool by default.
-3. Confirm. Keep some USDST for transaction fees (0.01 USDST or one voucher per transaction).
+3. Confirm. Keep some STRATO or USDST for transaction fees ($0.01 or one voucher per transaction).
 
 ### Step 3: Deposit the Purchased Asset
 
@@ -88,7 +88,7 @@ Before you start, make sure that:
 | Stability fee | Per-asset rate, compounds per second into vault debt (shown on the vault) |
 | Swap fee | Charged by the pool on every swap; varies by pool |
 | Price impact | Larger swaps in thinner pools get worse prices |
-| Transaction fee | 0.01 USDST or one voucher per transaction, even if it reverts; approval plus action costs 0.02 USDST |
+| Transaction fee | $0.01 (in STRATO) or one voucher per transaction, even if it reverts; approval plus action pays twice |
 
 A leveraged position loses money in a flat market because the stability fee keeps accruing.
 

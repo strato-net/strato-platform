@@ -59,7 +59,7 @@ Deposit tokens from another chain:
 Supported networks and assets are configured on-chain in the bridge contract, and the Fund page always shows the current list. At the time of writing, mainnet bridges from **Ethereum, Base, Linea, Robinhood Chain, and HyperEVM**. Assets include ETH, WBTC, wstETH, rETH, USDC, USDT, PAXG, and XAUt.
 
 !!! success "Transaction vouchers"
-    Each confirmed bridge deposit credits your account with **25 transaction vouchers**. A voucher pays one transaction fee in place of 0.01 USDST, and vouchers are used first. Vouchers cannot be transferred.
+    A confirmed bridge deposit worth **$4 or more** tops your account up to **10 transaction vouchers**. A voucher pays one transaction fee, and vouchers are used first. Vouchers cannot be transferred.
 
 !!! info "Bridged tokens"
     Bridged tokens are STRATO-side tokens, named after the source asset (for example "STRATO ETH", symbol `ETH`). Use them for swaps, lending, collateral, and pools, and bridge them back out with **Bridge Out**. Learn more: **[Bridged Tokens](concepts.md#bridged-tokens)**
@@ -70,11 +70,15 @@ Select **Metals** to buy **GOLDST** or **SILVST** (tokenized gold and silver), p
 
 ---
 
-## Step 3: Keep USDST for Fees
+## Step 3: Keep STRATO or USDST for Fees
 
-Every STRATO transaction pays a flat fee of **0.01 USDST** (or one voucher). There is no gas price to set.
+Every STRATO transaction pays a flat fee of **$0.01**. There is no gas price to set. The fee is paid with the first of these you hold:
 
-Some app actions send more than one transaction. For example, approve plus supply costs 0.02 USDST.
+1. one voucher
+2. $0.01 worth of STRATO
+3. USDST, which buys the STRATO you are short of
+
+Some app actions send more than one transaction. For example, approve plus supply pays the fee twice.
 
 Ways to get USDST:
 
@@ -125,9 +129,9 @@ Before committing large amounts:
 
 ### "Insufficient funds" when submitting
 
-The fee is charged before the transaction runs. If you have no voucher and less than 0.01 USDST, the transaction is rejected.
+The fee is charged before the transaction runs. If you have no voucher and not enough STRATO or USDST to cover it, the transaction is rejected.
 
-- Get USDST (see Step 3) or bridge in to receive vouchers
+- Get STRATO or USDST (see Step 3) or bridge in to receive vouchers
 
 ### "Transaction failed"
 

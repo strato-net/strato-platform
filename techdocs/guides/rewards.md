@@ -56,7 +56,7 @@ Guests see the global overview and the Activities and Leaderboard tabs.
 
 1. On **Rewards**, check **Total Claimable Rewards**.
 2. Click **Claim All**. You can also claim individual activities from **My Active Positions**.
-3. Confirm the transaction. It costs **0.01 USDST, or one voucher**.
+3. Confirm the transaction. It costs **$0.01 (in STRATO), or one voucher**.
 
 Claiming settles your pending rewards and transfers the reward token (CATA) to your wallet. Unclaimed rewards don't expire. They keep accumulating until you claim.
 

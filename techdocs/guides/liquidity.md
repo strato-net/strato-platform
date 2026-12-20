@@ -16,7 +16,7 @@ Deposit tokens into STRATO swap pools and earn a share of trading fees.
 
 A pool also has its own detail page with **Deposit**, **Withdraw** and **Pool Stats**. The Rewards page's **Earn Now** buttons and APY links open these pages.
 
-Every STRATO transaction costs **0.01 USDST, or one voucher if you hold one**. Depositing usually takes approvals plus the deposit, and each dialog shows the total **Transaction fee**.
+Every STRATO transaction costs **$0.01: one voucher if you hold one, otherwise $0.01 worth of STRATO**. Depositing usually takes approvals plus the deposit, and each dialog shows the total **Transaction fee**.
 
 ---
 

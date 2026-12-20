@@ -48,9 +48,9 @@ For server-side `POST`s, use an HTTP client whose `User-Agent` nginx recognizes 
 
 ## Fees
 
-- **0.01 USDST** per transaction, or **1 voucher** if the sender holds one (paid through the Decider contract `…dec1de` to FeeCollector `…100d`)
+- **1 voucher** per transaction if the sender holds one, otherwise **$0.01 worth of STRATO** (charged through the Decider contract `…dec1de`). A sender short of STRATO buys the shortfall with USDST.
 - Charged before execution, so reverted transactions still pay
-- No gas price to tune. Submitting N transactions costs N fees (approve plus an action = 0.02 USDST).
+- No gas price to tune. Submitting N transactions costs N fees (approve plus an action = two fees).
 
 ## Key addresses
 

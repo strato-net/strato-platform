@@ -18,7 +18,7 @@ Everything below is in the current app (sidebar section in brackets):
 | Earn products | **Earn** [EARN] | USDST Savings Vault; Yield Vaults (ETH, WBTC, USDC, GOLDST, SILVST, shown as "Coming Soon" until deployed); Stake STRATO |
 | Reward Points | **Rewards** [EARN] | Points for eligible activity; see [Rewards Guide](../guides/rewards.md) |
 
-Every transaction costs 0.01 USDST or one voucher, even if it reverts; approval plus action costs 0.02 USDST. APYs shown in the app are current, variable figures, not promises.
+Every transaction costs $0.01 (in STRATO) or one voucher, even if it reverts; approval plus action pays twice. APYs shown in the app are current, variable figures, not promises.
 
 ---
 
@@ -66,7 +66,7 @@ Net result = pool fees + Earn yield + value of Reward Points
            + change in asset prices
            − stability fees on all vaults
            − swap fees and price impact
-           − transaction fees (0.01 USDST or one voucher each)
+           − transaction fees ($0.01 or one voucher each)
            − impermanent loss on LP positions
 ```
 

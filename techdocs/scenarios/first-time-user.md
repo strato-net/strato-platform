@@ -11,10 +11,10 @@ Get assets onto STRATO, cover your transaction fees, and mint your first USDST.
 
 ## How Fees Work on STRATO
 
-Every STRATO transaction pays a flat fee: **one voucher** if you hold one, otherwise **0.01 USDST**. Many app actions send two calls (approve + action), so a confirmation can show 0.02 USDST. Your USDST and voucher balances are shown in the **USDST Balance** box in the corner of the app. See [Transactions and Fees](../platform/transactions-and-fees.md).
+Every STRATO transaction pays a flat $0.01 fee: **one voucher** if you hold one, otherwise **$0.01 worth of STRATO**. If you hold too little STRATO, your USDST buys the shortfall. Many app actions send two calls (approve + action) and pay the fee twice. Your USDST and voucher balances are shown in the **USDST Balance** box in the corner of the app. See [Transactions and Fees](../platform/transactions-and-fees.md).
 
 !!! tip "You don't need USDST before your first deposit"
-    The bridge relayer submits the STRATO side of a bridge-in deposit for you. When your deposit is confirmed, it also mints vouchers to your STRATO account (25 per deposit in the current relayer), which is enough to pay for your first transactions.
+    The bridge relayer submits the STRATO side of a bridge-in deposit for you. When your deposit is confirmed, it also tops your STRATO account up to 10 vouchers if the deposit is worth $4 or more, which is enough to pay for your first transactions.
 
 ---
 
@@ -95,7 +95,7 @@ See the [Mint USDST (CDP) Guide](../guides/mint-cdp.md).
 
 **Not enough balance for the transaction fee**
 
-- You need one voucher or 0.01 USDST per call. Bridge in a supported stablecoin and receive USDST, swap for USDST, or mint USDST on the Borrow page.
+- You need one voucher, or $0.01 in STRATO or USDST, per call. Bridge in a supported stablecoin and receive USDST, swap for USDST, or mint USDST on the Borrow page.
 
 **Health factor is dropping**
 

@@ -16,7 +16,7 @@ In the STRATO app, **Borrow** (sidebar, under **TRADE**) mints USDST from CDP va
 
 - Sign in to [app.strato.nexus](https://app.strato.nexus) (the Borrow page is read-only for guests).
 - Hold a supported collateral token on STRATO. If your assets are on another chain, bridge them first ([Bridge Assets](bridge.md)).
-- Keep a little USDST or some vouchers for transaction fees. Every STRATO transaction costs **0.01 USDST, or one voucher if you hold one**. Some actions take more than one transaction (for example, a deposit followed by a mint), and the app shows the total before you confirm. The fee is charged even if a transaction reverts.
+- Keep a little STRATO or USDST, or some vouchers, for transaction fees. Every STRATO transaction costs **$0.01: one voucher if you hold one, otherwise $0.01 worth of STRATO**. Some actions take more than one transaction (for example, a deposit followed by a mint), and the app shows the total before you confirm. The fee is charged even if a transaction reverts.
 
 ---
 
@@ -109,7 +109,7 @@ When a vault's health factor drops below 1, any user can repay part of its debt 
 | Cost | How it works |
 |---|---|
 | **Stability fee** | Annual rate set per collateral asset. It compounds every second and is added to your debt. The app shows it for each vault. |
-| **Transaction fee** | 0.01 USDST or one voucher for each STRATO transaction |
+| **Transaction fee** | $0.01 (in STRATO) or one voucher for each STRATO transaction |
 | **Liquidation penalty** | Only charged if your vault is liquidated |
 
 ---

@@ -17,8 +17,8 @@ Declarations such as `bool r = a || b;`, `if` and `require` conditions, and pare
 
 | Network | Precedence |
 |---|---|
-| upquark (mainnet) | Legacy. The switch is not scheduled. |
-| helium (testnet) | Legacy. The switch is not scheduled. |
+| upquark (mainnet) | Solidity precedence from block 1,100,000 |
+| helium (testnet) | Solidity precedence from block 1,300,000 |
 | New networks | Solidity precedence from genesis |
 
 !!! warning "Local tests use the new precedence"

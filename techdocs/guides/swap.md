@@ -11,7 +11,7 @@ Trade one token for another against STRATO's on-chain liquidity pools.
 
 - Sign in to [app.strato.nexus](https://app.strato.nexus). You must be signed in to trade.
 - Hold the token you want to sell on STRATO. Use **Fund** to bridge assets in ([Bridge Assets](bridge.md)).
-- Keep a little USDST or some vouchers for fees. Every STRATO transaction costs **0.01 USDST, or one voucher if you hold one**. A trade usually needs an approval plus the swap, and the **Transaction Fee** line shows the total.
+- Keep a little STRATO or USDST, or some vouchers, for fees. Every STRATO transaction costs **$0.01: one voucher if you hold one, otherwise $0.01 worth of STRATO**. A trade usually needs an approval plus the swap, and the **Transaction Fee** line shows the total.
 
 ---
 

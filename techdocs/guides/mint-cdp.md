@@ -30,7 +30,9 @@ The app's **Borrow** page runs on CDP vaults. For the step-by-step flow, see **[
 | **Liquidation penalty** | Extra collateral a liquidator receives | 5% to 30% |
 | **Close factor** | Most of a vault's debt one liquidation can repay | 50% to 100% |
 
-Admins can also pause one asset or the whole engine. While paused, minting and withdrawing are blocked for that asset. Deposits still require the collateral token to be active.
+Admins can also pause one asset or the whole engine. While paused, minting, withdrawing and liquidating are blocked for that asset. Deposits still require the collateral token to be active.
+
+The engine also has one **maximum price age** for all assets (`priceMaxAge`, 20 minutes on mainnet in December 2026; 0 turns the check off). See the rules below.
 
 ---
 
@@ -59,9 +61,11 @@ The contract enforces these rules on the actions in **Borrow > Your Vaults** (th
 | Action | Allowed when |
 |---|---|
 | Deposit | The collateral token is active. Deposits always raise the health factor. |
-| Withdraw | CR stays at or above the minimum CR, and the asset isn't paused |
-| Mint | CR stays at or above the minimum CR, the debt ceiling isn't exceeded, the vault ends at or above the debt floor, and the asset isn't paused |
+| Withdraw | CR stays at or above the minimum CR, and the asset isn't paused. A vault with debt also needs a fresh oracle price. |
+| Mint | CR stays at or above the minimum CR, the debt ceiling isn't exceeded (the asset's bad debt counts toward it), the vault ends at or above the debt floor, the asset isn't paused, the oracle price is fresh, and USDST is active and not paused |
 | Repay | The vault's debt doesn't end between zero and the debt floor. Repay-all burns the full debt, including accrued fees. |
+
+A price is **fresh** when the oracle updated it within the maximum price age. Deposits and repayments never need a fresh price.
 
 !!! tip "Keep a buffer"
     Minting right up to the minimum CR leaves almost no room for price moves or fee accrual. Keep a margin you are comfortable with, especially for volatile collateral.
@@ -70,22 +74,22 @@ The contract enforces these rules on the actions in **Borrow > Your Vaults** (th
 
 ## Liquidation
 
-A vault can be liquidated once **CR < liquidation ratio** (health factor below 1). Liquidation is a direct sale at the oracle price, with no auction:
+A vault can be liquidated once **CR < liquidation ratio** (health factor below 1). Liquidation needs a fresh oracle price, an unpaused asset, and USDST that is active and not paused. It is a direct sale at the oracle price, with no auction:
 
 1. A liquidator picks your vault and an amount of debt to cover. **Advanced > Liquidations** lists candidates.
 2. The repaid amount is capped by the smallest of:
     - your total debt
-    - the close factor (a share of your debt)
+    - the close factor (a share of your debt). The close factor does not apply, and the whole debt can be repaid, when the collateral can't cover the debt plus penalty or when applying it would leave debt below the debt floor.
     - the amount your collateral can cover **including the penalty**
 3. The liquidator burns that much USDST.
 4. They receive collateral worth `repaid debt × (1 + penalty)` at the oracle price. The amount is clamped to what the vault holds.
-5. If only dust collateral remains, it is seized too.
+5. A liquidation that would leave debt below the debt floor is rejected, unless it uses up the collateral.
 
 Afterwards your vault has less debt and less collateral. The penalty is your loss.
 
 ### Bad Debt
 
-If a liquidation takes all of a vault's collateral and debt still remains, that remainder is recorded as **bad debt** for the asset. Bad debt is paid down by burning USDST against it with `coverBadDebt` on the CDP engine. The burned USDST is not paid back.
+If a liquidation repays all the debt the collateral can cover and debt still remains, that remainder is recorded as **bad debt** for the asset, and any leftover dust collateral goes to the protocol fee collector. Bad debt is paid down by burning USDST against it with `coverBadDebt` on the CDP engine. The burned USDST is not paid back.
 
 ---
 

@@ -147,10 +147,8 @@ Every transaction pays a fee through the Decider (`0xDEC1DE`). The Decider runs 
 **Fees under `FeeRouter`.** When that implementation is `FeeRouter`, each transaction is charged in this order:
 
 1. **Voucher.** It burns one voucher if the sender holds one.
-2. **USDST.** Otherwise it charges $0.01 USDST, split into two parts:
-    - **Proposer's share.** A `proposerFeeBps` share, read from the staking contract, goes to the staking contract. It is credited to the block proposer's operator and delegators, and claimable in USDST.
-    - **Remainder.** The rest goes to `FeeCollector` (`0x100d`).
-3. **Accounting.** It calls the staking contract's `processBlock()`, which updates fee attribution and the liveness counters. A failure there never blocks the transaction.
+2. **STRATO.** Otherwise it charges $0.01 worth of STRATO, sent to a fixed fee address. Nothing is split with the proposer. A sender short of STRATO buys the shortfall with USDST.
+3. **Accounting.** It calls the staking contract's `processBlock()`, which updates the liveness counters and pays the emission below. A failure there never blocks the transaction.
 
 **Block rewards.** Once per block, before the block's transactions, the node calls `payBlockRewards()` on the current fee implementation. `FeeRouter` pays the proposer a flat 0.01 STRATO out of its own STRATO balance:
 

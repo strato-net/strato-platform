@@ -15,20 +15,20 @@ STRATO is a Layer-1 blockchain for real-world-asset-backed DeFi. You can mint an
 - **Smart contracts**: STRATO runs **SolidVM**, a Solidity dialect. It does not execute EVM bytecode. See [SolidVM](solidvm/index.md).
 - **Ethereum-compatible interfaces**: the node accepts Ethereum-format signed transactions and serves Ethereum-style JSON-RPC, so standard wallets can sign for STRATO.
 - **Consensus**: PBFT-style consensus with a stake-weighted proposer. Blocks are final once committed. See [Consensus & Staking](platform/consensus.md).
-- **Fees**: a flat 0.01 USDST (or one voucher) per transaction, with no gas price.
+- **Fees**: a flat $0.01 per transaction, paid with a voucher or in STRATO, with no gas price.
 - **Built-in indexing and sign-in**: contract state is indexed by Cirrus, and users can sign in with an OpenID Connect account whose key is held by Vault.
 
 ### What are the fees on STRATO?
 
-- **Transaction fee**: 1 voucher if you have one, otherwise **0.01 USDST** per transaction. The fee is charged even if the transaction reverts. App actions that send several transactions (for example approve plus supply) pay once per transaction.
+- **Transaction fee**: 1 voucher if you have one, otherwise **$0.01 worth of STRATO** per transaction. If you hold too little STRATO, your USDST buys the shortfall. The fee is charged even if the transaction reverts. App actions that send several transactions (for example approve plus supply) pay once per transaction.
 - **Protocol fees**: set on-chain per feature. Examples: swap fees (default 0.3% on standard pools), borrow interest, and CDP stability fees.
 - **Source-chain gas**: bridging in from another chain costs that chain's gas.
 
 ### What are transaction vouchers?
 
-Prepaid fee credits. One voucher pays one transaction fee in place of 0.01 USDST, and vouchers are used automatically first.
+Prepaid fee credits. One voucher pays one transaction fee, and vouchers are used automatically first.
 
-- The bridge service credits **25 vouchers** for each confirmed bridge deposit
+- A confirmed bridge deposit worth $4 or more tops your balance up to **10 vouchers**
 - Vouchers cannot be transferred
 
 ---
@@ -73,7 +73,7 @@ Bridged assets include ETH, WBTC, wstETH, rETH, USDC, USDT, PAXG, and XAUt.
 
 ### Why do I need USDST?
 
-Transaction fees are paid in USDST when you have no vouchers. USDST is also the stablecoin you mint, borrow, swap, and supply across the protocol.
+When you have no vouchers and too little STRATO, your USDST pays the transaction fee. USDST is also the stablecoin you mint, borrow, swap, and supply across the protocol.
 
 ---
 
@@ -239,7 +239,7 @@ Start the node with `--snapshot` to restore a recent snapshot instead of replayi
 
 ### How do I become a validator?
 
-Register as an operator, bond at least the on-chain minimum stake (self-bond plus delegations), then activate to join the validator set. The **Stake** page in the app walks through these steps. Stake-weighted consensus is active on testnet. On mainnet it activates at block 1,000,000; see [Fork heights](platform/networks.md#fork-heights). Your validator address is your node's consensus key.
+Register as an operator, bond at least the self-bond minimum, then activate to join the validator set. The **Stake** page in the app walks through these steps. Stake-weighted consensus is active on testnet, and on mainnet since block 1,010,000; see [Fork heights](platform/networks.md#fork-heights). Your validator address is your node's consensus key.
 
 See [Consensus & Staking](platform/consensus.md).
 
@@ -249,7 +249,7 @@ See [Consensus & Staking](platform/consensus.md).
 
 ### Transaction failed - what do I do?
 
-1. **No voucher and less than 0.01 USDST**: the fee can't be paid, so the transaction is rejected. Get USDST or bridge in.
+1. **No voucher and not enough STRATO or USDST**: the fee can't be paid, so the transaction is rejected. Get STRATO or USDST, or bridge in.
 2. **Contract revert** (for example, slippage or a health-factor check): read the error, adjust, and retry. Reverted transactions still pay their fee.
 3. **Wrong network** (external wallets): switch your wallet to the STRATO network.
 4. **Nonce mismatch**: wait for pending transactions to confirm, then retry.
