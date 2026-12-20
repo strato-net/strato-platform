@@ -125,14 +125,14 @@ rpc eth_getTransactionReceipt '["0x<hash>"]'
 
 Transaction rules:
 
-- Legacy EIP-155 transactions only
-- `gasPrice` 0 and an explicit gas limit (the app uses `1000000`)
+- Legacy EIP-155 or type-2 (EIP-1559) transactions; a native-value transfer must be type-2
+- `gasPrice` from `eth_gasPrice` and an explicit gas limit (the app uses `1000000`); price times gas must cover the block's fee
 - Submit with `eth_sendRawTransaction`; `eth_sendTransaction` isn't supported
 
 viem write:
 
 ```typescript
-await walletClient.writeContract({ address, abi, functionName, args, type: "legacy", gasPrice: 0n, gas: 1_000_000n });
+await walletClient.writeContract({ address, abi, functionName, args, type: "legacy", gasPrice: await publicClient.getGasPrice(), gas: 1_000_000n });
 ```
 
 ## Bloc

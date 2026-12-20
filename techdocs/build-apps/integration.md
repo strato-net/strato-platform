@@ -240,8 +240,8 @@ You hold the private key, sign locally, and submit with `eth_sendRawTransaction`
 
 **Transaction rules:**
 
-- **Legacy (EIP-155) transactions only.** Don't send EIP-1559 / type-2 envelopes. `eth_feeHistory` and `eth_maxPriorityFeePerGas` aren't implemented, and blocks have no `baseFeePerGas`.
-- Set `gasPrice: 0` and an explicit gas limit (the web app uses `1000000`).
+- **Legacy (EIP-155) or type-2 (EIP-1559) transactions.** A native-value transfer must be type-2. `eth_feeHistory` isn't implemented, so set the fee fields yourself.
+- Set the gas price from `eth_gasPrice` (`maxFeePerGas` for type-2) and an explicit gas limit (the web app uses `1000000`). Gas price times gas limit is the most you agree to pay; if it is below the block's fee, the transaction is rejected with `Fee bound exceeded`. A zero gas price no longer works. The fee charged stays flat.
 - `eth_sendTransaction` isn't supported. Sign locally or use a wallet, and the transaction goes out through `eth_sendRawTransaction`.
 - Public endpoints block `strato_*` methods (for example `strato_traceTransaction`) with `403`. Use `POST /bloc/v2.2/transaction/simulate` for dry runs.
 
@@ -258,7 +258,7 @@ import { privateKeyToAccount } from "viem/accounts";
 export const stratoTestnet = defineChain({
   id: 195049586845898,
   name: "STRATO Testnet",
-  nativeCurrency: { name: "USDST", symbol: "USDST", decimals: 18 }, // label only
+  nativeCurrency: { name: "STRATO", symbol: "STRATO", decimals: 18 },
   rpcUrls: { default: { http: ["https://app.testnet.strato.nexus/rpc"] } },
 });
 
@@ -279,7 +279,7 @@ const hash = await walletClient.writeContract({
   functionName: "transfer",
   args: ["0x<recipient>", parseUnits("1", 18)],
   type: "legacy",
-  gasPrice: 0n,
+  gasPrice: await publicClient.getGasPrice(),
   gas: 1_000_000n,
 });
 await publicClient.waitForTransactionReceipt({ hash });
@@ -287,7 +287,7 @@ await publicClient.waitForTransactionReceipt({ hash });
 
 ### ethers
 
-With ethers v6, set the legacy fields explicitly on every transaction: `type: 0`, `gasPrice: 0n`, and a `gasLimit`.
+With ethers v6, set the legacy fields explicitly on every transaction: `type: 0`, a `gasPrice` from `provider.send("eth_gasPrice", [])`, and a `gasLimit`.
 
 ### ABIs for non-token contracts
 
@@ -356,12 +356,13 @@ build it, clone that repository, run `npm install` and `npm run build`, then loa
 
 ### MetaMask and other EIP-1193 wallets
 
-Add the STRATO network (chain ID and `/rpc` URL), then send legacy transactions with a zero gas price. The web app does this with wagmi (`app/ui/src/pages/Transfer.tsx`). It also passes an explicit nonce from `eth_getTransactionCount`.
+Add the STRATO network (chain ID and `/rpc` URL), then send transactions with a gas price quoted from `eth_gasPrice`.
 
 ```typescript
-import { createWalletClient, custom, erc20Abi, parseUnits } from "viem";
+import { createPublicClient, createWalletClient, custom, erc20Abi, http, parseUnits } from "viem";
 import { stratoTestnet } from "./chain";
 
+const publicClient = createPublicClient({ chain: stratoTestnet, transport: http() });
 const wallet = createWalletClient({ chain: stratoTestnet, transport: custom(window.ethereum!) });
 const [account] = await wallet.requestAddresses();
 await wallet.addChain({ chain: stratoTestnet });
@@ -373,12 +374,12 @@ const hash = await wallet.writeContract({
   functionName: "transfer",
   args: ["0x<recipient>", parseUnits("1", 18)],
   type: "legacy",
-  gasPrice: 0n,
+  gasPrice: await publicClient.getGasPrice(),
   gas: 1_000_000n,
 });
 ```
 
-The wallet address pays the fee, so it needs USDST or a voucher.
+The wallet address pays the fee, so it needs a voucher, STRATO or USDST.
 
 ---
 
