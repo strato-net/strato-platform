@@ -1,6 +1,7 @@
 // Checks that need no database: which events count, for whom, and at what
 // USD value. Run with `npm test`.
 process.env.METAL_FORGE = "f0".repeat(20);
+process.env.STRATO_STAKING = "f1".repeat(20);
 import assert from "assert";
 import axios from "axios";
 import { activityOf, ChainEvent, learn, State } from "../src/indexer/activity";
@@ -13,6 +14,7 @@ const lendingPool = "0000000000000000000000000000000000001005";
 const bridge = "0000000000000000000000000000000000001008";
 const cdpEngine = "0000000000000000000000000000000000001011";
 const metalForge = "f0".repeat(20);
+const staking = "f1".repeat(20);
 const usdst = "aa".repeat(20);
 const eth = "bb".repeat(20);
 const unpriced = "cc".repeat(20);
@@ -68,6 +70,13 @@ assert.strictEqual(usd(ev("SuppliedCollateral", lendingPool, { user: alice, ...d
 assert.strictEqual(usd(ev("Deposited", cdpEngine, { owner: alice, ...deposit })), expected);
 assert.strictEqual(usd(ev("Deposited", "ee".repeat(20), { user: alice, ...deposit })), null);
 assert.strictEqual(usd(ev("Deposited", lendingPool, { user: alice, asset: unpriced, amount: "1" })), null, "unpriced asset");
+
+// Staking: the STRATO amount, signed, and no USD; an unstake is the start of its unbonding
+const stakeOf = (e: ChainEvent) => { const s = activityOf(e, state); return s && [s.account, s.usdWad, s.stakeWad]; };
+assert.deepStrictEqual(stakeOf(ev("Staked", staking, { user: alice, validator: router, amount: "80490344883145873703" }, router)), [alice, 0n, 80490344883145873703n]);
+assert.deepStrictEqual(stakeOf(ev("UnbondingStarted", staking, { user: alice, validator: router, requestId: "1", amount: "5", releaseTime: "9" })), [alice, 0n, -5n]);
+assert.strictEqual(stakeOf(ev("Staked", "ee".repeat(20), { user: alice, validator: router, amount: "5" })), null, "a Staked from another contract is not counted");
+assert.strictEqual(stakeOf(ev("SelfBonded", staking, { operator: alice, validator: router, amount: "5" })), null, "an operator's self-bond is not a stake");
 
 // An amount is in its token's own decimals: 1,000 of a six-decimal token at $5 is $5,000
 learn(ev("PriceUpdated", oracle, { asset: sixDecimals, price: "5000000000000000000" }), state);

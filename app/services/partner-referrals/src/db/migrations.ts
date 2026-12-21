@@ -98,4 +98,23 @@ ALTER TABLE activity
   ADD PRIMARY KEY (block_hash, event_index);
 `,
   },
+  {
+    name: "004_stakes",
+    sql: `
+-- A stake or an unstake of STRATO is a row with the amount it moved (1e18,
+-- negative for an unstake) and no USD value; NULL on every other row.
+ALTER TABLE activity ADD COLUMN stake_wad NUMERIC;
+
+-- The stakes the poller has already passed were not kept, so the chain is
+-- read once more from the start.
+UPDATE progress SET cursor = 0, address = NULL, block_hash = NULL, event_index = NULL, block_number = NULL;
+TRUNCATE activity, prices, pools;
+
+-- An instance of the version before this one, still polling while a
+-- deployment replaces it, would move the position past stakes without
+-- keeping them. It writes no reads_stakes, so its pages are refused.
+ALTER TABLE progress ADD COLUMN reads_stakes BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE progress ALTER COLUMN reads_stakes DROP DEFAULT;
+`,
+  },
 ];

@@ -153,7 +153,7 @@ router.post(
   })
 );
 
-// Referrals, traders and volume per code of the calling key, for [from, to).
+// Referrals, traders, volume and staking per code of the calling key, for [from, to).
 router.get(
   "/partner-api/referrals/metrics",
   asyncHandler(async (req, res) => {
@@ -166,18 +166,23 @@ router.get(
     const cursor = req.query.cursor === undefined ? "" : req.query.cursor;
     if (typeof cursor !== "string" || !/^[A-Z0-9]*$/.test(cursor)) throw badRequest("cursor must be a next_cursor of this endpoint");
     const [codes, progress] = await Promise.all([
-      query<{ code: string; external_user_id: string; referrals: string; traders: string; volume_usd: string }>(
+      query<{ code: string; external_user_id: string; referrals: string; traders: string; volume_usd: string; stakers: string; staked_strato: string; unstaked_strato: string }>(
         `SELECT c.code, c.external_user_id,
                 COUNT(DISTINCT r.account) FILTER (WHERE r.created_at >= $2 AND r.created_at < $3 AND s.active) AS referrals,
-                COUNT(DISTINCT a.account) AS traders,
-                ROUND(COALESCE(SUM(a.usd_wad), 0) / 1e18, 2)::text AS volume_usd
+                COUNT(DISTINCT a.account) FILTER (WHERE a.stake_wad IS NULL) AS traders,
+                ROUND(COALESCE(SUM(a.usd_wad), 0) / 1e18, 2)::text AS volume_usd,
+                COUNT(DISTINCT a.account) FILTER (WHERE a.stake_wad > 0) AS stakers,
+                ROUND(COALESCE(SUM(a.stake_wad) FILTER (WHERE a.stake_wad > 0), 0) / 1e18, 6)::text AS staked_strato,
+                ROUND(COALESCE(-SUM(a.stake_wad) FILTER (WHERE a.stake_wad < 0), 0) / 1e18, 6)::text AS unstaked_strato
          FROM codes c
          LEFT JOIN referrals r ON r.code = c.code
          -- A wallet (counted_from set) is a referral once it has activity
          -- from then on; without that test, confirming would cost nothing.
+         -- An unstake is not such activity: it puts nothing in.
          LEFT JOIN LATERAL (
            SELECT r.counted_from IS NULL
-               OR EXISTS (SELECT 1 FROM activity x WHERE x.account = r.account AND x.block_ts >= r.counted_from) AS active
+               OR EXISTS (SELECT 1 FROM activity x WHERE x.account = r.account AND x.block_ts >= r.counted_from
+                                                     AND (x.stake_wad IS NULL OR x.stake_wad > 0)) AS active
          ) s ON true
          LEFT JOIN activity a ON a.account = r.account AND a.block_ts >= $2 AND a.block_ts < $3
                              AND (r.counted_from IS NULL OR a.block_ts >= r.counted_from)
@@ -198,6 +203,9 @@ router.get(
         referrals: Number(r.referrals),
         traders: Number(r.traders),
         volume_usd: r.volume_usd,
+        stakers: Number(r.stakers),
+        staked_strato: r.staked_strato,
+        unstaked_strato: r.unstaked_strato,
       })),
       next_cursor: codes.rows.length > limit ? page[page.length - 1].code : null,
     });
