@@ -85,7 +85,8 @@ curl "https://partner-api.strato.nexus/partner-api/referrals/metrics?from=2026-1
       "volume_usd": "1250.40",
       "stakers": 2,
       "staked_strato": "5400.000000",
-      "unstaked_strato": "150.000000"
+      "unstaked_strato": "150.000000",
+      "staked_strato_days": "78750.000000"
     }
   ],
   "next_cursor": null
@@ -100,6 +101,7 @@ curl "https://partner-api.strato.nexus/partner-api/referrals/metrics?from=2026-1
 | `stakers` | Referred accounts that staked STRATO during the period |
 | `staked_strato` | STRATO they staked during the period, as text with six decimals |
 | `unstaked_strato` | STRATO that referred accounts unstaked during the period, in the same form |
+| `staked_strato_days` | STRATO that referred accounts kept staked, times the days of the period they kept it staked, in the same form |
 | `data_as_of` | How current the numbers are. Normally within seconds of now; if it is further back, the latest activity is not included yet |
 | `next_cursor` | `null` on the last page; otherwise pass it as `cursor` to get the next page |
 
@@ -120,6 +122,12 @@ Codes with no referrals are listed too, with zeros.
   `unstaked_strato` is the net amount staked during the period, which is
   negative when more was unstaked than staked. Moving stake between
   validators changes neither number.
+- **Staking over time:** `staked_strato_days` weighs stake by how long it
+  stays staked: 100 STRATO staked for half of a 30-day period is 1500.
+  Unstaking and staking again gains nothing, and STRATO stops counting when
+  its unstake is made. Stake that was already in place when the period
+  starts counts from the start of the period. For a period that has not
+  ended, the number grows until it does.
 
 ## Errors
 

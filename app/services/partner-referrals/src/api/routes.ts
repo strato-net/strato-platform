@@ -166,14 +166,28 @@ router.get(
     const cursor = req.query.cursor === undefined ? "" : req.query.cursor;
     if (typeof cursor !== "string" || !/^[A-Z0-9]*$/.test(cursor)) throw badRequest("cursor must be a next_cursor of this endpoint");
     const [codes, progress] = await Promise.all([
-      query<{ code: string; external_user_id: string; referrals: string; traders: string; volume_usd: string; stakers: string; staked_strato: string; unstaked_strato: string }>(
+      query<{ code: string; external_user_id: string; referrals: string; traders: string; volume_usd: string; stakers: string; staked_strato: string; unstaked_strato: string; staked_strato_days: string }>(
         `SELECT c.code, c.external_user_id,
                 COUNT(DISTINCT r.account) FILTER (WHERE r.created_at >= $2 AND r.created_at < $3 AND s.active) AS referrals,
                 COUNT(DISTINCT a.account) FILTER (WHERE a.stake_wad IS NULL) AS traders,
                 ROUND(COALESCE(SUM(a.usd_wad), 0) / 1e18, 2)::text AS volume_usd,
                 COUNT(DISTINCT a.account) FILTER (WHERE a.stake_wad > 0) AS stakers,
                 ROUND(COALESCE(SUM(a.stake_wad) FILTER (WHERE a.stake_wad > 0), 0) / 1e18, 6)::text AS staked_strato,
-                ROUND(COALESCE(-SUM(a.stake_wad) FILTER (WHERE a.stake_wad < 0), 0) / 1e18, 6)::text AS unstaked_strato
+                ROUND(COALESCE(-SUM(a.stake_wad) FILTER (WHERE a.stake_wad < 0), 0) / 1e18, 6)::text AS unstaked_strato,
+                -- Each referred account's staked balance, held over the part of the window it was held for.
+                -- The balance is the net of its counted stakes and unstakes and never below zero, so STRATO
+                -- that is unstaked and staked again adds nothing; time yet to come (past as_of) adds nothing either.
+                (SELECT ROUND(COALESCE(SUM(b.balance * EXTRACT(EPOCH FROM b.until - b.since)) FILTER (WHERE b.until > b.since), 0) / 86400 / 1e18, 6)::text
+                 FROM (
+                   SELECT GREATEST(SUM(k.stake_wad) OVER held, 0) AS balance,
+                          GREATEST(k.block_ts, $2) AS since,
+                          LEAST(LEAD(k.block_ts) OVER held, $3, (SELECT as_of FROM progress WHERE name = 'cirrus')) AS until
+                   FROM referrals q
+                   JOIN activity k ON k.account = q.account AND k.stake_wad IS NOT NULL AND k.block_ts < $3
+                                  AND (q.counted_from IS NULL OR k.block_ts >= q.counted_from)
+                   WHERE q.code = c.code
+                   WINDOW held AS (PARTITION BY k.account ORDER BY k.block_ts, k.block_hash, k.event_index)
+                 ) b) AS staked_strato_days
          FROM codes c
          LEFT JOIN referrals r ON r.code = c.code
          -- A wallet (counted_from set) is a referral once it has activity
@@ -206,6 +220,7 @@ router.get(
         stakers: Number(r.stakers),
         staked_strato: r.staked_strato,
         unstaked_strato: r.unstaked_strato,
+        staked_strato_days: r.staked_strato_days,
       })),
       next_cursor: codes.rows.length > limit ? page[page.length - 1].code : null,
     });

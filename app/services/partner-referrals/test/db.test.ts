@@ -133,8 +133,8 @@ const carol = "44".repeat(20);
   assert.strictEqual(metrics.next_cursor, null);
   const byCode = Object.fromEntries(metrics.codes.map((c: any) => [c.code, c]));
   // to is exclusive: the 2026-12-01T00:00:00Z event is outside the window
-  assert.deepStrictEqual(byCode[code], { code, external_user_id: "u1", referrals: 1, traders: 1, volume_usd: "100.56", stakers: 0, staked_strato: "0.000000", unstaked_strato: "0.000000" });
-  assert.deepStrictEqual(byCode[quiet], { code: quiet, external_user_id: "u2", referrals: 0, traders: 0, volume_usd: "0.00", stakers: 0, staked_strato: "0.000000", unstaked_strato: "0.000000" });
+  assert.deepStrictEqual(byCode[code], { code, external_user_id: "u1", referrals: 1, traders: 1, volume_usd: "100.56", stakers: 0, staked_strato: "0.000000", unstaked_strato: "0.000000", staked_strato_days: "0.000000" });
+  assert.deepStrictEqual(byCode[quiet], { code: quiet, external_user_id: "u2", referrals: 0, traders: 0, volume_usd: "0.00", stakers: 0, staked_strato: "0.000000", unstaked_strato: "0.000000", staked_strato_days: "0.000000" });
   assert.strictEqual(metrics.codes.length, 2, "only this key's codes");
   // A later window: the signup is outside it, the trade inside
   const december = (await call("GET", "/referrals/metrics?from=2026-12-01T00:00:00Z&to=2027-01-01T00:00:00Z", keyA)).body;
@@ -188,18 +188,25 @@ const carol = "44".repeat(20);
   const erin = "66".repeat(20);
   const stakeCode = (await call("POST", "/referrals/codes", keyA, { external_user_id: "u6" })).body.code;
   await call("POST", "/referrals/signups", keyInternal, { code: stakeCode, account: erin, since: ago(0.5).toISOString() });
-  const stakeMetrics = async () => {
-    const { codes } = (await call("GET", `/referrals/metrics?from=${ago(2).toISOString()}&to=${ago(-1).toISOString()}`, keyA)).body;
+  // Times are counted back from one instant, which is also how far the chain has been read
+  const read = new Date();
+  const back = (days: number) => new Date(read.getTime() - days * 86_400_000);
+  const stakeMetrics = async (from = back(2), to = back(-1)) => {
+    const { codes } = (await call("GET", `/referrals/metrics?from=${from.toISOString()}&to=${to.toISOString()}`, keyA)).body;
     const c = codes.find((x: any) => x.code === stakeCode);
-    return [c.referrals, c.traders, c.volume_usd, c.stakers, c.staked_strato, c.unstaked_strato];
+    return [c.referrals, c.traders, c.volume_usd, c.stakers, c.staked_strato, c.unstaked_strato, c.staked_strato_days];
   };
   // tenths of a STRATO, negative for an unstake
-  const stake = (eventIndex: number, days: number, tenths: bigint) => ({ blockHash: "b", eventIndex, account: erin, blockTs: ago(days), usdWad: 0n, stakeWad: tenths * 10n ** 17n });
+  const stake = (eventIndex: number, days: number, tenths: bigint) => ({ blockHash: "b", eventIndex, account: erin, blockTs: back(days), usdWad: 0n, stakeWad: tenths * 10n ** 17n });
   // A stake from before the wallet confirmed does not count, and an unstake does not make the wallet a referral
-  await commit(state, [stake(8, 1, 1000n), stake(9, 0.3, -50n)], at(7), at(9), asOf);
-  assert.deepStrictEqual(await stakeMetrics(), [0, 0, "0.00", 0, "0.000000", "5.000000"]);
-  await commit(state, [stake(10, 0.2, 125n), stake(11, 0.1, 300n)], at(9), at(11), asOf);
-  assert.deepStrictEqual(await stakeMetrics(), [1, 0, "0.00", 1, "42.500000", "5.000000"]);
+  await commit(state, [stake(8, 1, 1000n), stake(9, 0.3, -50n)], at(7), at(9), read);
+  assert.deepStrictEqual(await stakeMetrics(), [0, 0, "0.00", 0, "0.000000", "5.000000", "0.000000"]);
+  await commit(state, [stake(10, 0.2, 125n), stake(11, 0.1, 300n)], at(9), at(11), read);
+  // Held over time: the 5 unstaked comes off what is staked next, so 7.5 STRATO for 0.1 days, then 37.5 up to where the chain has been read
+  assert.deepStrictEqual(await stakeMetrics(), [1, 0, "0.00", 1, "42.500000", "5.000000", "4.500000"]);
+  // A window holds only its own part of that time, and the balance it opens with was staked before it
+  assert.strictEqual((await stakeMetrics(back(0.15), back(0.05)))[6], "2.250000");
+  assert.strictEqual((await stakeMetrics(back(0.05), back(-1)))[6], "1.875000");
   assert.deepStrictEqual(await walletMetrics(), [1, 1, "9.00"], "another code's numbers are as they were");
   // A page of the version that read no stakes is refused, so it cannot move the position past them
   await assert.rejects(query("INSERT INTO progress (name, cursor, as_of) VALUES ('cirrus', 12, now()) ON CONFLICT (name) DO UPDATE SET cursor = EXCLUDED.cursor"), /reads_stakes/);
