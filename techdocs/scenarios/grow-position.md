@@ -98,7 +98,7 @@ You can loop with any asset the Borrow page lists as eligible collateral (for ex
 
 - Stability fee on your USDST debt, shown per vault
 - Swap fees and price impact on each trade
-- STRATO transaction fees: 0.01 USDST or one voucher per call
+- STRATO transaction fees: $0.01 (in STRATO) or one voucher per call
 
 The loop only pays off if the asset's price gain beats these costs.
 

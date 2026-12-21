@@ -15,7 +15,7 @@ npm install -D tsx typescript
 ```
 
 !!! info "Fees"
-    Each transaction costs 0.01 USDST, or one voucher. Approve plus an action is two transactions, so it costs 0.02. Reverted transactions still pay. See [Transactions and Fees](../platform/transactions-and-fees.md).
+    Each transaction costs one voucher, or else $0.01 worth of STRATO (USDST buys a shortfall). Approve plus an action is two transactions, so it pays twice. Reverted transactions still pay. See [Transactions and Fees](../platform/transactions-and-fees.md).
 
 ---
 
@@ -88,7 +88,7 @@ A service account deposits collateral into a CDP vault and mints USDST. The node
 Prerequisites:
 
 - OAuth client credentials from [support.blockapps.net](https://support.blockapps.net)
-- The account's address holds the collateral token, plus USDST or vouchers for three fees
+- The account's address holds the collateral token, plus vouchers, STRATO or USDST for three fees
 - The collateral is a supported CDP asset (see `GET /api/cdp/assets`)
 
 ```typescript
@@ -102,7 +102,7 @@ const DISCOVERY_URL =
 const USDST = "937efa7e3a77e20bbdbd7c0d32b6514f368c1010";
 const VOUCHER = "000000000000000000000000000000000000100e";
 const CDP_REGISTRY = "0000000000000000000000000000000000001012";
-const FEE = 10n ** 16n; // 0.01 USDST
+const MAX_USDST_PER_FEE = 2n * 10n ** 16n; // the most USDST one fee can cost when it buys STRATO
 
 async function getAccessToken(): Promise<string> {
   const { data: oidc } = await axios.get(DISCOVERY_URL);
@@ -124,11 +124,12 @@ async function balanceOf(table: string, contract: string, user: string): Promise
   return BigInt(rows[0]?.value ?? "0");
 }
 
-// Same rule as app/backend/src/utils/txBuilder.ts: one voucher (1e18) covers one 0.01 USDST fee.
+// One voucher (1e18) pays one fee. Without one, USDST buys the STRATO fee, at up to 0.02 USDST each.
+// An account that holds STRATO pays in STRATO first; this simple check does not count it.
 async function ensureFees(user: string, txCount: number) {
   const usdst = await balanceOf("BlockApps-Token-_balances", USDST, user);
   const vouchers = await balanceOf("BlockApps-Voucher-_balances", VOUCHER, user);
-  if (usdst + vouchers / 100n < FEE * BigInt(txCount)) throw new Error("Not enough USDST or vouchers for fees");
+  if (vouchers / 10n ** 18n + usdst / MAX_USDST_PER_FEE < BigInt(txCount)) throw new Error("Not enough USDST or vouchers for fees");
 }
 
 async function submit(token: string, calls: { contractAddress: string; method: string; args: object }[]) {
@@ -201,7 +202,7 @@ import { privateKeyToAccount } from "viem/accounts";
 const stratoTestnet = defineChain({
   id: 195049586845898,
   name: "STRATO Testnet",
-  nativeCurrency: { name: "USDST", symbol: "USDST", decimals: 18 }, // label only
+  nativeCurrency: { name: "STRATO", symbol: "STRATO", decimals: 18 },
   rpcUrls: { default: { http: ["https://app.testnet.strato.nexus/rpc"] } },
 });
 
@@ -213,12 +214,12 @@ const poolAbi = parseAbi([
   "function swap(bool isAToB, uint256 amountIn, uint256 minAmountOut, uint256 deadline) returns (uint256)",
 ]);
 
-const legacy = { type: "legacy", gasPrice: 0n, gas: 1_000_000n } as const;
-
 async function main() {
   const account = privateKeyToAccount(process.env.PRIVATE_KEY as `0x${string}`);
   const publicClient = createPublicClient({ chain: stratoTestnet, transport: http() });
   const wallet = createWalletClient({ account, chain: stratoTestnet, transport: http() });
+  // Gas price times gas is the most you agree to pay; it must cover the block's flat fee.
+  const legacy = { type: "legacy", gasPrice: await publicClient.getGasPrice(), gas: 1_000_000n } as const;
 
   const amountIn = parseUnits(process.argv[2] ?? "10", 18);
 

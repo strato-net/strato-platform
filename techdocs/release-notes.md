@@ -1,6 +1,6 @@
 # Release Notes
 
-These notes cover STRATO releases **11.4 through 19.1**. Notes for 11.3 and earlier are on the legacy documentation site, [old-docs.strato.nexus](https://old-docs.strato.nexus).
+These notes cover STRATO releases **11.4 through 19.20**. Notes for 11.3 and earlier are on the legacy documentation site, [old-docs.strato.nexus](https://old-docs.strato.nexus).
 
 **Versioning.** Releases are tagged `MAJOR.MINOR[.PATCH]` (for example `18.10` or `16.6.2`). Release candidates are tagged `-rcN` first (for example `19.1-rc0`). The repository's `VERSION` file holds the current version. There is no 13.x. Since 15.x, minor releases ship about once a week.
 
@@ -10,9 +10,298 @@ These notes cover STRATO releases **11.4 through 19.1**. Notes for 11.3 and earl
 
 Each entry lists only changes that users, developers or node operators can see.
 
+**Releases and mainnet.** A release ships code. A consensus change takes effect on a network only at its [fork height](platform/networks.md#fork-heights), and a contract change only once the contract is upgraded on that network.
+
 ---
 
 ## 19.x
+
+### 19.20
+
+_2026-12-16_
+
+**Changed**
+
+- SolidVM overload dispatch is fork-gated: a call by name runs the overload its arguments match. Helium's SolidVM forks move to block 1,300,000 (#7861).
+- `strato_*` methods are refused on public `/rpc` by the server itself (#7847).
+- The Vault default is `vault.strato.nexus` (#7859).
+
+**Added**
+
+- `TokenRouter` contract with its route types (#7857).
+
+### 19.19
+
+_2026-12-11_
+
+**Changed**
+
+- `CDPEngine` blocks minting, withdrawing against debt and liquidating on a stale oracle price (#7827), and blocks mint and liquidate while USDST is paused or inactive (#7830).
+- Bad debt counts against an asset's debt ceiling (#7829). Junior notes are retired; `coverBadDebt` burns USDST against bad debt (#7832).
+- Liquidation seizes collateral only for burned debt and leaves no dust (#7831).
+
+**Fixed**
+
+- `CDPEngine` accrues at the old rate before a stability fee change (#7828). Further CDP audit fixes (#7833).
+- `YieldVault` first-deposit, open-queue and paused-loss fixes (#7843).
+
+See [Mint USDST via CDP](guides/mint-cdp.md).
+
+### 19.18
+
+_2026-12-10_
+
+!!! warning "SolidVM forks scheduled"
+    The storage-copy and operator-precedence forks now have heights on both public networks. See [Fork heights](platform/networks.md#fork-heights).
+
+**Changed**
+
+- Bridge-in fee vouchers come with a deposit worth $4 or more (#7825).
+
+### 19.17
+
+_2026-12-07_
+
+**Changed**
+
+- Bridge-in vouchers have a USD minimum and top the recipient up to a cap, in place of a fixed grant per deposit (#7814).
+- nginx security fixes and OpenResty 1.31.9.1 with TLS 1.3 (#7819).
+
+**Added**
+
+- `node-failover`; the HA deployment moves to `infra/ha-node` (#7820).
+- Fund: connect MetaMask from a phone browser through WalletConnect (#7822).
+
+### 19.16
+
+_2026-12-02_
+
+**Added**
+
+- **Advanced > Airdrop** tab to claim a STRATO airdrop allocation (#7810).
+
+### 19.15
+
+_2026-12-01_
+
+**Added**
+
+- Monthly step vesting curve (#7762).
+- A first-time user popup replaces the milestone popup (#7806).
+
+**Fixed**
+
+- Audit fixes and launch work (#7800), SolidVM hardening (#7809), and consensus, p2p and convoke hardening (#7808).
+- Bridge-in and sign-in UX fixes (#7807).
+
+### 19.14
+
+_2026-11-24_
+
+**Changed**
+
+- `eth_getBalance` reports the effective STRATO balance across gas tokens (#7756).
+- The Stripe onramp is retired (#7777).
+
+**Added**
+
+- The app's fee widget shows transactions remaining (#7792).
+- Stake page: self-bond is included and STRATO rewards are shown exactly (#7766, #7771).
+
+**Fixed**
+
+- The bridge verifies smart-wallet ETH deposits through router events and traces (#7765).
+
+### 19.13
+
+_2026-11-21_
+
+**Added**
+
+- Vesting: Safe `VestingPool` ported to SolidVM with a STRATO-side manager (#7633, #7672).
+- `proposalTimeoutS` makes the sequencer's dead-proposer timeout configurable (#7768).
+- Rate limits for `/rpc` (#7751).
+
+**Removed**
+
+- The backend's `/api/diagnostics` endpoint (#7752).
+
+### 19.12
+
+_2026-11-18_
+
+!!! warning "Fork heights"
+    Upquark's staking activation and four hardening forks are set to block 1,010,000, and helium's four hardening forks to block 1,217,000 (#7747, #7748). See [Fork heights](platform/networks.md#fork-heights).
+
+**Changed**
+
+- SolidVM and contract hardening behind scheduled fork activations (#7742).
+- nginx serves TLS 1.2 only (#7745). 19.17 restores TLS 1.3.
+- Pending bridge deposits are scoped to the signed-in user (#7732).
+
+### 19.11
+
+_2026-11-17_
+
+**Added**
+
+- Staking: admission by right, the emission schedule and consensus weight bootstrap (#7666, #7713).
+- Admin pins on the validator set, respected by staking (#7708).
+- Validator to operator binding: `strato-authorize-operator`, an operator-change API and UI (#7561).
+
+**Changed**
+
+- Caught-failure rollback is gated by a network activation height (#7715).
+- Malformed transaction envelopes are refused at intake (#7716). The pool refuses senders that can't pay any fee and caps each sender (#7727).
+
+**Fixed**
+
+- Escrow: reentrancy drain, one redemption per link, refund logic (#7704).
+- Consensus and p2p hardening (#7707, #7722, #7723, #7726, #7729).
+
+### 19.10
+
+_2026-11-13_
+
+!!! warning "Upquark fork at block 1,000,000"
+    Upquark's STRATO-gas, receipts-root and emit-arg forks activate at block 1,000,000 (#7692). From that block, fees are paid in STRATO. See [Transactions & Fees](platform/transactions-and-fees.md#fees).
+
+**Changed**
+
+- Every SolidVM value gets its own RLP encoding, behind a fork (#7693).
+- PBFT message signatures are bound to their view, and stale proposals are ignored (#7679).
+- Vault authentication and deployment are hardened (#7676).
+
+**Added**
+
+- Partner referrals service (#7684).
+
+### 19.9
+
+_2026-11-08_
+
+**Fixed**
+
+- `strato-setup` works for host UIDs other than 1000, and snapshot restores are sized per role (#7652).
+- `strato-up` mounts `--sslDir` files into the prebuilt `strato-setup` container (#7653).
+
+### 19.8
+
+_2026-11-03_
+
+**Added**
+
+- STRATO as a gas option (#7528). STRATO fees go to `0xdead5712a7…dead5712a70` (#7640).
+- Consensus validates block header timestamps (#7517).
+
+**Changed**
+
+- `strato-snapshot` compresses archives with zstd (#7634).
+- `/api/contact` is rate-limited per client IP (#7643).
+
+### 19.7
+
+_2026-10-27_
+
+**Changed**
+
+- Fund is simplified and the Buy Metals UI is paused (#7627).
+- The Diversified Vault is removed from the UI, backend and nginx (#7567).
+
+**Fixed**
+
+- p2p counts only established peers and backs off on `TooManyPeers` (#7610).
+- Transfer stake for Rewards (#7595).
+
+**Removed**
+
+- `strato-vscode` (#7620).
+
+### 19.6
+
+_2026-10-21_
+
+**Added**
+
+- High-availability app node (#7488).
+- Node roles: `--role=api-node` (#7596) and `--role=validator` (#7591). `ethconf.yaml` records the role (#7599).
+- An all-Docker mode and prebuilt images (#7602, #7603). See [Run from prebuilt images](node/prebuilt.md).
+- Custom TCP and UDP ports for p2p and discovery (#7601).
+- MetaMask support and an add-network button in the MetaMask guide (#7589, #7598).
+
+**Changed**
+
+- Blockstanbul validates `transactionsRoot` (#7594).
+- Guests can load bridge routes without signing in (#7604).
+
+### 19.5
+
+_2026-10-07_
+
+**Added**
+
+- State proofs: a REST route, `eth_getProof` and `strato_getStateProof` (#7570).
+
+**Changed**
+
+- Emit-arg evaluation is fork-gated (#7576).
+- New Cirrus indexes on events and storage (#7568, #7581).
+
+### 19.4
+
+_2026-09-30_
+
+**Removed**
+
+- The CreditCardTopUp feature (#7553).
+
+**Fixed**
+
+- `eth_getLogs` encoding for events emitted through proxies (#7564).
+- Candidate blocks are built only on the selected proposer (#7538).
+- `strato-snapshot` postgres readiness race (#7559).
+
+### 19.3
+
+_2026-09-25_
+
+**Added**
+
+- Admin and configuration changes emit events (#7539).
+
+**Fixed**
+
+- CDP derives `unitScale` from token decimals and never accepts it from calldata (#7519).
+- Governance never votes out the last validator or admin (#7518).
+
+**Removed**
+
+- The tracking server and bot (#7541).
+
+### 19.2
+
+_2026-09-23_
+
+**Added**
+
+- Faster `strato-snapshot` pull and restore (#7514).
+- Oracle feeds for LIT, DOGE, Brent crude and BOOE (#7507, #7525).
+- Helium HYPE Yield Vault (#7516).
+- Bridge idempotency (#7534).
+
+**Changed**
+
+- The Diversified Vault is sunset: deposits are closed and Withdraw All is added (#7531).
+- The `strato-wallet` extension moves to its own repository (#7526).
+
+### 19.1.1
+
+_2026-09-17_
+
+**Fixed**
+
+- `strato-p2p` broadcasts sequencer events to every peer on the JLog backend (#7508).
+- JSON-RPC replies are dispatched by request id (#7510).
 
 ### 19.1
 

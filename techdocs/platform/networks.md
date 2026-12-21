@@ -90,7 +90,7 @@ Genesis also deploys the Mercata DeFi contracts:
 - `RewardsChef` and `SafetyModule`
 - the initial tokens and swap pools
 
-The node treats USDST (`0x937efa7e3a77e20bbdbd7c0d32b6514f368c1010`) as the chain's native token. For fees, see [Transactions and Fees](transactions-and-fees.md).
+The node treats USDST (`0x937efa7e3a77e20bbdbd7c0d32b6514f368c1010`) as the chain's native token until the network's STRATO-gas fork height, and STRATO from then on (see [Fork heights](#fork-heights)). For fees, see [Transactions and Fees](transactions-and-fees.md).
 
 ## Fork heights
 
@@ -104,9 +104,10 @@ Most fork heights are defined in `strato/core/vm-tools/src/Blockchain/Forks.hs`.
 | Change | `helium` | `upquark` | Other networks |
 |---|---|---|---|
 | SolidVM pass-by-reference semantics | 33,918 | Genesis | Genesis |
-| Receipts root in block headers | 250,000 | 2,000,000 | Genesis |
+| Receipts root in block headers | 250,000 | 1,000,000 | Genesis |
+| STRATO as the native token and fee currency | 900,000 | 1,000,000 | Genesis, on networks with a STRATO token |
 | Block-reward event included in the block's first receipt | 300,000 | 1,010,000 | Staking activation height |
-| SolidVM Solidity operator precedence | Not scheduled | Not scheduled | Genesis |
+| SolidVM Solidity operator precedence | 1,300,000 | 1,100,000 | Genesis |
 
 Staking activation is set per network in `ethconf.yaml` (`networkConfig`), with these defaults. On `upquark` and `helium` the heights are fixed in code and the values in `ethconf.yaml` are ignored:
 

@@ -83,7 +83,7 @@ Switch off auto-allocation to override this, for example to keep debt off an ass
 2. **Repay** the same amount in vault A.
 3. Optionally **Withdraw** the collateral freed in vault A.
 
-Cost: a few transactions at 0.01 USDST (or one voucher) each. Worth it only if the fee difference on the moved debt exceeds that over your holding period.
+Cost: a few transactions at $0.01 (or one voucher) each. Worth it only if the fee difference on the moved debt exceeds that over your holding period.
 
 ### Add headroom where it's thinnest
 

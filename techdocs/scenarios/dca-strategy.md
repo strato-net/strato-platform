@@ -56,7 +56,7 @@ Note the date, amount and price. The **Activity Feed** page lists your past tran
 | Cost | Paid in |
 |------|---------|
 | Bridge deposit gas | Source network's gas token; varies with congestion |
-| STRATO transaction fees | 0.01 USDST or one voucher per call |
+| STRATO transaction fees | $0.01 (in STRATO) or one voucher per call |
 | Swap fee | Deducted from the trade (0.3% default on standard pools; varies by pool) |
 | Price impact | Larger trades in thinner pools get worse prices |
 

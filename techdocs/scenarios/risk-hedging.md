@@ -93,7 +93,7 @@ With no in-app alerts, set your own routine:
 - [ ] Each vault's Health Factor on **Borrow** (the app highlights values below 1.5)
 - [ ] Oracle prices of your collateral assets
 - [ ] Stability fee per vault (it compounds into your debt)
-- [ ] USDST and voucher balance for transaction fees (0.01 USDST or one voucher per transaction, charged even if it reverts). Running out blocks you from repaying or depositing.
+- [ ] STRATO, USDST and voucher balance for transaction fees ($0.01 or one voucher per transaction, charged even if it reverts). Running out blocks you from repaying or depositing.
 - [ ] V3 positions: in range or out of range (**V3 Liquidity** → **My Positions**)
 
 ---

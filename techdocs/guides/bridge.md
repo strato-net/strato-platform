@@ -25,9 +25,9 @@ Each asset is enabled per chain. A token may be bridgeable from one chain and no
 ## Fees
 
 - **On the external chain** you pay that chain's gas from your external wallet (approval plus deposit).
-- **On STRATO** every transaction costs **0.01 USDST, or one voucher if you hold one**. Bridging out takes STRATO transactions (approval plus request), and the Transaction Summary shows the fee.
+- **On STRATO** every transaction costs **$0.01: one voucher if you hold one, otherwise $0.01 worth of STRATO**. Bridging out takes STRATO transactions (approval plus request), and the Transaction Summary shows the fee.
 - **Deposit actions** (auto-save, auto-forge) and **Buy Metals** show any conversion fee on their cards before you confirm.
-- **Vouchers:** when a bridge-in deposit is confirmed, the bridge service mints transaction vouchers to the recipient (currently 25 per confirmed deposit). Vouchers can't be transferred. See [Transaction Vouchers](../concepts.md#transaction-vouchers).
+- **Vouchers:** when a bridge-in deposit is confirmed, the bridge service tops the recipient's voucher balance up to 10, if the deposit is worth $4 or more. A recipient who already holds 10 or more gets none. Vouchers can't be transferred. See [Transaction Vouchers](../concepts.md#transaction-vouchers).
 - A STRATO transaction pays its fee **even if it reverts**.
 
 ---

@@ -11,7 +11,7 @@ Develop against **testnet**:
 | Chain ID | `195049586845898` (`0xb165855668ca`) | `123354377739506` (`0x7030addddcf2`) |
 
 !!! info "Fees"
-    Every transaction costs **0.01 USDST**, or **one voucher** if the sender holds one. The fee is charged before execution, so reverted transactions still pay. You don't need ETH and there is no gas price to tune. See [Transactions and Fees](../platform/transactions-and-fees.md).
+    Every transaction costs **one voucher** if the sender holds one, otherwise **$0.01 worth of STRATO**. The fee is charged before execution, so reverted transactions still pay. You don't need ETH and there is no gas price to tune. See [Transactions and Fees](../platform/transactions-and-fees.md).
 
 ---
 
@@ -64,8 +64,8 @@ import { defineChain } from "viem";
 export const stratoTestnet = defineChain({
   id: 195049586845898,
   name: "STRATO Testnet",
-  // Label only: fees are charged in USDST or vouchers, not through gas.
-  nativeCurrency: { name: "USDST", symbol: "USDST", decimals: 18 },
+  // Fees are charged in STRATO or vouchers, as a flat amount, not through gas.
+  nativeCurrency: { name: "STRATO", symbol: "STRATO", decimals: 18 },
   rpcUrls: { default: { http: ["https://app.testnet.strato.nexus/rpc"] } },
 });
 
@@ -107,7 +107,7 @@ Choose how the transaction gets signed.
 
 ### Option A: sign with your own key (JSON-RPC)
 
-The sending address needs enough USDST for the amount plus the fee.
+The sending address needs the USDST it sends, plus a voucher, STRATO or extra USDST for the fee.
 
 Create `send.ts`:
 
@@ -126,9 +126,10 @@ async function main() {
     abi: erc20Abi,
     functionName: "transfer",
     args: [process.env.RECIPIENT as `0x${string}`, parseUnits("1", 18)],
-    // STRATO accepts legacy (EIP-155) transactions. The fee is not gas-based.
+    // The fee is flat, not gas-based. Gas price times gas is only the most you agree to pay,
+    // and it must cover the block's fee, so quote the price.
     type: "legacy",
-    gasPrice: 0n,
+    gasPrice: await client.getGasPrice(),
     gas: 1_000_000n,
   });
 

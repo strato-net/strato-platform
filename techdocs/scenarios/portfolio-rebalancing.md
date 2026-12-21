@@ -16,7 +16,7 @@ Shift your exposure between assets while keeping a USDST position open.
 | Swap between assets | **Trade** |
 | Buy GOLDST or SILVST at the oracle price | **Fund** → **Buy Metals** |
 
-**Costs:** every transaction costs 0.01 USDST, or one voucher if you hold one, even if it reverts. An action that needs an approval plus the action itself costs 0.02 USDST. Swaps also pay the pool's swap fee and any price impact. See [Transactions & Fees](../platform/transactions-and-fees.md).
+**Costs:** every transaction costs $0.01 (in STRATO), or one voucher if you hold one, even if it reverts. An action that needs an approval plus the action itself pays the fee twice. Swaps also pay the pool's swap fee and any price impact. See [Transactions & Fees](../platform/transactions-and-fees.md).
 
 ---
 

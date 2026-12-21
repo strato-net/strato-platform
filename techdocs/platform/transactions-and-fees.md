@@ -29,10 +29,10 @@ All contracts run on SolidVM. There is no EVM execution engine.
 
 ### How Ethereum transactions run
 
-- **Value transfer with empty `data`:** becomes a transfer of the native token, USDST.
+- **Value transfer with empty `data`:** moves the native token. That is STRATO from the network's STRATO-gas fork height (see [Networks](networks.md#fork-heights)) and USDST before it. From that height the transfer must be a type-2 (EIP-1559) envelope.
 - **Call with `data`:** the 4-byte selector is matched to a SolidVM function on the target contract, and the arguments are ABI-decoded.
 - **Contract creation with EVM bytecode:** rejected.
-- **EIP-1559 and EIP-2930 typed Ethereum transactions:** not decoded. Sign legacy transactions.
+- **Typed Ethereum envelopes:** accepted from the STRATO-gas fork height. Before it, only legacy transactions are.
 
 ## Signing Paths
 
@@ -96,45 +96,55 @@ These are set per node when it starts (see [Node configuration](../node/configur
 
 nginx also limits request bodies to 4 MB (1 MB for `/api`).
 
-Gas does not determine the fee charged. `eth_gasPrice` returns a fixed compatibility quote that, multiplied by the fixed 21,000-gas estimate, gives approximately 0.01 USDST. Changing gas settings changes the wallet's estimate, not the fee charged. The only per-transaction cost is the fee below.
+Gas does not determine the fee charged. `eth_gasPrice` returns the current block's flat fee spread over the fixed gas estimate, so the wallet's total comes to about $0.01 in STRATO. Changing gas settings changes the wallet's estimate, not the fee charged. The only per-transaction cost is the fee below.
 
 ## Fees
 
-Every transaction pays a flat fee **before it runs**:
+Every transaction pays a flat **$0.01** fee **before it runs**, with the first of these the sender has:
 
-- **one voucher**, if the sender holds one, otherwise
-- **0.01 USDST**.
+1. **One voucher.**
+2. **$0.01 worth of STRATO.**
+3. **USDST for the shortfall.** A sender short of STRATO buys exactly the missing amount from the STRATO/USDST pool with its own USDST. The purchase is capped at its time-weighted value plus a bounded premium, and is refused above that.
+
+A sender with none of these has not paid, and the transaction is rejected before it runs.
 
 ### How the fee is charged
 
 1. For each transaction, `vm-runner` calls `decide()` on the **Decider** contract at `0xDEC1DE`.
 2. Decider asks **DeciderState** (`0xDEC1DE02`) for the current fee contract, then `delegatecall`s that contract's `payFees()` as the sender.
-3. The genesis `payFees()` tries to burn 1 voucher (the voucher token at `0x100e`). If that fails, it transfers 0.01 USDST (`0x937efa7e3a77e20bbdbd7c0d32b6514f368c1010`) to the FeeCollector (`0x100d`).
-4. If the fee can't be paid, the transaction is rejected for insufficient funds and does not run.
-5. Once the fee is paid, it is kept **even if the transaction reverts**.
+3. `FeeRouter.payFees()` tries to burn 1 voucher (the voucher token at `0x100e`).
+4. If that fails, it moves the block's STRATO fee from the sender to the fee address `0xdead5712a70000000000000000000dead5712a70`. STRATO's total supply does not change, and nothing is split with validators.
+5. If the fee can't be paid, the transaction is rejected for insufficient funds and does not run.
+6. Once the fee is paid, it is kept **even if the transaction reverts**.
+
+### How the STRATO amount is priced
+
+- Once per block, before the block's transactions, `FeeRouter` prices $0.01 in STRATO from the canonical STRATO/USDST v3 pool's time-weighted average price. Every transaction in the block pays that amount.
+- If the pool can't be priced, the previous quote stays in force.
+- Before a router has its first price, only a voucher can pay.
+- Each payment emits `FeePaid` and `GasFeeReceipt` with the method (voucher, STRATO, or USDST swap), the amount and the price version.
 
 ### Fee contract per network
 
-DeciderState's owner can install a different fee contract with `updatePayFeeContract`:
+DeciderState's owner can install a different fee contract with `updatePayFeeContract`. Read the current one from `DeciderState.currentFeeContract`.
 
-| Network | Active fee contract |
-|---------|---------------------|
-| Mainnet (upquark) | DeciderState's own `payFees` (voucher or 0.01 USDST to FeeCollector) |
-| Testnet (helium) | A separately installed contract, `HeliumFeeRouterV2` |
+| Network | Active fee contract | STRATO fees from block |
+|---------|---------------------|------------------------|
+| Mainnet (upquark) | `FeeRouter` at `a048042f09cccba12753adcd1fb7aff951934580` (December 2026) | 1,000,000 |
+| Testnet (helium) | A separately installed `FeeRouter` | 900,000 |
 
-The `FeeRouter` contract in the genesis resources charges the same fee. If a staking contract is configured, it sends part of each USDST fee (the staking contract's `proposerFeeBps`) to that contract for the block proposer's pool, and the rest to FeeCollector. Block rewards are paid through a separate hook; see [Consensus](consensus.md).
+Before those heights the fee was one voucher or 0.01 USDST, sent to FeeCollector (`0x100d`).
+
+Block rewards are paid through a separate hook; see [Consensus](consensus.md).
 
 ### Cost of multi-transaction requests
 
 The fee applies per transaction, so:
 
-- A Bloc request with N transactions costs N × 0.01 USDST (or N vouchers). The same applies to `/transaction/parallel`.
-- Many app actions send two transactions (an approval, then the action), which costs 0.02 USDST.
+- A Bloc request with N transactions costs N fees (or N vouchers). The same applies to `/transaction/parallel`.
+- Many app actions send two transactions (an approval, then the action), which pays the fee twice.
 
 Check your voucher balance with `GET /api/vouchers/balance`.
-
-!!! note "$STRATO and fees"
-    The planned design is for $STRATO to pay for gas (see [Tokenomics](../tokenomics.md)). Today fees are paid in USDST or vouchers.
 
 ## Simulation and Tracing
 

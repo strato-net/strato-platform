@@ -36,7 +36,7 @@ Every node must interpret stored source the same way at every height. So changes
 
 | Change | Release | upquark (mainnet) | helium (testnet) | Other networks |
 |---|---|---|---|---|
-| Solidity operator precedence ([details](differences.md#operator-precedence)) | 18.10 | Not scheduled (legacy precedence) | Not scheduled (legacy precedence) | From genesis |
+| Solidity operator precedence ([details](differences.md#operator-precedence)) | 18.10 | From block 1,100,000 | From block 1,300,000 | From genesis |
 | Memory arrays and structs passed by reference to internal functions | 16.1 | Always on | From block 33,918 | Always on |
 
 A few earlier helium-only switches, all below block 33,918, only matter when replaying early testnet history.

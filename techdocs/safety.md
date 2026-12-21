@@ -73,7 +73,7 @@ USDST is minted against CDP collateral and through the PSM. If liquidations can'
 ## Practical Checklist
 
 - [ ] Start with a small amount the first time you use a feature.
-- [ ] Keep some USDST or vouchers for fees. Each transaction costs 0.01 USDST or one voucher, even if it reverts.
+- [ ] Keep some STRATO, USDST or vouchers for fees. Each transaction costs $0.01 or one voucher, even if it reverts.
 - [ ] Double-check external addresses before bridging out.
 - [ ] Watch health factors when markets move.
 - [ ] Save transaction hashes for support requests.

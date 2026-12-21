@@ -51,7 +51,7 @@ Either way, there is **no claim step** for you on the destination network: the t
 5. Enter the amount. **Max** already allows for the transaction fee and any per-withdrawal limit. If the page shows "bridge capacity reached", withdrawals for that token are temporarily full.
 6. Click **Bridge Out**, review the confirmation, then click **Yes, Bridge Assets**.
 
-**Fees:** The request costs STRATO transaction fees (0.01 USDST or one voucher per call; the app budgets 0.02 USDST for approve + request). See [Transactions and Fees](../platform/transactions-and-fees.md).
+**Fees:** The request costs STRATO transaction fees ($0.01 in STRATO, or one voucher, per call; approve + request pays twice). See [Transactions and Fees](../platform/transactions-and-fees.md).
 
 ### Tracking
 

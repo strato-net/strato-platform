@@ -2,7 +2,7 @@
   const mainnet = {
     chainId: "0x7030addddcf2",
     chainName: "STRATO",
-    nativeCurrency: { name: "USDST", symbol: "USDST", decimals: 18 },
+    nativeCurrency: { name: "STRATO", symbol: "STRATO", decimals: 18 },
     rpcUrls: ["https://noderpc.strato.nexus/rpc", "https://app.strato.nexus/rpc"],
     blockExplorerUrls: ["https://stratoscan.strato.nexus"],
   };

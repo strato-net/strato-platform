@@ -18,7 +18,7 @@ For chain IDs and endpoints, see [Networks](../platform/networks.md) or the [Qui
 | `0000000000000000000000000000000000000100` | MercataGovernance | Validator set and consensus governance. This address is the proxy; the logic contract is at `…00ff`. |
 | `0000000000000000000000000000000000000720` | UserRegistry | Maps usernames to on-chain User wallet contracts |
 | `0000000000000000000000000000000000dec1de` | Decider | Charges the transaction fee |
-| `00000000000000000000000000000000dec1de02` | DeciderState | Fee logic. It burns one voucher, or else sends 0.01 USDST to the FeeCollector. |
+| `00000000000000000000000000000000dec1de02` | DeciderState | Points to the current fee contract (`FeeRouter` on mainnet), which burns one voucher or else charges $0.01 worth of STRATO. |
 
 ## DeFi system contracts (genesis, both networks)
 

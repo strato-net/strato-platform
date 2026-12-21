@@ -7,7 +7,7 @@ Capture price differences on STRATO, or earn trading fees by providing liquidity
 !!! info "What's available"
     STRATO trading runs through AMM pools. There's **no** order book, limit order, perpetual futures market or built-in trading bot. Everything below is either an app feature or a contract that developers can call.
 
-**Costs on every action:** 0.01 USDST or one voucher per transaction, and approval plus action costs 0.02 USDST. The fee is charged even when a transaction reverts, so failed attempts still cost you. Swaps also pay the pool's swap fee and price impact.
+**Costs on every action:** $0.01 (in STRATO) or one voucher per transaction, and approval plus action pays twice. The fee is charged even when a transaction reverts, so failed attempts still cost you. Swaps also pay the pool's swap fee and price impact.
 
 ---
 
@@ -28,7 +28,7 @@ Each swap executes against a single pool and is its own transaction, so the roun
 Profit ≈ price gap × size
        − swap fee of each pool
        − price impact of each swap
-       − transaction fees (0.01 USDST or one voucher each)
+       − transaction fees ($0.01 or one voucher each)
 ```
 
 ### USDST peg via the PSM

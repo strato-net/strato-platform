@@ -41,7 +41,7 @@ curl -s -X POST https://noderpc.strato.nexus/rpc \
 | `eth_blockNumber` | |
 | `eth_getBlockByNumber`, `eth_getBlockByHash` | Block tags such as `latest` are accepted |
 | `eth_getBlockTransactionCountByNumber`, `eth_getBlockTransactionCountByHash` | |
-| `eth_getBalance` | The account's **USDST** balance (the native token), read through the token contract. The block parameter is ignored. |
+| `eth_getBalance` | The account's effective **STRATO** balance: its STRATO, plus its USDST and vouchers valued in STRATO at the current fee quote, so a wallet's affordability check counts everything that can pay a fee. The block parameter is ignored. |
 | `eth_getTransactionCount` | The account's current nonce. The block parameter is ignored. |
 | `eth_getCode` | The deployed SolidVM source as hex-encoded UTF-8, or `0x` when no code is stored. Sources deployed as multiple files are joined with newlines. This is source text, not EVM bytecode. The block parameter is ignored. |
 | `eth_call` | Runs a read-only call in the VM. Block tag: `latest`, `pending`, a block number or a block hash. Returns error code `3` if the VM doesn't answer within 30 s. |
@@ -55,17 +55,16 @@ curl -s -X POST https://noderpc.strato.nexus/rpc \
 
 | Method | Notes |
 |--------|-------|
-| `eth_sendRawTransaction` | Accepts a signed legacy Ethereum transaction (EIP-155 or pre-155 `v`) or a signed STRATO transaction, and returns the transaction hash. See [Transactions & Fees](../platform/transactions-and-fees.md). |
+| `eth_sendRawTransaction` | Accepts a signed Ethereum transaction (legacy, or a type-2 EIP-1559 envelope) or a signed STRATO transaction, and returns the transaction hash. A native-value transfer must be type-2. See [Transactions & Fees](../platform/transactions-and-fees.md). |
 
 ### Fixed responses
 
 These methods exist for wallet compatibility and always return the same value:
 
-- `eth_gasPrice` returns `0x6edf2a079f` (476,190,476,191 base units per gas), quoting approximately 0.01 USDST at the fixed 21,000-gas estimate.
 - `eth_estimateGas` always returns `0x5208`.
 - `eth_syncing` and `eth_mining` return the JSON boolean `false`.
 - `net_listening` returns the JSON boolean `true`.
-- `net_peerCount` and `eth_hashrate` return `0x0`.
+- `net_peerCount`, `eth_hashrate` and `eth_maxPriorityFeePerGas` return `0x0`.
 - `eth_coinbase` returns the zero address.
 - `eth_accounts` returns the JSON array `[]`; the node manages no wallet accounts.
 - `eth_getCompilers` returns the string `"[]"`.
@@ -77,9 +76,13 @@ These are fixed compatibility responses, not live node health checks. Older node
 
 ### Gas API and fees
 
-**EIP-1559 support: No.** The API accepts legacy Ethereum transactions and does not implement `eth_feeHistory` or `eth_maxPriorityFeePerGas`.
+**EIP-1559 support: partial.** Type-2 envelopes are accepted, blocks carry `baseFeePerGas`, and `eth_maxPriorityFeePerGas` returns `0x0`. `eth_feeHistory` is not implemented.
 
-Use the [JSON-RPC endpoints](#endpoints) with `eth_gasPrice` for the fixed legacy gas-price quote, not a `baseFee` / `priorityFee` pair. Multiplied by the fixed 21,000-gas estimate, it quotes approximately 0.01 USDST. A wallet that increases the gas limit or changes the gas price will display a different estimate. The node still charges the actual fee separately through the Decider contract, using a voucher or USDST; the quote does not account for vouchers or fee exemptions. See [Transactions and Fees](../platform/transactions-and-fees.md).
+- **`eth_gasPrice`** returns the current block's flat fee, in STRATO, divided by the fixed 21,000-gas estimate and rounded up. It moves with the STRATO price. `baseFeePerGas` in a block is the same quote.
+- **The fee charged is flat.** The node charges the fee through the Decider contract, with a voucher or STRATO. Gas settings don't change it, and the quote does not account for vouchers.
+- **An Ethereum envelope signs a fee bound:** its gas limit times its gas price (`maxFeePerGas` for type-2). If the block's STRATO fee is above that bound, the transaction is rejected with `Fee bound exceeded`. Requote with `eth_gasPrice` and resubmit. A zero gas price is always rejected this way.
+
+This applies from the network's STRATO-gas fork height (see [Fork heights](../platform/networks.md#fork-heights)). See [Transactions and Fees](../platform/transactions-and-fees.md).
 
 ### Not supported
 
@@ -91,7 +94,7 @@ These return error `-32601`:
 - `eth_compileSolidity`, `eth_compileLLL`, `eth_compileSerpent`
 - `eth_getWork`, `eth_submitWork`, `eth_submitHashrate`
 
-Any method not listed here returns `Method not found`. That includes `eth_subscribe`, EIP-1559 fee methods and `txpool_*`.
+Any method not listed here returns `Method not found`. That includes `eth_subscribe`, `eth_feeHistory` and `txpool_*`.
 
 ## STRATO Extensions (`strato_*`)
 
@@ -120,13 +123,13 @@ To add STRATO to MetaMask or another EIP-1193 wallet, open **Add network → Add
 | Network name | STRATO | STRATO Helium |
 | RPC URL | `https://noderpc.strato.nexus/rpc` | `https://app.testnet.strato.nexus/rpc` |
 | Chain ID | `123354377739506` | `195049586845898` |
-| Currency symbol | `USDST` | `USDST` |
+| Currency symbol | `STRATO` | `STRATO` |
 | Block explorer | `https://stratoscan.strato.nexus` | `https://stratoscan.testnet.strato.nexus` |
 
 What to expect:
 
-- **Balance:** the wallet's native balance is your USDST balance.
-- **Gas:** the fixed gas estimate and gas-price quote give approximately 0.01 USDST. Wallet adjustments can change the displayed estimate. The real fee is 0.01 USDST or one voucher per transaction, charged on-chain by the Decider contract, not through gas. See [Transactions & Fees](../platform/transactions-and-fees.md#fees).
+- **Balance:** the wallet's native balance is your effective STRATO balance (see `eth_getBalance` above), so it can be higher than the STRATO you hold.
+- **Gas:** the fixed gas estimate and the gas-price quote give about $0.01 in STRATO. Wallet adjustments can change the displayed estimate. The real fee is one voucher or $0.01 worth of STRATO per transaction, charged on-chain by the Decider contract, not through gas. See [Transactions & Fees](../platform/transactions-and-fees.md#fees).
 - **Transactions:** the STRATO app has MetaMask sign transactions with EIP-712 through your on-chain User wallet. You don't have to send Ethereum-format transactions yourself.
 
 ## Library Examples
@@ -141,7 +144,7 @@ Both examples were checked against testnet.
     const stratoHelium = defineChain({
       id: 195049586845898,
       name: "STRATO Helium",
-      nativeCurrency: { name: "USDST", symbol: "USDST", decimals: 18 },
+      nativeCurrency: { name: "STRATO", symbol: "STRATO", decimals: 18 },
       rpcUrls: { default: { http: ["https://app.testnet.strato.nexus/rpc"] } },
     });
 

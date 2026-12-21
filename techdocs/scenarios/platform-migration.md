@@ -17,11 +17,11 @@ Move a position from another DeFi platform to STRATO.
 | Savings-rate tokens | USDST Savings Vault (saveUSDST) | **Earn** |
 | Stablecoin swap facility (PSM) | Direct Mint PSM: USDC/USDT to USDST and back | **Advanced → PSM** |
 | Liquidity mining | Reward Points | **Rewards** |
-| Gas paid in a native token | Flat 0.01 USDST per transaction, or one voucher | Automatic |
+| Gas paid in a native token | Flat $0.01 per transaction, paid in STRATO or with one voucher | Automatic |
 
 ## Differences to Plan For
 
-- **Fees:** Every STRATO transaction costs 0.01 USDST or one voucher, whatever its complexity. Bridge deposits also pay gas on the source network. See [Transactions and Fees](../platform/transactions-and-fees.md).
+- **Fees:** Every STRATO transaction costs $0.01 (in STRATO) or one voucher, whatever its complexity. Bridge deposits also pay gas on the source network. See [Transactions and Fees](../platform/transactions-and-fees.md).
 - **Health metrics differ:** CDP health factor = collateralization ratio / liquidation ratio, set per asset. Don't copy a health factor from another platform; recalculate for STRATO's parameters.
 - **Vaults are isolated:** Each collateral asset has its own vault and is liquidated independently.
 - **Exits are not instant:** Bridge-out requests are reviewed by bridge operators. The app says they are processed within 1-3 business days. See [Withdrawals](withdrawals.md).
