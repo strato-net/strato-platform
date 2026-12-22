@@ -10,7 +10,7 @@ import { useToast } from '@/hooks/use-toast';
 import { useSwapContext } from "@/context/SwapContext";
 import { Slider } from "@/components/ui/slider";
 import { SWAP_CALLS } from "@/lib/constants";
-import { safeParseUnits, formatBalance, formatAmount, formatUnits } from "@/utils/numberUtils";
+import { safeParseUnits, formatBalance, formatAmount, formatAmountFullPrecision, formatUnits } from "@/utils/numberUtils";
 import {
   Dialog,
   DialogContent,
@@ -813,15 +813,15 @@ const FixedSwapWidget = ({ fromAsset, toAsset, initialFromAmount, onSwapSuccess 
       <SwapDialog
         isOpen={isDialogOpen}
         onOpenChange={setIsDialogOpen}
-        fromAmount={formatAmount(fromAmount)}
-        toAmount={formatAmount(toAmount)}
+        fromAmount={formatAmountFullPrecision(fromAmount)}
+        toAmount={formatAmountFullPrecision(toAmount)}
         fromAsset={fromAsset}
         toAsset={toAsset}
         exchangeRate={exchangeRate}
         invertedExchangeRate={invertedExchangeRate}
         isFractionalRate={isFractionalRate}
         isHighPriceImpact={(priceImpact ?? 0) >= 5}
-        toAmountMin={formatAmount(formatUnits(toAmountMinWei))}
+        toAmountMin={formatAmountFullPrecision(formatUnits(toAmountMinWei))}
         onConfirm={handleSwap}
         isLoading={swapLoading}
       />
