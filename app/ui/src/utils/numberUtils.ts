@@ -297,6 +297,18 @@ export const formatAmount = (amount: string): string => {
 };
 
 /**
+ * Formats an amount string without rounding: commas in the integer part,
+ * trailing zeros dropped. For places that must show exactly what a trade moves,
+ * where formatAmount would round a small amount down to 0.
+ */
+export const formatAmountFullPrecision = (amount: string): string => {
+  if (!amount) return "";
+  const [integer, fraction = ""] = amount.split(".");
+  const digits = fraction.replace(/0+$/, "");
+  return formatNumberWithCommas(digits ? `${integer || "0"}.${digits}` : integer || "0");
+};
+
+/**
  * Safely convert a value to BigInt, handling numbers in scientific notation
  */
 export const safeBigInt = (value: string | number | bigint | undefined | null): bigint => {

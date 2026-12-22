@@ -11,7 +11,7 @@ import { useTradeTokens, useTradePairableTokens } from "@/hooks/trade/useTradeTo
 import { useDerivedTradeInfo } from "@/hooks/trade/useDerivedTradeInfo";
 import { useTradeSwap } from "@/hooks/trade/useTradeSwap";
 import { usdstAddress, SWAP_CALLS } from "@/lib/constants";
-import { safeParseUnits, formatAmount, formatUnits } from "@/utils/numberUtils";
+import { safeParseUnits, formatAmountFullPrecision, formatUnits } from "@/utils/numberUtils";
 import { computeMaxTransferable } from "@/utils/transferValidation";
 import { feeBalanceLow, feeCurrencySpend } from "@/utils/feeUtils";
 import { TokenInputPanel } from "@/components/swap/TokenInputPanel";
@@ -164,7 +164,7 @@ const SwapWidget = ({ userRewards, guestMode = false }: SwapWidgetProps) => {
       });
       toast({
         title: "Success",
-        description: `Traded ${formatAmount(inputAmount)} ${tokenIn._symbol} for ${formatAmount(outputAmount)} ${tokenOut._symbol}`,
+        description: `Traded ${formatAmountFullPrecision(inputAmount)} ${tokenIn._symbol} for ${formatAmountFullPrecision(outputAmount)} ${tokenOut._symbol}`,
         variant: "success",
       });
       dispatch({ type: "RESET_AMOUNTS" });
@@ -350,14 +350,14 @@ const SwapWidget = ({ userRewards, guestMode = false }: SwapWidgetProps) => {
       <SwapConfirmDialog
         isOpen={isDialogOpen}
         onOpenChange={setIsDialogOpen}
-        fromAmount={formatAmount(inputAmount)}
-        toAmount={formatAmount(outputAmount)}
+        fromAmount={formatAmountFullPrecision(inputAmount)}
+        toAmount={formatAmountFullPrecision(outputAmount)}
         fromAsset={tokenIn}
         toAsset={tokenOut}
         exchangeRate={exchangeRate}
         invertedExchangeRate={invertedExchangeRate}
         isHighPriceImpact={(priceImpact ?? 0) >= 5}
-        toAmountMin={formatAmount(formatUnits(minAmountOutWei.toString()))}
+        toAmountMin={formatAmountFullPrecision(formatUnits(minAmountOutWei.toString()))}
         onConfirm={handleSwap}
         isLoading={tradeSwap.isPending}
       />
