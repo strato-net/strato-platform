@@ -81,6 +81,8 @@ export const config = {
     cdpEngines: new Set(addresses("CDP_ENGINE", "0000000000000000000000000000000000001011")),
     // Network specific, no default: metal purchases are not counted while unset.
     metalForges: new Set(addresses("METAL_FORGE", "")),
+    // StratoStaking. Network specific, no default: staking is not counted while unset.
+    stakings: new Set(addresses("STRATO_STAKING", "")),
   },
   db: {
     host: process.env.postgres_host || "postgres",

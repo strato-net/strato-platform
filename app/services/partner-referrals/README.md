@@ -2,8 +2,8 @@
 
 Server-to-server referral integration for partner platforms (CreatorWire
 campaigns). A partner asks for a user's referral code when the user joins a
-campaign, the user shares the link, and the partner reads referrals, traders
-and USD volume per code for a date range.
+campaign, the user shares the link, and the partner reads referrals, traders,
+USD volume and STRATO staking per code for a date range.
 
 ## API
 
@@ -21,7 +21,7 @@ timestamps in ISO 8601 UTC, USD amounts as decimal strings. Errors are
   `created: false`. The owner is the partner's user and needs no STRATO
   account, so `404 OWNER_NOT_FOUND` is never returned.
 - `GET /referrals/metrics?from=&to=&limit=&cursor=` returns
-  `{data_as_of, codes: [{code, external_user_id, referrals, traders, volume_usd}], next_cursor}`
+  `{data_as_of, codes: [{code, external_user_id, referrals, traders, volume_usd, stakers, staked_strato, unstaked_strato, staked_strato_days}], next_cursor}`
   for every code of the calling key. `from` is inclusive, `to` exclusive;
   `limit` is 1 to 1000 (default 100).
 - `POST /referrals/signups` `{code, account, email?, since?, signed_up_at?}` and
@@ -42,9 +42,13 @@ timestamps in ISO 8601 UTC, USD amounts as decimal strings. Errors are
 | `referrals` | Accounts that signed up with the code inside the window, and external wallets that confirmed it inside the window and have had counted activity since |
 | `traders` | Unique accounts referred by the code at any time, with counted activity inside the window |
 | `volume_usd` | USD value of that activity at the oracle price when it happened, each event counted once |
+| `stakers` | Unique accounts referred by the code at any time that staked STRATO inside the window |
+| `staked_strato` | STRATO those accounts staked inside the window, as a decimal string with six decimals |
+| `unstaked_strato` | STRATO the code's referred accounts unstaked inside the window, in the same form |
+| `staked_strato_days` | STRATO the code's referred accounts held staked, times the days inside the window they held it, in the same form |
 
 The window applies to the signup for `referrals` and to the activity for
-`traders` and `volume_usd`. A code whose referrals all signed up before the
+the other fields. A code whose referrals all signed up before the
 window therefore reports `referrals: 0` next to their `traders` and
 `volume_usd` inside it.
 
@@ -113,6 +117,39 @@ Volume is gross and unscreened: a deposit that is withdrawn and deposited
 again counts twice, and wash trading between referred accounts is not
 detected.
 
+## What counts as staking
+
+Staking is counted in STRATO and apart from volume: a stake makes no trader
+and adds nothing to `volume_usd`. Both events are taken from `STRATO_STAKING`
+(StratoStaking) only.
+
+| Event | Account | Counts as |
+|---|---|---|
+| `Staked` | `user` | `staked_strato`, and the account as one of `stakers` |
+| `UnbondingStarted` | `user` | `unstaked_strato`, when the unstake is made, not when the STRATO is withdrawn |
+
+Amounts are the STRATO token's, which has 18 decimals. `staked_strato` is
+gross, so STRATO that is unstaked and, once unbonded, staked again counts
+twice; `staked_strato` less `unstaked_strato` is the net change inside the
+window, and is negative for a code whose referrals unstaked more than they
+staked in it. Moving stake from one validator to another (`StakeMoved`) is
+neither, and a validator operator's self-bond is not counted.
+
+`staked_strato_days` is the number for a contest: it weighs stake by the
+time it stays staked, so unstaking and staking again gains nothing. An
+account's balance is the net of its counted stakes and unstakes, at any
+time, and never below zero; 100 STRATO held for half of a 30-day window is
+1500. The balance a window opens with counts from the window's start,
+whenever it was staked. STRATO is out of the balance from the moment its
+unstake is made, and time past `data_as_of` is not counted, so a window that
+has not ended yet grows as it is read again. For a wallet that confirmed a
+code, the balance starts at zero when it confirms: what it had staked before
+is not counted, and unstaking that comes off what it stakes afterwards.
+
+For a wallet that confirmed a code, a stake after confirming is activity like
+any other and makes it a referral; an unstake does not. Staking rewards that
+are claimed and staked again are stakes.
+
 ## Configuration
 
 | Variable | Default | |
@@ -123,6 +160,7 @@ detected.
 | `NODE_URL` | | The node whose Cirrus is indexed. Unset, nothing is indexed |
 | `PARTNER_POOL_FACTORIES` | `…100a` | PoolFactory and the network's PoolV3Factory, comma separated |
 | `METAL_FORGE` | | Network specific; unset, metal purchases are not counted |
+| `STRATO_STAKING` | | Network specific (`f30a022ce83bed7adeafc286c719388dcc3b3988` on mainnet, `d6726e06c3c71a3bad80b5eb6925707a31729b81` on testnet); unset, staking is not counted |
 | `PRICE_ORACLE`, `LENDING_POOL`, `MERCATA_BRIDGE`, `CDP_ENGINE` | system addresses | |
 | `PARTNER_REFERRALS_DB_NAME` | `partner_referrals` | Created on first start unless `PARTNER_REFERRALS_DB_CREATE=false` |
 | `postgres_host`, `postgres_port`, `postgres_user`, `postgres_password` | | As in the history service |

@@ -8,6 +8,7 @@ import { Activity, activityOf, ChainEvent, learn, State } from "./activity";
 const EVENT_NAMES = [
   "PriceUpdated", "BatchPricesUpdated", "NewPool", "NewPoolV3",
   "Swap", "MetalMinted", "DepositCompleted", "Deposited", "SuppliedCollateral",
+  "Staked", "UnbondingStarted",
 ];
 const SELECT = "id,address,block_hash,block_number,event_index,block_timestamp,transaction_sender,event_name,attributes";
 
@@ -136,7 +137,7 @@ export const commit = async (state: State, activities: Activity[], from: Positio
   const key = (p: Position) => [p.event?.address ?? null, p.event?.blockHash ?? null, p.event?.eventIndex ?? null];
   await withTransaction(async (client) => {
     const moved = await client.query(
-      `INSERT INTO progress (name, cursor, as_of, address, block_hash, event_index, block_number) VALUES ('cirrus', $2, $3, $4, $5, $6, $7)
+      `INSERT INTO progress (name, cursor, as_of, address, block_hash, event_index, block_number, reads_stakes) VALUES ('cirrus', $2, $3, $4, $5, $6, $7, true)
        ON CONFLICT (name) DO UPDATE SET cursor = EXCLUDED.cursor, as_of = EXCLUDED.as_of, address = EXCLUDED.address,
          block_hash = EXCLUDED.block_hash, event_index = EXCLUDED.event_index, block_number = EXCLUDED.block_number
        WHERE progress.cursor = $1
@@ -162,9 +163,9 @@ export const commit = async (state: State, activities: Activity[], from: Positio
     }
     if (activities.length) {
       await client.query(
-        `INSERT INTO activity (block_hash, event_index, account, block_ts, usd_wad)
-         SELECT v.block_hash, v.event_index, v.account, v.block_ts, v.usd_wad
-         FROM unnest($1::text[], $2::int[], $3::text[], $4::timestamptz[], $5::numeric[]) AS v(block_hash, event_index, account, block_ts, usd_wad)
+        `INSERT INTO activity (block_hash, event_index, account, block_ts, usd_wad, stake_wad)
+         SELECT v.block_hash, v.event_index, v.account, v.block_ts, v.usd_wad, v.stake_wad
+         FROM unnest($1::text[], $2::int[], $3::text[], $4::timestamptz[], $5::numeric[], $7::numeric[]) AS v(block_hash, event_index, account, block_ts, usd_wad, stake_wad)
          WHERE v.block_ts > now() - make_interval(days => $6)
             OR EXISTS (SELECT 1 FROM referrals r WHERE r.account = v.account)
          ON CONFLICT (block_hash, event_index) DO NOTHING`,
@@ -175,6 +176,7 @@ export const commit = async (state: State, activities: Activity[], from: Positio
           activities.map((a) => a.blockTs),
           activities.map((a) => a.usdWad.toString()),
           GRACE_DAYS,
+          activities.map((a) => a.stakeWad?.toString() ?? null),
         ]
       );
     }

@@ -35,6 +35,8 @@ export interface Activity {
   account: string;
   blockTs: Date;
   usdWad: bigint;
+  // Only on a stake or an unstake: the STRATO it moved (1e18), negative for an unstake
+  stakeWad?: bigint;
 }
 
 // Array-typed attributes arrive as JSON text inside the jsonb.
@@ -78,12 +80,19 @@ export const learn = (e: ChainEvent, state: State): void => {
 
 /**
  * The account an event moved money for and its USD value at the current
- * oracle price, or null when the event is not counted: emitted by a contract
- * outside the trusted sources, or none of its tokens is a priced token.
+ * oracle price (for a stake or an unstake, its STRATO amount instead), or
+ * null when the event is not counted: emitted by a contract outside the
+ * trusted sources, or none of its tokens is a priced token.
  */
 export const activityOf = (e: ChainEvent, state: State): Activity | null => {
   const { sources } = config;
   const a = e.args;
+  if ((e.name === "Staked" || e.name === "UnbondingStarted") && sources.stakings.has(e.address)) {
+    // Counted in STRATO, not in USD: staking is no volume. An unstake counts when its unbonding starts.
+    const [user, amount] = [toAddress(a.user), toBigInt(a.amount)];
+    if (!user || amount === null || amount <= 0n) return null;
+    return { blockHash: e.blockHash, eventIndex: e.eventIndex, account: user, blockTs: e.blockTs, usdWad: 0n, stakeWad: e.name === "Staked" ? amount : -amount };
+  }
   let account: unknown;
   // (token, amount) candidates; the first priced one values the event
   let legs: [unknown, unknown][];
