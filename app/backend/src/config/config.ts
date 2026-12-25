@@ -234,7 +234,9 @@ export const defaultVestingPoolFor: Record<string, string> = {
   "114784819836269": "f412ebeba45bdd7426d2f417a9a97c3e92f4c444", // Helium testnet
 };
 
-export const defaultAirdropClaimFor: Record<string, string> = {};
+export const defaultAirdropClaimFor: Record<string, string> = {
+  "33056204878082667": "66920a31c3a5e7cadc6166b9dbf37013ee1148ca", // Upquark mainnet
+};
 
 /*
    How far back the admin "Executed Issues" list looks. IssueExecuted grows with every
