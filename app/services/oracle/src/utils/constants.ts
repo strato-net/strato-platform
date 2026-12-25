@@ -34,6 +34,12 @@ export const ORACLE_CONFIG = {
     MAX_PRICE_CHANGE_PERCENT: 20,        // Alert if price changed >20% from last
 };
 
+// On-chain pool sources
+export const POOL_TWAP = {
+    ETHEREUM_SLOT_SECONDS: 12,
+    CIRRUS_MAX_ROWS: 10000,              // Cirrus drops the rows past its cap without an error
+};
+
 // Retry delay configurations
 export const RETRY_DELAYS = { 
     STATUS: 2000 

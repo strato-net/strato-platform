@@ -309,6 +309,16 @@
           "targetAssetAddress": "4252454e54000000000000000000000000000000",
           "minSources": 1,
           "comment": "Brent crude spot, USD per barrel (TwelveData XBR/USD). Price-feed only: no token is deployed at this address. The key is the symbol as left-aligned ASCII, zero-padded to 20 bytes. Single-source by design (minSources: 1): the futures providers diverge from spot by the contango, so they are not mixed in; a TwelveData failure still fails the asset."
+        },
+        "STRATO": {
+          "targetAssetAddress": "2ca3e170e6714282da77815f7864b17f612f5f83",
+          "maxAgeSec": 300,
+          "maxSourceDivergencePercent": 10,
+          "divergenceAlertCycles": 2,
+          "referenceSources": [
+            "CoinGecko"
+          ],
+          "comment": "Median of the four STRATO venues (Bitget, Gate, the STRATO chain pool, Uniswap v4 on Ethereum), each a 15-minute average. Needs three venues; with fewer the last price stays. CoinGecko is compared for an alert and never counted."
         }
       },
       "sources": {
@@ -427,7 +437,8 @@
             "LIT",
             "DOGE",
             "CBDOGE",
-            "BOOE"
+            "BOOE",
+            "STRATO"
           ],
           "symbolMapping": {
             "ETH": "ethereum",
@@ -450,7 +461,8 @@
             "LIT": "lighter",
             "DOGE": "dogecoin",
             "CBDOGE": "coinbase-wrapped-doge",
-            "BOOE": "book-of-ethereum"
+            "BOOE": "book-of-ethereum",
+            "STRATO": "ethereum-strato"
           }
         },
         "CoinAPI": {
@@ -643,6 +655,72 @@
           "symbolMapping": {
             "XAU": "XAU_USD",
             "XAG": "XAG_USD"
+          }
+        },
+        "Bitget": {
+          "url": "https://api.bitget.com/api/v2/spot/market/candles",
+          "params": "symbol,granularity=1min,limit=20",
+          "parse": "bitgetCandles",
+          "twapSeconds": 900,
+          "quoteAsset": "USDT",
+          "comment": "Public, no API key. One-minute candles; the price is the mean close of the closed minutes in the last twapSeconds, in USDT.",
+          "assets": [
+            "STRATO"
+          ],
+          "symbolMapping": {
+            "STRATO": "STRATOUSDT"
+          }
+        },
+        "Gate": {
+          "url": "https://api.gateio.ws/api/v4/spot/candlesticks",
+          "params": "currency_pair,interval=1m,limit=20",
+          "parse": "gateCandles",
+          "twapSeconds": 900,
+          "quoteAsset": "USDT",
+          "comment": "Public, no API key. One-minute candles; the price is the mean close of the closed minutes in the last twapSeconds, in USDT.",
+          "assets": [
+            "STRATO"
+          ],
+          "symbolMapping": {
+            "STRATO": "STRATO_USDT"
+          }
+        },
+        "StratoPool": {
+          "url": "https://app.strato.nexus/cirrus/search/BlockApps-PoolV3-Swap",
+          "parse": "cirrusSwapTwap",
+          "twapSeconds": 900,
+          "comment": "STRATO-USDST pool on STRATO mainnet, read from public Cirrus on every network. Time-weighted price over twapSeconds from the pool's Swap events; USDST counts as $1.",
+          "assets": [
+            "STRATO"
+          ],
+          "pools": {
+            "STRATO": {
+              "address": "50317b2b6cc99bbbca91358df8340947ef811250",
+              "baseIsToken0": true,
+              "decimals0": 18,
+              "decimals1": 18
+            }
+          }
+        },
+        "UniswapV4": {
+          "url": "https://eth-mainnet.g.alchemy.com/v2/${API_KEY}",
+          "apiKeyEnvVar": "ALCHEMY_API_KEY",
+          "parse": "uniswapV4Twap",
+          "twapSeconds": 900,
+          "quoteAsset": "ETH",
+          "poolManager": "0x000000000004444c5dc75cB358380D2e3dE08A90",
+          "stateView": "0x7fFE42C4a5DEeA5b0feC41C94C136Cf115597227",
+          "comment": "ETH/STRATO Uniswap v4 pool on Ethereum. A v4 pool keeps no price history, so the block-weighted price over twapSeconds comes from getSlot0 at the window start plus the pool's Swap logs, in ETH.",
+          "assets": [
+            "STRATO"
+          ],
+          "pools": {
+            "STRATO": {
+              "address": "0x92c5fc4b31c84af7c85c1ef43463d21b6a72425149021e43bd76be695e4c258d",
+              "baseIsToken0": false,
+              "decimals0": 18,
+              "decimals1": 18
+            }
           }
         },
         "constant": {
@@ -962,6 +1040,16 @@
           "targetAssetAddress": "4252454e54000000000000000000000000000000",
           "minSources": 1,
           "comment": "Brent crude spot, USD per barrel (TwelveData XBR/USD). Price-feed only: no token is deployed at this address. The key is the symbol as left-aligned ASCII, zero-padded to 20 bytes. Single-source by design (minSources: 1): the futures providers diverge from spot by the contango, so they are not mixed in; a TwelveData failure still fails the asset."
+        },
+        "STRATO": {
+          "targetAssetAddress": "8ee9a3391e38176feebf5d43cb2c1d6c4f728b04",
+          "maxAgeSec": 300,
+          "maxSourceDivergencePercent": 10,
+          "divergenceAlertCycles": 2,
+          "referenceSources": [
+            "CoinGecko"
+          ],
+          "comment": "Median of the four STRATO venues (Bitget, Gate, the STRATO chain pool, Uniswap v4 on Ethereum), each a 15-minute average. Needs three venues; with fewer the last price stays. CoinGecko is compared for an alert and never counted."
         }
       },
       "sources": {
@@ -1080,7 +1168,8 @@
             "LIT",
             "DOGE",
             "CBDOGE",
-            "BOOE"
+            "BOOE",
+            "STRATO"
           ],
           "symbolMapping": {
             "ETH": "ethereum",
@@ -1103,7 +1192,8 @@
             "LIT": "lighter",
             "DOGE": "dogecoin",
             "CBDOGE": "coinbase-wrapped-doge",
-            "BOOE": "book-of-ethereum"
+            "BOOE": "book-of-ethereum",
+            "STRATO": "ethereum-strato"
           }
         },
         "CoinAPI": {
@@ -1296,6 +1386,72 @@
           "symbolMapping": {
             "XAU": "XAU_USD",
             "XAG": "XAG_USD"
+          }
+        },
+        "Bitget": {
+          "url": "https://api.bitget.com/api/v2/spot/market/candles",
+          "params": "symbol,granularity=1min,limit=20",
+          "parse": "bitgetCandles",
+          "twapSeconds": 900,
+          "quoteAsset": "USDT",
+          "comment": "Public, no API key. One-minute candles; the price is the mean close of the closed minutes in the last twapSeconds, in USDT.",
+          "assets": [
+            "STRATO"
+          ],
+          "symbolMapping": {
+            "STRATO": "STRATOUSDT"
+          }
+        },
+        "Gate": {
+          "url": "https://api.gateio.ws/api/v4/spot/candlesticks",
+          "params": "currency_pair,interval=1m,limit=20",
+          "parse": "gateCandles",
+          "twapSeconds": 900,
+          "quoteAsset": "USDT",
+          "comment": "Public, no API key. One-minute candles; the price is the mean close of the closed minutes in the last twapSeconds, in USDT.",
+          "assets": [
+            "STRATO"
+          ],
+          "symbolMapping": {
+            "STRATO": "STRATO_USDT"
+          }
+        },
+        "StratoPool": {
+          "url": "https://app.strato.nexus/cirrus/search/BlockApps-PoolV3-Swap",
+          "parse": "cirrusSwapTwap",
+          "twapSeconds": 900,
+          "comment": "STRATO-USDST pool on STRATO mainnet, read from public Cirrus on every network. Time-weighted price over twapSeconds from the pool's Swap events; USDST counts as $1.",
+          "assets": [
+            "STRATO"
+          ],
+          "pools": {
+            "STRATO": {
+              "address": "50317b2b6cc99bbbca91358df8340947ef811250",
+              "baseIsToken0": true,
+              "decimals0": 18,
+              "decimals1": 18
+            }
+          }
+        },
+        "UniswapV4": {
+          "url": "https://eth-mainnet.g.alchemy.com/v2/${API_KEY}",
+          "apiKeyEnvVar": "ALCHEMY_API_KEY",
+          "parse": "uniswapV4Twap",
+          "twapSeconds": 900,
+          "quoteAsset": "ETH",
+          "poolManager": "0x000000000004444c5dc75cB358380D2e3dE08A90",
+          "stateView": "0x7fFE42C4a5DEeA5b0feC41C94C136Cf115597227",
+          "comment": "ETH/STRATO Uniswap v4 pool on Ethereum. A v4 pool keeps no price history, so the block-weighted price over twapSeconds comes from getSlot0 at the window start plus the pool's Swap logs, in ETH.",
+          "assets": [
+            "STRATO"
+          ],
+          "pools": {
+            "STRATO": {
+              "address": "0x92c5fc4b31c84af7c85c1ef43463d21b6a72425149021e43bd76be695e4c258d",
+              "baseIsToken0": false,
+              "decimals0": 18,
+              "decimals1": 18
+            }
           }
         },
         "constant": {

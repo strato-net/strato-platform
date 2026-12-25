@@ -46,10 +46,12 @@ export class ConfigLoader {
 
     /**
      * Get all source names that support a given asset
+     * Reference sources are left out: they are compared with the median, never counted in it
      */
     public getSourcesForAsset(assetKey: string): string[] {
+        const referenceSources = this.assets[assetKey]?.referenceSources;
         return Object.entries(this.sources)
-            .filter(([_, config]) => config.assets?.includes(assetKey))
+            .filter(([name, config]) => config.assets?.includes(assetKey) && !referenceSources?.includes(name))
             .map(([name]) => name);
     }
 

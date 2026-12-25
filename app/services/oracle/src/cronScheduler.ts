@@ -8,7 +8,7 @@ import { fetchPreviousPrices } from './utils/priceReader';
 import { withTimeout } from './utils/apiClient';
 import { oauthClient } from './utils/oauth';
 import { ConfigLoader } from './utils/configLoader';
-import { SourceResult, AggregatedPrice, SourceConfig, TransactionResult } from './types';
+import { Asset, SourceResult, AggregatedPrice, SourceConfig, TransactionResult } from './types';
 import { TIMEOUTS, ORACLE_CONFIG } from './utils/constants';
 
 // ============================================================================
@@ -40,20 +40,46 @@ function checkPriceChange(assetKey: string, newPrice: number, previousPrice: num
     }
 }
 
-function checkSourceDivergence(assetKey: string, sources: Array<{ name: string; price: number }>, medianPrice: number): void {
+const divergenceStreaks = new Map<string, number>();
+
+// True once a divergence has held for the given number of cycles in a row; the streak resets when it clears
+function isSustainedDivergence(key: string, diverged: boolean, cycles = 1): boolean {
+    const streak = diverged ? (divergenceStreaks.get(key) || 0) + 1 : 0;
+    divergenceStreaks.set(key, streak);
+    return streak >= cycles;
+}
+
+function checkSourceDivergence(assetKey: string, asset: Asset, sources: Array<{ name: string; price: number }>, medianPrice: number): void {
     if (sources.length < 2 || medianPrice === 0) return;
     
     const prices = sources.map(s => s.price);
     const minPrice = Math.min(...prices);
     const maxPrice = Math.max(...prices);
     const spreadPercent = ((maxPrice - minPrice) / medianPrice) * 100;
+    const maxPercent = asset.maxSourceDivergencePercent ?? ORACLE_CONFIG.MAX_SOURCE_DIVERGENCE_PERCENT;
     
-    if (spreadPercent > ORACLE_CONFIG.MAX_SOURCE_DIVERGENCE_PERCENT) {
+    if (isSustainedDivergence(assetKey, spreadPercent > maxPercent, asset.divergenceAlertCycles)) {
         const sourcePrices = sources.map(s => `${s.name}: $${(s.price / 1e18).toFixed(2)}`).join(', ');
         logWarning('CronScheduler',
-            `Source divergence alert for ${assetKey}: ${spreadPercent.toFixed(2)}% spread (max ${ORACLE_CONFIG.MAX_SOURCE_DIVERGENCE_PERCENT}%). Sources: [${sourcePrices}]`
+            `Source divergence alert for ${assetKey}: ${spreadPercent.toFixed(2)}% spread (max ${maxPercent}%). Sources: [${sourcePrices}]`
         );
     }
+}
+
+// Reference sources are compared with the median (alert only), never counted in it
+function checkReferenceDivergence(assetKey: string, asset: Asset, sourceResults: Map<string, SourceResult>, medianPrice: number): void {
+    asset.referenceSources?.forEach(name => {
+        const price = sourceResults.get(name)?.prices[assetKey]?.price;
+        if (!price || medianPrice === 0) return;
+
+        const gapPercent = (Math.abs(price - medianPrice) / medianPrice) * 100;
+
+        if (isSustainedDivergence(`${assetKey}:${name}`, gapPercent > ORACLE_CONFIG.MAX_SOURCE_DIVERGENCE_PERCENT, asset.divergenceAlertCycles)) {
+            logWarning('CronScheduler',
+                `Reference divergence alert for ${assetKey}: ${name} $${(price / 1e18).toFixed(2)} vs median $${(medianPrice / 1e18).toFixed(2)} (${gapPercent.toFixed(2)}% apart, max ${ORACLE_CONFIG.MAX_SOURCE_DIVERGENCE_PERCENT}%)`
+            );
+        }
+    });
 }
 
 function isMetalsMarketClosed(): boolean {
@@ -128,9 +154,15 @@ function aggregatePrices(
     marketClosed: boolean,
     previousPrices: Map<string, number>
 ): AggregatedPrice[] {
-    return Object.entries(configLoader.getAllAssets())
-    .filter(([_, asset]) => !asset.rebase)
-    .map(([assetKey, asset]) => {
+    const allAssets = configLoader.getAllAssets();
+    const aggregated = new Map<string, AggregatedPrice>();
+
+    // Memoized per cycle: a source with a quoteAsset needs that asset's price before its own asset is aggregated
+    const aggregate = (assetKey: string): AggregatedPrice => {
+        const cached = aggregated.get(assetKey);
+        if (cached) return cached;
+
+        const asset = allAssets[assetKey];
         const useProxy = asset.weekendProxy && marketClosed;
         const requiredSources = asset.constantPrice !== undefined
             ? 1
@@ -147,11 +179,15 @@ function aggregatePrices(
                 const result = sourceResults.get(name);
                 const data = result?.success && result?.prices[symbol];
                 const ageSec = data ? (Date.now() - new Date(data.feedTimestamp).getTime()) / 1000 : 0;
+                const quoteAsset = configLoader.getAllSourceConfigs()[name].quoteAsset;
+                const quote = quoteAsset ? aggregate(quoteAsset) : undefined;
                 if (data && asset.maxAgeSec !== undefined && !(ageSec <= asset.maxAgeSec)) {
                     logInfo('CronScheduler', `${assetKey}: dropping ${name}, age ${Math.round(ageSec)}s > maxAgeSec ${asset.maxAgeSec}s`);
                     failedSources.push(`${name}(stale ${Math.round(ageSec)}s)`);
+                } else if (data && quote?.failed) {
+                    failedSources.push(`${name}(no ${quoteAsset} price)`);
                 } else if (data) {
-                    sources.push({ name, price: data.price });
+                    sources.push({ name, price: quote ? Math.floor(data.price * quote.medianPrice / 1e18) : data.price });
                 } else if (result?.success) {
                     failedSources.push(`${name}(no ${symbol})`);
                 } else {
@@ -185,13 +221,14 @@ function aggregatePrices(
         
         // Check for source divergence (alert only, still submit)
         if (isValid) {
-            checkSourceDivergence(assetKey, sources, medianPrice);
+            checkSourceDivergence(assetKey, asset, sources, medianPrice);
+            checkReferenceDivergence(assetKey, asset, sourceResults, medianPrice);
             // Check for significant price change vs previous on-chain price
             const previousPrice = previousPrices.get(asset.targetAssetAddress.toLowerCase()) || 0;
             checkPriceChange(assetKey, medianPrice, previousPrice);
         }
         
-        return {
+        const aggregatedPrice: AggregatedPrice = {
             assetKey,
             medianPrice,
             targetAddress: asset.targetAssetAddress,
@@ -199,7 +236,13 @@ function aggregatePrices(
             expectedSourceCount: expectedCount,
             ...(isValid ? {} : { failed: true, error: `Not enough sources (${sources.length}/${requiredSources})` })
         };
-    });
+        aggregated.set(assetKey, aggregatedPrice);
+        return aggregatedPrice;
+    };
+
+    return Object.entries(allAssets)
+        .filter(([_, asset]) => !asset.rebase)
+        .map(([assetKey]) => aggregate(assetKey));
 }
 
 /**
