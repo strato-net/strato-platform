@@ -28,6 +28,16 @@ function alchemyNetworkAddress(sourceConfig: SourceConfig, symbol: string): { ne
     return { network: mapped.slice(0, sep), address: mapped.slice(sep + 1) };
 }
 
+// Exchange one-minute candles as [startMs, close]: mean close of the closed minutes in the last twapSeconds.
+// Every one of those minutes must be there: an incomplete window gives no price.
+function candleTwap(candles: [number, number][], twapSeconds = 60): BatchPriceResult[string] | undefined {
+    const end = Math.floor(Date.now() / 60000) * 60000;
+    const closes = candles.filter(([ts, close]) => ts >= end - twapSeconds * 1000 && ts < end && isValidPrice(close)).map(([, close]) => close);
+    if (closes.length < twapSeconds / 60) return undefined;
+    const price = Math.floor((closes.reduce((sum, close) => sum + close, 0) / closes.length) * 1e18);
+    return isValidPrice(price) ? { price, feedTimestamp: new Date(end).toISOString() } : undefined;
+}
+
 // Generate constant prices for asset keys
 export function generateConstantPrices(assetKeys: string[], assets: Record<string, Asset>): BatchPriceResult {
     const result: BatchPriceResult = {};
@@ -339,6 +349,16 @@ function parseResponse(data: any, sourceConfig: SourceConfig): BatchPriceResult 
                 }
             }
         });
+
+    // Bitget: data[] of one-minute candles [startMs, open, high, low, close, ...], one symbol per request
+    } else if (parsePattern === 'bitgetCandles' && Array.isArray(data?.data)) {
+        const twap = candleTwap(data.data.map((c: any) => [Number(c[0]), parseFloat(c[4])]), sourceConfig.twapSeconds);
+        if (twap) result[symbols[0]] = twap;
+
+    // Gate: array of one-minute candles [startSec, quoteVolume, close, ...], one symbol per request
+    } else if (parsePattern === 'gateCandles' && Array.isArray(data)) {
+        const twap = candleTwap(data.map((c: any) => [Number(c[0]) * 1000, parseFloat(c[2])]), sourceConfig.twapSeconds);
+        if (twap) result[symbols[0]] = twap;
 
     // Generic fallback
     } else {

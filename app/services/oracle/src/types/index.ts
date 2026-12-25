@@ -24,6 +24,9 @@ export interface Asset {
     constantPrice?: number;
     minSources?: number; // Overrides ORACLE_CONFIG.MIN_VALID_SOURCES for this asset
     maxAgeSec?: number; // Drop a source's answer when now - feedTimestamp exceeds this
+    maxSourceDivergencePercent?: number; // Overrides ORACLE_CONFIG.MAX_SOURCE_DIVERGENCE_PERCENT for this asset
+    divergenceAlertCycles?: number; // Alert only once a divergence has held this many cycles in a row (default: 1)
+    referenceSources?: string[]; // Sources compared with the median for an alert, never counted in it
     weekendProxy?: string; // Proxy symbol for weekend/market-closed pricing (e.g., "PAXG" for XAU)
     equivalentAssets?: string[]; // Assets with equivalent prices (e.g., ["XAUT"] for XAU)
     submit?: boolean; // Whether to submit this asset to blockchain (default: true)
@@ -51,12 +54,15 @@ export interface SourceConfig {
     accountId?: string; // Resolved account ID (populated at load time)
     symbolMapping?: Record<string, string>; // Mapping from asset symbols to API-specific keys
     assets: string[]; // Which assets this source supports
-    twapSeconds?: number; // On-chain pool sources: TWAP window passed to observe()
+    quoteAsset?: string; // Asset key the prices are quoted in (e.g. "ETH"); converted to USD with that asset's price from the same cycle
+    twapSeconds?: number; // Averaging window: on-chain pool sources and exchange candle sources
     pools?: Record<string, PoolConfig>; // On-chain pool sources: asset symbol -> Uniswap V3-style pool
+    poolManager?: string; // uniswapV4Twap: PoolManager address (emits Swap)
+    stateView?: string; // uniswapV4Twap: StateView address (getSlot0)
 }
 
 export interface PoolConfig {
-    address: string;
+    address: string; // Pool address; the 32-byte pool id for uniswapV4Twap
     baseIsToken0: boolean; // Whether the priced asset is the pool's token0 (quote token is ~USD)
     decimals0: number;
     decimals1: number;

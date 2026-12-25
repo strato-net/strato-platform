@@ -49,6 +49,22 @@ function validateNetwork(
             errors.push(`${assetPrefix} minSources must be a positive integer`);
         }
 
+        if (asset.maxSourceDivergencePercent !== undefined && (typeof asset.maxSourceDivergencePercent !== 'number' || asset.maxSourceDivergencePercent <= 0)) {
+            errors.push(`${assetPrefix} maxSourceDivergencePercent must be a positive number`);
+        }
+
+        if (asset.divergenceAlertCycles !== undefined && (!Number.isInteger(asset.divergenceAlertCycles) || asset.divergenceAlertCycles < 1)) {
+            errors.push(`${assetPrefix} divergenceAlertCycles must be a positive integer`);
+        }
+
+        asset.referenceSources?.forEach(name => {
+            if (!sourcesConfig[name]?.assets?.includes(assetKey)) {
+                errors.push(`${assetPrefix} referenceSources '${name}' must be a source that lists ${assetKey} in its assets`);
+            } else if (sourcesConfig[name].quoteAsset !== undefined) {
+                errors.push(`${assetPrefix} referenceSources '${name}' must be priced in USD (no quoteAsset)`);
+            }
+        });
+
         if (asset.weekendProxy !== undefined && typeof asset.weekendProxy !== 'string') {
             errors.push(`${assetPrefix} weekendProxy must be a string (proxy symbol)`);
         }
@@ -91,6 +107,30 @@ function validateNetwork(
             errors.push(`Missing required API key for source ${sourceName}: ${source.apiKeyEnvVar}`);
         }
 
+        if (source.quoteAsset !== undefined) {
+            const quote = assets[source.quoteAsset];
+            // No chains: every source of the quote asset (weekend proxy included) must already be in USD
+            const quoteSources = [source.quoteAsset, quote?.weekendProxy]
+                .flatMap(symbol => symbol ? getSourcesForSymbol(sourcesConfig, symbol) : []);
+            if (!quote) {
+                errors.push(`${sourcePrefix} quoteAsset '${source.quoteAsset}' not found`);
+            } else if (quote.rebase) {
+                errors.push(`${sourcePrefix} quoteAsset '${source.quoteAsset}' must not be a rebase asset`);
+            } else if (quote.equivalentAssets) {
+                errors.push(`${sourcePrefix} quoteAsset '${source.quoteAsset}' must not have equivalentAssets`);
+            } else if (quoteSources.some(name => sourcesConfig[name].quoteAsset !== undefined)) {
+                errors.push(`${sourcePrefix} quoteAsset '${source.quoteAsset}' must not itself be priced by a source with a quoteAsset`);
+            }
+        }
+
+        if (source.parse === 'uniswapV4Twap' && !(source.poolManager && source.stateView)) {
+            errors.push(`${sourcePrefix} uniswapV4Twap needs poolManager and stateView`);
+        }
+
+        if ((source.parse === 'bitgetCandles' || source.parse === 'gateCandles') && source.assets.length !== 1) {
+            errors.push(`${sourcePrefix} ${source.parse} takes exactly one asset`);
+        }
+
         source.assets.forEach((assetKey: string) => {
             if (!assets[assetKey]) {
                 errors.push(`${sourcePrefix} References unknown asset: ${assetKey}`);
@@ -100,7 +140,9 @@ function validateNetwork(
             if (!assetSourceCount[assetKey]) {
                 assetSourceCount[assetKey] = [];
             }
-            assetSourceCount[assetKey].push(sourceName);
+            if (!assets[assetKey].referenceSources?.includes(sourceName)) {
+                assetSourceCount[assetKey].push(sourceName);
+            }
 
             if (source.symbolMapping && !source.symbolMapping[assetKey]) {
                 warnings.push(`${sourcePrefix} No symbolMapping for asset ${assetKey} (may use default)`);
