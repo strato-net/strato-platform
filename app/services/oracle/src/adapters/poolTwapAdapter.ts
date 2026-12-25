@@ -57,12 +57,12 @@ async function fetchCirrusSwapTwap(url: string, pool: PoolConfig, twapSeconds: n
         { logPrefix: 'PoolTwapAdapter' }
     )).data;
     const [before, inside] = await Promise.all([fetchSwaps('lte', 1), fetchSwaps('gt', POOL_TWAP.CIRRUS_MAX_ROWS)]);
+    if (!before.length) throw new Error(`${pool.address}: no swap at or before the window start`);
     if (inside.length === POOL_TWAP.CIRRUS_MAX_ROWS) throw new Error(`${pool.address}: more than ${POOL_TWAP.CIRRUS_MAX_ROWS} swaps in the window`);
     const steps = [
         ...before.map((swap): [number, string] => [start, swap.sqrtPriceX96]),
         ...inside.reverse().map((swap): [number, string] => [Date.parse(swap.block_timestamp.replace(' UTC', 'Z').replace(' ', 'T')) / 1000, swap.sqrtPriceX96]),
     ];
-    if (!steps.length) throw new Error(`${pool.address}: no swaps`);
     return averageStepPrice(steps, end, pool);
 }
 

@@ -312,7 +312,6 @@
         },
         "STRATO": {
           "targetAssetAddress": "2ca3e170e6714282da77815f7864b17f612f5f83",
-          "maxAgeSec": 300,
           "maxSourceDivergencePercent": 10,
           "divergenceAlertCycles": 2,
           "referenceSources": [
@@ -1043,7 +1042,6 @@
         },
         "STRATO": {
           "targetAssetAddress": "8ee9a3391e38176feebf5d43cb2c1d6c4f728b04",
-          "maxAgeSec": 300,
           "maxSourceDivergencePercent": 10,
           "divergenceAlertCycles": 2,
           "referenceSources": [

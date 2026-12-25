@@ -116,6 +116,8 @@ function validateNetwork(
                 errors.push(`${sourcePrefix} quoteAsset '${source.quoteAsset}' not found`);
             } else if (quote.rebase) {
                 errors.push(`${sourcePrefix} quoteAsset '${source.quoteAsset}' must not be a rebase asset`);
+            } else if (quote.equivalentAssets) {
+                errors.push(`${sourcePrefix} quoteAsset '${source.quoteAsset}' must not have equivalentAssets`);
             } else if (quoteSources.some(name => sourcesConfig[name].quoteAsset !== undefined)) {
                 errors.push(`${sourcePrefix} quoteAsset '${source.quoteAsset}' must not itself be priced by a source with a quoteAsset`);
             }

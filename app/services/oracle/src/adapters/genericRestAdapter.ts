@@ -29,13 +29,13 @@ function alchemyNetworkAddress(sourceConfig: SourceConfig, symbol: string): { ne
 }
 
 // Exchange one-minute candles as [startMs, close]: mean close of the closed minutes in the last twapSeconds.
-// feedTimestamp is the start of the newest candle, so an API that stops serving candles goes stale.
+// Every one of those minutes must be there: an incomplete window gives no price.
 function candleTwap(candles: [number, number][], twapSeconds = 60): BatchPriceResult[string] | undefined {
     const end = Math.floor(Date.now() / 60000) * 60000;
-    const valid = candles.filter(([ts, close]) => isFinite(ts) && isValidPrice(close));
-    const closes = valid.filter(([ts]) => ts >= end - twapSeconds * 1000 && ts < end).map(([, close]) => close);
+    const closes = candles.filter(([ts, close]) => ts >= end - twapSeconds * 1000 && ts < end && isValidPrice(close)).map(([, close]) => close);
+    if (closes.length < twapSeconds / 60) return undefined;
     const price = Math.floor((closes.reduce((sum, close) => sum + close, 0) / closes.length) * 1e18);
-    return isValidPrice(price) ? { price, feedTimestamp: new Date(Math.max(...valid.map(([ts]) => ts))).toISOString() } : undefined;
+    return isValidPrice(price) ? { price, feedTimestamp: new Date(end).toISOString() } : undefined;
 }
 
 // Generate constant prices for asset keys

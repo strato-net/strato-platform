@@ -48,13 +48,14 @@ STRATO trades on two exchanges and two pools. Its price is the median of the fou
   USD with the oracle's own price of that asset from the same cycle, before the median.
 - **Three venues are required** (the default minimum). With fewer, STRATO is not submitted, the
   contract keeps the last price and the cycle logs an error.
-- **Stale venue**: `maxAgeSec: 300` drops an exchange whose newest candle is older than 5 minutes. A
-  pool's price is its current state, so a pool is never stale: a quiet pool is right to hold its price,
-  and a Cirrus or RPC node that has fallen behind shows up only through the divergence alert.
+- **Incomplete venue**: an exchange gives no price unless all 15 closed minutes are in its answer, and
+  the STRATO pool gives none without a swap at or before the window start. A pool's price is its
+  current state, so a quiet pool is right to hold its price; a Cirrus or RPC node that has fallen
+  behind shows up only through the divergence alert.
 - **Alerts**: `maxSourceDivergencePercent: 10` with `divergenceAlertCycles: 2` warns when the venues
-  stay more than 10% apart for two cycles in a row. `referenceSources: ["CoinGecko"]` is compared with
-  the median under the same rule (global 5% threshold) and never counted in it, because it blends
-  these same venues.
+  stay more than 10% apart for two cycles in a row; a cycle with no price ends the run.
+  `referenceSources: ["CoinGecko"]` is compared with the median under the same rule (global 5%
+  threshold) and never counted in it, because it blends these same venues.
 - **Both networks read the same venues.** The testnet block prices its STRATO token from the mainnet
   market, like every other asset.
 

@@ -42,7 +42,7 @@ function checkPriceChange(assetKey: string, newPrice: number, previousPrice: num
 
 const divergenceStreaks = new Map<string, number>();
 
-// True once a divergence has held for the given number of cycles in a row; the streak resets when it clears
+// True once a divergence has held for the given number of cycles in a row; the streak ends when it clears or cannot be checked
 function isSustainedDivergence(key: string, diverged: boolean, cycles = 1): boolean {
     const streak = diverged ? (divergenceStreaks.get(key) || 0) + 1 : 0;
     divergenceStreaks.set(key, streak);
@@ -50,7 +50,10 @@ function isSustainedDivergence(key: string, diverged: boolean, cycles = 1): bool
 }
 
 function checkSourceDivergence(assetKey: string, asset: Asset, sources: Array<{ name: string; price: number }>, medianPrice: number): void {
-    if (sources.length < 2 || medianPrice === 0) return;
+    if (sources.length < 2 || medianPrice === 0) {
+        divergenceStreaks.delete(assetKey);
+        return;
+    }
     
     const prices = sources.map(s => s.price);
     const minPrice = Math.min(...prices);
@@ -70,7 +73,10 @@ function checkSourceDivergence(assetKey: string, asset: Asset, sources: Array<{ 
 function checkReferenceDivergence(assetKey: string, asset: Asset, sourceResults: Map<string, SourceResult>, medianPrice: number): void {
     asset.referenceSources?.forEach(name => {
         const price = sourceResults.get(name)?.prices[assetKey]?.price;
-        if (!price || medianPrice === 0) return;
+        if (!price || medianPrice === 0) {
+            divergenceStreaks.delete(`${assetKey}:${name}`);
+            return;
+        }
 
         const gapPercent = (Math.abs(price - medianPrice) / medianPrice) * 100;
 
@@ -220,9 +226,9 @@ function aggregatePrices(
         const medianPrice = isValid ? calculateMedian(sources.map(s => s.price)) : 0;
         
         // Check for source divergence (alert only, still submit)
+        checkSourceDivergence(assetKey, asset, sources, medianPrice);
+        checkReferenceDivergence(assetKey, asset, sourceResults, medianPrice);
         if (isValid) {
-            checkSourceDivergence(assetKey, asset, sources, medianPrice);
-            checkReferenceDivergence(assetKey, asset, sourceResults, medianPrice);
             // Check for significant price change vs previous on-chain price
             const previousPrice = previousPrices.get(asset.targetAssetAddress.toLowerCase()) || 0;
             checkPriceChange(assetKey, medianPrice, previousPrice);
