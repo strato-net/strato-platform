@@ -22,7 +22,6 @@ library
       Blockchain.Init.Generator
       Blockchain.Init.LocalAuth
       Blockchain.Init.BuildMetadata
-      Blockchain.Init.BuildMetadata.TH
       Blockchain.Init.Monad
       Blockchain.Init.Options
       Blockchain.Init.Role
@@ -67,7 +66,6 @@ library
     , strato-model
     , strato-version
     , streaming
-    , template-haskell
     , transformers
     , turtle
     , unix
@@ -115,6 +113,8 @@ test-suite strato-init-test
   ghc-options: -Wall -O2 -threaded -Wall -threaded
   build-depends:
       base
+    , filepath
     , hspec
     , strato-init
+    , temporary
   default-language: Haskell2010

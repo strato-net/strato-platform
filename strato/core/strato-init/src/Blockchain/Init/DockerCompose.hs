@@ -12,7 +12,6 @@ import Blockchain.Init.EthConf (containerMode, nodeHostname)
 import Blockchain.Init.Role
 import Blockchain.Init.Options (flags_appUrl, flags_bundledApp, flags_bundledSmd, flags_smdUrl, flags_bundledPostgrest, flags_discoveryPort, flags_ingressListen, flags_ingressPort, flags_jsonrpc, flags_p2pPort, flags_pghost, flags_pguser, flags_pgReaderHost, flags_kafkaLogRetentionBytes, flags_kafkaLogRetentionHours, flags_kafkaLogSegmentBytes, flags_localAuth, flags_monitoring, flags_publicStratoRpc, flags_repoUrl, flags_sslDir)
 import Control.Monad.Composable.Streaming.DockerConfig (BrokerConfig(..), brokerConfig)
-import Strato.Version (stratoVersionTag)
 import Data.Default (def)
 import Data.List (intercalate)
 import qualified Data.Map as Map
@@ -42,8 +41,10 @@ roleHasService _ RoleValidator name = name `elem` ["postgres", "redis", "streami
 -- service list only with --localAuth, as on a node.
 roleHasService monitoring RoleApiNode name = name `elem` (["postgres", "redis", "streaming", "nginx", "postgrest", "local-auth"] ++ [ svc | monitoring, svc <- ["prometheus", "apex"] ])
 
-generateDockerCompose :: Role -> IO ()
-generateDockerCompose role = do
+-- | Writes docker-compose.yml. The image tags come from the build metadata,
+-- @<VERSION>-<content hash>@ per image.
+generateDockerCompose :: BuildMetadata -> Role -> IO ()
+generateDockerCompose meta role = do
   -- app-backend and app-ui ride along only with a full node that has not
   -- moved its app tier out.
   let bundledApp = role == RoleNode && flags_bundledApp
@@ -80,7 +81,7 @@ generateDockerCompose role = do
       userGid = uid ++ ":" ++ gid
       -- The BlockApps images: built locally, or pulled with the --repoUrl
       -- prefix (bin/strato-up --prebuilt).
-      imageRef name hash = flags_repoUrl ++ name ++ ":" ++ stratoVersionTag ++ "-" ++ hash
+      imageRef name hashOf = flags_repoUrl ++ name ++ ":" ++ version meta ++ "-" ++ hashOf meta
       -- Settings only the containers of a --dockerMode=all node get.
       containerOnly xs = [ x | containerMode, x <- xs ]
       -- Ports published on the loopback for the host-side processes; a

@@ -5,8 +5,6 @@ license: Apache-2.0
 
 dependencies:
   - base
-  - template-haskell
-  - process
 
 ghc-options: -Wall
 
@@ -14,3 +12,19 @@ library:
   source-dirs: src
   exposed-modules:
     - Strato.Version
+    - Strato.Version.Metadata
+  dependencies:
+    - directory
+    - filepath
+
+tests:
+  strato-version-test:
+    source-dirs: test
+    main: Main.hs
+    dependencies:
+      - directory
+      - filepath
+      - hspec
+      - strato-version
+      - temporary
+    ghc-options: -threaded
