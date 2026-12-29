@@ -684,3 +684,52 @@ test("a seated record that was kicked still counts toward the emission and the p
   // A third of 300 a year on 1000 each; leaving the kicked record out would show 12.24%.
   assert.deepEqual(info.validators.map((v) => v.expectedApy), ["10.00", "9.00", "0.00"]);
 });
+
+test("a busy week with distinct stakes everywhere is computed quickly", async (t) => {
+  // 50 validators, each changing stake 47 times at its own times, so every validator has a
+  // different stake in each of the 48 segments the week is cut into. Exact fractions summed
+  // across these took minutes and blocked the event loop.
+  const validators = Array.from({ length: 50 }, (_, v) => (v + 1).toString(16).padStart(40, "a"));
+  const now = Math.floor(Date.now() / 1000);
+  const since = now - 7 * 24 * 60 * 60;
+  const stakeEvents: any[] = [];
+  const rewards: Array<{ validator: string; amount: bigint; time: number }> = [];
+  const operators: Record<string, any> = {};
+  validators.forEach((validator, v) => {
+    let stake = 1000n * UNIT + BigInt(v) * 7919n;
+    for (let k = 0; k < 47; k++) {
+      const amount = BigInt(v + 1) * UNIT + BigInt(k) * 104729n + 1n;
+      stakeEvents.push({
+        id: stakeEvents.length + 1,
+        event_name: "Staked",
+        block_timestamp: cirrusTime(since + 600 + k * 12600 + v * 7),
+        attributes: { user: "e".repeat(40), validator, amount: amount.toString() },
+      });
+      stake += amount;
+    }
+    for (let k = 0; k < 48; k++) {
+      rewards.push({ validator, amount: BigInt(v + 1) * 10n ** 15n + BigInt(k) * 31337n, time: since + 6300 + k * 12600 });
+    }
+    operators[validator] = { exists: true, active: true, selfBond: stake.toString(), delegatedStake: "0" };
+  });
+
+  const { service, eventReads } = await mockV2(t, "0".repeat(39) + "7", { operators }, (params) => {
+    if (isStakeEventRead(params)) {
+      const offset = Number(params.offset || 0);
+      return params.id ? [] : stakeEvents.slice(offset, offset + Number(params.limit || stakeEvents.length));
+    }
+    return isRewardRead(params) ? sumRewards(rewards, params) : [];
+  });
+
+  // Warm the caches (the reads are mocked), then time the computation alone.
+  await service.getStratoStakingInfo("access-token");
+  // The 2350 change times snap to a 48-segment grid.
+  assert.ok(eventReads.filter(isRewardRead).length <= 48);
+  const started = performance.now();
+  const info = await service.getStratoStakingInfo("access-token");
+  const network = await service.getStratoStakingNetworkApy("access-token");
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 500, `${elapsed.toFixed(0)} ms`);
+  assert.ok(info.validators.every((v) => Number(v.estimatedApy) > 0));
+  assert.equal(network, info.estimatedApy);
+});

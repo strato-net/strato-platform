@@ -1182,22 +1182,22 @@ const getRealizedYields = async (accessToken: string, state: Record<string, any>
   return realizedYields({ ...history, changes: [...history.changes, ...tail] }, recordStakes(v2ValidatorRecords(state)));
 };
 
-// An exact non-negative fraction, so that a week without stake changes yields exactly the
-// figure the plain credited / stake division gives.
+// A validator's yield over the window: STRATO earned per unit of stake, num / den, in one of
+// two bounded forms (never an exact fraction grown across segments, whose denominators
+// multiply into hundreds of thousands of bits on a busy week and stall the event loop):
+// - no stake change inside the window: { credited, stake }, the week's rewards over the one
+//   stake the validator had, so realizedApyBps gives exactly the plain
+//   credited * 365 * net / (7 * stake);
+// - otherwise fixed point: { Σ ceil(credited * seconds * YIELD_SCALE / stakeSeconds),
+//   YIELD_SCALE }. Each segment is rounded up, so the sum is an upper bound exceeding the
+//   exact yield by under 1e-36 per unit of stake per segment (under 1e-34 for the week).
+//   realizedApyBps then floors to the bps, which gives the exact figure's bps unless that
+//   figure lies within 1e-34 below a bps boundary; rounding down instead would turn every
+//   figure that is exactly a whole bps (7 on 3650 is 10.00%) into the bps below.
 type Ratio = { num: bigint; den: bigint };
-const ZERO_RATIO: Ratio = { num: 0n, den: 1n };
+const YIELD_SCALE = 10n ** 36n;
 
-const gcd = (a: bigint, b: bigint): bigint => {
-  while (b > 0n) [a, b] = [b, a % b];
-  return a;
-};
-
-const addRatio = (a: Ratio, b: Ratio): Ratio => {
-  const num = a.num * b.den + b.num * a.den;
-  const den = a.den * b.den;
-  const divisor = gcd(num, den) || 1n;
-  return { num: num / divisor, den: den / divisor };
-};
+const ceilDiv = (a: bigint, b: bigint): bigint => (a + b - 1n) / b;
 
 // STRATO earned per unit of stake over the window, gross of commission, by validator:
 // the sum over segments of what the validator was credited in the segment over its
@@ -1236,7 +1236,15 @@ export const realizedYields = (history: RewardHistory | null, currentStakes: Map
     }
     pieces.push({ from: history.since, to, stake });
 
-    let total = ZERO_RATIO;
+    const inWindow = pieces.filter((piece) => Math.min(piece.to, history.until) > Math.max(piece.from, history.since));
+    if (inWindow.length === 1) {
+      // One stake all week: the exact form.
+      const credited = history.segments.reduce((sum, segment) => sum + (segment.credited.get(validator) || 0n), 0n);
+      if (credited > 0n && inWindow[0].stake > 0n) yields.set(validator, { num: credited, den: inWindow[0].stake });
+      continue;
+    }
+
+    let scaled = 0n;
     for (const segment of history.segments) {
       const credited = segment.credited.get(validator) || 0n;
       if (credited <= 0n) continue;
@@ -1244,15 +1252,15 @@ export const realizedYields = (history: RewardHistory | null, currentStakes: Map
       // by the stake averaged over its length.
       const end = Math.min(segment.end, history.until);
       let stakeSeconds = 0n;
-      for (const piece of pieces) {
+      for (const piece of inWindow) {
         const overlap = Math.min(piece.to, end) - Math.max(piece.from, segment.start);
         if (overlap > 0 && piece.stake > 0n) stakeSeconds += piece.stake * BigInt(overlap);
       }
       const seconds = BigInt(end - segment.start);
       if (stakeSeconds <= 0n || seconds <= 0n) continue;
-      total = addRatio(total, { num: credited * seconds, den: stakeSeconds });
+      scaled += ceilDiv(credited * seconds * YIELD_SCALE, stakeSeconds);
     }
-    if (total.num > 0n) yields.set(validator, total);
+    if (scaled > 0n) yields.set(validator, { num: scaled, den: YIELD_SCALE });
   }
   return yields;
 };
@@ -1281,17 +1289,23 @@ const recordStakes = (records: V2ValidatorRecord[]): Map<string, bigint> =>
 // The network's realized APY, gross of commission: each listed record's realized yield
 // weighted by its stake now. With no stake changes in the window this is the week's
 // rewards over the rewardable stake.
+//
+// Summed in YIELD_SCALE fixed point. A yield in the exact form contributes
+// credited * stake * YIELD_SCALE / stake, which divides exactly when its stake is today's,
+// so with no stake changes at all this is exactly Σ credited / Σ stake; a fixed-point yield
+// contributes exactly num * stake. Only a validator with changes after the history (see
+// getStakeTail) rounds, up by less than one unit of YIELD_SCALE, as realizedYields does.
 const networkApyBps = (records: V2ValidatorRecord[], yields: Map<string, Ratio> | null): bigint => {
   if (!yields) return 0n;
   let stake = 0n;
-  let weighted = ZERO_RATIO;
+  let weighted = 0n;
   for (const record of records) {
     if (!record.active || record.totalStake <= 0n) continue;
     stake += record.totalStake;
     const ratio = yields.get(record.validator);
-    if (ratio) weighted = addRatio(weighted, { num: ratio.num * record.totalStake, den: ratio.den });
+    if (ratio) weighted += ceilDiv(ratio.num * record.totalStake * YIELD_SCALE, ratio.den);
   }
-  return stake > 0n ? realizedApyBps({ num: weighted.num, den: weighted.den * stake }, 0n) : 0n;
+  return stake > 0n ? realizedApyBps({ num: weighted, den: YIELD_SCALE * stake }, 0n) : 0n;
 };
 
 // ---- v2 expected APY ----
