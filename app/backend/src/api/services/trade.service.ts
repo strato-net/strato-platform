@@ -14,7 +14,7 @@ import {
   fetchTokenMetadata,
   fetchPoolTokenAddresses,
   fetchPoolCoins,
-  fetchFactoryPoolIndex,
+  fetchFactoryPools,
   resolveCoinIndex,
   buildSwapToken,
   buildTokenApprovalTx,
@@ -213,6 +213,8 @@ interface TradeCandidate {
   v3ZeroForOne?: boolean;
   /** route hops in order, each a direct candidate (poolType "route" only) */
   legs?: TradeCandidate[];
+  /** every coin of a multi-token stable pool (it can hold more than the pair) */
+  coins?: string[];
 }
 
 const toWadRate = (decimalString: string | undefined): bigint => {
@@ -355,6 +357,7 @@ const findDirectCandidates = async (
           isPaused: pool.isPaused,
           isDisabled: pool.isDisabled,
         },
+        coins: pool.coins.map((c) => c.tokenAddress.toLowerCase()),
       });
     }
   }
@@ -436,29 +439,56 @@ const routeCandidate = (legs: TradeCandidate[]): TradeCandidate => {
 };
 
 /**
- * Two-hop routes tokenIn -> hub -> tokenOut, one per configured hub: each hop
- * uses its deepest active direct pool (the exact quote comes later, hop by hop).
- * A hub missing an active pool on either side yields no route.
+ * The hub a two-hop route through these pools trades via: the first configured
+ * hub both pools hold. A route id names only its pools, so execution resolves the
+ * hub with this same rule, and discovery keeps a route only where it agrees.
+ */
+const routeHub = (tokenIn: string, tokenOut: string, firstTokens: string[], secondTokens: string[]): string | undefined =>
+  firstTokens.includes(tokenIn) && secondTokens.includes(tokenOut)
+    ? routeHubsFor(tokenIn, tokenOut).find((hub) => firstTokens.includes(hub) && secondTokens.includes(hub))
+    : undefined;
+
+/** the tokens a direct candidate's pool holds */
+const candidateTokens = ({ pool, coins }: TradeCandidate): string[] =>
+  coins ?? [pool.tokenIn.address, pool.tokenOut.address];
+
+/**
+ * Two-hop routes tokenIn -> hub -> tokenOut, at most one per configured hub: each
+ * hop uses its deepest active pool the router accepts (V3 pools are factory-scoped
+ * already; V2 and stable pools must be in PoolFactory.allPools), and the second hop
+ * never reuses the first hop's pool (a multi-token stable pool holding all three
+ * tokens already trades the pair directly, and quoting it twice would read the
+ * same balances for both hops). A hub missing a usable pool on either side yields
+ * no route. A route is dropped when its pools resolve to an earlier hub, so every
+ * route id appears once and executes through the hub it was quoted through.
  */
 const findRouteCandidates = async (accessToken: string, a: string, b: string): Promise<TradeCandidate[]> => {
-  const deepestActive = (candidates: TradeCandidate[]): TradeCandidate | undefined =>
-    candidates
-      .filter(isActive)
-      .reduce<TradeCandidate | undefined>(
-        (deepest, c) => (!deepest || c.pool.totalLiquidityUSD > deepest.pool.totalLiquidityUSD ? c : deepest),
-        undefined
-      );
+  const hubs = routeHubsFor(a, b);
+  if (hubs.length === 0) return [];
+  const factoryPools = fetchFactoryPools(accessToken);
 
   const routes = await Promise.all(
-    routeHubsFor(a, b).map(async (hub) => {
+    hubs.map(async (hub) => {
       try {
-        const [firstHops, secondHops] = await Promise.all([
+        const [firstHops, secondHops, registered] = await Promise.all([
           findDirectCandidates(accessToken, a, hub),
           findDirectCandidates(accessToken, hub, b),
+          factoryPools,
         ]);
-        const first = deepestActive(firstHops);
-        const second = deepestActive(secondHops);
-        return first && second ? routeCandidate([first, second]) : null;
+        const deepestUsable = (candidates: TradeCandidate[], exclude?: string): TradeCandidate | undefined =>
+          candidates
+            .filter((c) => isActive(c) && c.pool.address !== exclude)
+            .filter((c) => c.pool.poolType === "v3" || registered.has(c.pool.address))
+            .reduce<TradeCandidate | undefined>(
+              (deepest, c) => (!deepest || c.pool.totalLiquidityUSD > deepest.pool.totalLiquidityUSD ? c : deepest),
+              undefined
+            );
+        const first = deepestUsable(firstHops);
+        const second = first && deepestUsable(secondHops, first.pool.address);
+        if (!first || !second) return null;
+        return routeHub(a, b, candidateTokens(first), candidateTokens(second)) === hub
+          ? routeCandidate([first, second])
+          : null;
       } catch (err) {
         // a failed hub lookup only loses its route, never the direct pools
         console.error(`Trade route discovery via ${hub} failed:`, err);
@@ -760,12 +790,6 @@ const fetchRouteLegPool = async (accessToken: string, address: string): Promise<
   throw new Error(`Pool not found: ${address}`);
 };
 
-const requireFactoryPoolIndex = async (accessToken: string, address: string): Promise<string> => {
-  const index = await fetchFactoryPoolIndex(accessToken, address);
-  if (index === null) throw new Error(`Pool ${address} is not registered with the pool factory`);
-  return index.toString();
-};
-
 /**
  * The router step for one hop, derived entirely from on-chain pool state: action,
  * direction (V2 isAToB / V3 zeroForOne), stable coin indices, the V3 default price
@@ -777,9 +801,15 @@ const buildRouteStep = async (
   accessToken: string,
   leg: RouteLegPool,
   tokenIn: string,
-  tokenOut: string
+  tokenOut: string,
+  factoryPools: Map<string, number>
 ): Promise<RouteStepData> => {
   const base = { target: leg.address, tokenIn, tokenOut, minAmountOut: "1" };
+  const factoryPoolIndex = (): string => {
+    const index = factoryPools.get(leg.address);
+    if (index === undefined) throw new Error(`Pool ${leg.address} is not registered with the pool factory`);
+    return index.toString();
+  };
 
   if (leg.kind === "stable") {
     return {
@@ -788,7 +818,7 @@ const buildRouteStep = async (
       parameter1: resolveCoinIndex(leg.coins, tokenIn).toString(),
       parameter2: resolveCoinIndex(leg.coins, tokenOut).toString(),
       direction: false,
-      factoryPoolIndex: await requireFactoryPoolIndex(accessToken, leg.address),
+      factoryPoolIndex: factoryPoolIndex(),
     };
   }
 
@@ -811,21 +841,23 @@ const buildRouteStep = async (
     parameter1: "0",
     parameter2: "0",
     direction: leg.tokens[0] === tokenIn,
-    factoryPoolIndex: await requireFactoryPoolIndex(accessToken, leg.address),
+    factoryPoolIndex: factoryPoolIndex(),
   };
 };
 
-/** the hop pools of a route id, bare lowercase, in order */
+/** the hop pools of a route id, bare lowercase, in order; a pool may not repeat */
 export const parseRouteId = (id: string): string[] => {
   const trimmed = id.trim();
   if (!TRADE_ROUTE_ID_PATTERN.test(trimmed)) throw new Error(`Invalid route: ${id}`);
-  return trimmed.slice(TRADE_ROUTE_ID_PREFIX.length).split(":").map(normalizeAddress);
+  const pools = trimmed.slice(TRADE_ROUTE_ID_PREFIX.length).split(":").map(normalizeAddress);
+  if (new Set(pools).size !== pools.length) throw new Error(`Invalid route: ${id}`);
+  return pools;
 };
 
 /**
  * Router steps for a route id: the client names only the pools, everything else
- * is resolved here — the hub (a configured hub both pools hold), each hop's
- * orientation and parameters. Hidden pools and pools that do not chain
+ * is resolved here — the hub (routeHub, the rule discovery quoted with), each
+ * hop's orientation and parameters. Hidden pools and pools that do not chain
  * tokenIn -> hub -> tokenOut are refused.
  */
 export const buildRouteSteps = async (
@@ -839,15 +871,12 @@ export const buildRouteSteps = async (
     throw new Error("Pool is not available for trading");
   }
   const [first, second] = await Promise.all(poolAddresses.map((address) => fetchRouteLegPool(accessToken, address)));
-  const hub = routeHubsFor(tokenIn, tokenOut).find(
-    (h) =>
-      first.tokens.includes(tokenIn) && first.tokens.includes(h) &&
-      second.tokens.includes(h) && second.tokens.includes(tokenOut)
-  );
+  const hub = routeHub(tokenIn, tokenOut, first.tokens, second.tokens);
   if (!hub) throw new Error("Route does not connect the traded tokens through a trade hub");
+  const factoryPools = first.kind === "v3" && second.kind === "v3" ? new Map() : await fetchFactoryPools(accessToken);
   return Promise.all([
-    buildRouteStep(accessToken, first, tokenIn, hub),
-    buildRouteStep(accessToken, second, hub, tokenOut),
+    buildRouteStep(accessToken, first, tokenIn, hub, factoryPools),
+    buildRouteStep(accessToken, second, hub, tokenOut, factoryPools),
   ]);
 };
 

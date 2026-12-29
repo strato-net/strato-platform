@@ -27,7 +27,11 @@ const IN_HUB_POOL = "a".repeat(40);
 const HUB_OUT_POOL = "b".repeat(40);
 const DIRECT_POOL = "c".repeat(40);
 const ROUTE_ID = `route:${IN_HUB_POOL}:${HUB_OUT_POOL}`;
-const SYMBOLS: Record<string, string> = { [IN]: "TKIN", [OUT]: "TKOUT", [HUB]: "USDST" };
+const HUB2 = "3".repeat(40);
+const OTHER = "4".repeat(40);
+const MULTI_P = "d".repeat(40);
+const MULTI_Q = "e".repeat(40);
+const SYMBOLS: Record<string, string> = { [IN]: "TKIN", [OUT]: "TKOUT", [HUB]: "USDST", [HUB2]: "HUB2", [OTHER]: "OTHER" };
 
 interface V2Pool {
   address: string;
@@ -60,14 +64,38 @@ const pairCandidate = (pool: V2Pool): swappingService.PairPoolCandidate => ({
   bToARatio: "0",
 });
 
+/** a multi-token stable pool: its coins are the keys of `balances` */
+interface MultiPool {
+  address: string;
+  balances: Record<string, bigint>;
+}
+
+const multiCandidate = (pool: MultiPool): swappingService.MultiTokenPoolCandidate => ({
+  address: pool.address,
+  lpToken: "",
+  fee: "0",
+  coins: Object.keys(pool.balances).map((tokenAddress, coinIndex) => ({ coinIndex, tokenAddress })),
+  tokenBalances: new Map(Object.entries(pool.balances).map(([token, balance]) => [token, balance.toString()])),
+  isPaused: false,
+  isDisabled: false,
+  feeBps: 4,
+});
+
 const withConfig = (t: any, values: Partial<Record<"tokenRouter", string>> & { tradeRouteHubs?: string[] }) => {
   const previous = { tokenRouter: config.tokenRouter, tradeRouteHubs: config.tradeRouteHubs };
   Object.assign(config as any, values);
   t.after(() => Object.assign(config as any, previous));
 };
 
-/** V2-only pool universe: discovery, metadata and prices answer from `pools` */
-const mockV2Pools = (t: any, pools: V2Pool[]): string[][] => {
+/**
+ * Pool universe of V2 and multi-token stable pools: discovery, metadata, prices and
+ * the PoolFactory record answer from it. Every pool is registered unless listed.
+ */
+const mockV2Pools = (
+  t: any,
+  pools: V2Pool[],
+  { multis = [], unregistered = [] }: { multis?: MultiPool[]; unregistered?: string[] } = {}
+): string[][] => {
   const pairQueries: string[][] = [];
   t.mock.method(swappingService, "getPairPoolCandidates", async (_token: string, a: string, b: string) => {
     pairQueries.push([a, b]);
@@ -75,9 +103,16 @@ const mockV2Pools = (t: any, pools: V2Pool[]): string[][] => {
       pools: pools
         .filter((p) => new Set([p.tokenA, p.tokenB, a, b]).size === 2)
         .map(pairCandidate),
-      multiTokenPools: [],
+      multiTokenPools: multis.filter((p) => a in p.balances && b in p.balances).map(multiCandidate),
     };
   });
+  t.mock.method(swappingHelper, "fetchFactoryPools", async () =>
+    new Map(
+      [...pools.map((p) => p.address), ...multis.map((p) => p.address)]
+        .filter((address) => !unregistered.includes(address))
+        .map((address, index) => [address, index])
+    )
+  );
   t.mock.method(poolV3Service, "getPoolsByPair", async () => []);
   t.mock.method(swappingHelper, "fetchTokenMetadata", async (_token: string, addresses: string[]) =>
     new Map(addresses.map((address) => [address, { ...pairToken(address), _totalSupply: "0", balances: [], images: [] }]))
@@ -200,6 +235,57 @@ test("a failing hop fails the route quote and keeps it out of best-pool selectio
   assert.equal(response.bestPoolAddress, null);
 });
 
+test("two hubs that both pools hold give one route, through the first hub, which execution resolves too", async (t) => {
+  withConfig(t, { tokenRouter: ROUTER, tradeRouteHubs: [HUB, HUB2] });
+  const balance = 1000n * WAD;
+  mockV2Pools(t, [], {
+    multis: [
+      { address: MULTI_P, balances: { [IN]: balance, [HUB]: balance, [HUB2]: balance } },
+      { address: MULTI_Q, balances: { [HUB]: balance, [HUB2]: balance, [OUT]: balance } },
+    ],
+  });
+
+  const pools = await getTradePools("token", IN, OUT);
+
+  assert.deepEqual(pools.map((pool) => pool.address), [`route:${MULTI_P}:${MULTI_Q}`]);
+  assert.equal(pools[0].poolLabel, "Via USDST");
+  assert.deepEqual(pools[0].route!.map((leg) => [leg.tokenIn.address, leg.tokenOut.address]), [[IN, HUB], [HUB, OUT]]);
+
+  t.mock.method(swappingHelper, "fetchPoolCoins", async (_token: string, address: string) =>
+    [IN, HUB, HUB2, OUT]
+      .filter((token) => (address === MULTI_P ? token !== OUT : token !== IN))
+      .map((tokenAddress, coinIndex) => ({ coinIndex, tokenAddress }))
+  );
+  const steps = await buildRouteSteps("token", pools[0].address, IN, OUT);
+  assert.deepEqual(steps.map((step) => [step.tokenIn, step.tokenOut]), [[IN, HUB], [HUB, OUT]]);
+});
+
+test("a hop skips a deeper pool the PoolFactory never recorded for the next-deepest registered one", async (t) => {
+  withConfig(t, { tokenRouter: ROUTER });
+  const deep = 100_000n * WAD;
+  mockV2Pools(t, [inHub, hubOut], {
+    multis: [{ address: MULTI_P, balances: { [IN]: deep, [HUB]: deep, [OTHER]: deep } }],
+    unregistered: [MULTI_P],
+  });
+
+  const pools = await getTradePools("token", IN, OUT);
+
+  assert.deepEqual(pools.map((pool) => pool.address), [ROUTE_ID]);
+});
+
+test("the second hop never reuses the first hop's pool", async (t) => {
+  withConfig(t, { tokenRouter: ROUTER });
+  const deep = 100_000n * WAD;
+  mockV2Pools(t, [hubOut], {
+    multis: [{ address: MULTI_P, balances: { [IN]: deep, [HUB]: deep, [OUT]: deep } }],
+  });
+
+  const pools = await getTradePools("token", IN, OUT);
+
+  // the multi-token pool trades the pair directly; the route pairs it with the next pool
+  assert.deepEqual(pools.map((pool) => pool.address), [MULTI_P, `route:${MULTI_P}:${HUB_OUT_POOL}`]);
+});
+
 test("without a TokenRouter only direct pools are discovered, quoted and paired", async (t) => {
   withConfig(t, { tokenRouter: "" });
   const pairQueries = mockV2Pools(t, [inHub, hubOut]);
@@ -233,6 +319,7 @@ test("route ids parse to their two hop pools, bare and lowercase", () => {
   assert.throws(() => parseRouteId(`route:${IN_HUB_POOL}`), /Invalid route/);
   assert.throws(() => parseRouteId(`route:${IN_HUB_POOL}:${HUB_OUT_POOL}:${DIRECT_POOL}`), /Invalid route/);
   assert.throws(() => parseRouteId(IN_HUB_POOL), /Invalid route/);
+  assert.throws(() => parseRouteId(`route:${IN_HUB_POOL}:0x${"A".repeat(40)}`), /Invalid route/);
 });
 
 /** stable IN/HUB first hop (coins HUB=0, IN=1), V3 HUB/OUT second hop (token0 = OUT), V2 pools elsewhere */
@@ -247,9 +334,7 @@ const mockRoutePools = (t: any, overrides: { v2?: Record<string, { tokenA: strin
     address === HUB_OUT_POOL ? { zeroForOne: tokenIn === OUT, sqrtPriceLimitX96: "4295128740" } : null
   );
   t.mock.method(swappingHelper, "fetchPoolTokenAddresses", async (_token: string, address: string) => overrides.v2?.[address]);
-  t.mock.method(swappingHelper, "fetchFactoryPoolIndex", async (_token: string, address: string) =>
-    address === IN_HUB_POOL ? 7 : address === DIRECT_POOL ? 3 : null
-  );
+  t.mock.method(swappingHelper, "fetchFactoryPools", async () => new Map([[IN_HUB_POOL, 7], [DIRECT_POOL, 3]]));
   return v3Steps;
 };
 
@@ -339,6 +424,8 @@ test("routes through a hidden pool, an unregistered pool or pools that do not ch
   await assert.rejects(buildRouteSteps("token", `route:${IN_HUB_POOL}:${DIRECT_POOL}`, IN, OUT), /does not connect/);
   // the first pool does not hold the input token
   await assert.rejects(buildRouteSteps("token", ROUTE_ID, OUT, IN), /does not connect/);
+  // the same pool for both hops
+  await assert.rejects(buildRouteSteps("token", `route:${IN_HUB_POOL}:${IN_HUB_POOL}`, IN, OUT), /Invalid route/);
 });
 
 test("a route through a token that is not a configured hub is refused", async (t) => {
@@ -350,7 +437,7 @@ test("a route through a token that is not a configured hub is refused", async (t
 test("a stable hop the pool factory never recorded is refused", async (t) => {
   withConfig(t, { tokenRouter: ROUTER });
   mockRoutePools(t);
-  t.mock.method(swappingHelper, "fetchFactoryPoolIndex", async () => null);
+  t.mock.method(swappingHelper, "fetchFactoryPools", async () => new Map());
   await assert.rejects(buildRouteSteps("token", ROUTE_ID, IN, OUT), /not registered with the pool factory/);
 });
 

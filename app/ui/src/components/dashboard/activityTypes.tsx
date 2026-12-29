@@ -1004,6 +1004,70 @@ export const activityTypes: Record<string, ActivityTypeConfig> = {
       };
     },
   },
+  "RouteTrade": {
+    contract_name: "TokenRouter",
+    event_name: "RouteExecuted",
+    // same label as "Swap": the "Trade" filter shows direct and routed trades together
+    displayName: "Trade",
+    iconConfig: { icon: ArrowLeftRight, color: "bg-orange-500" },
+    getTokenAddress: (event: Event) =>
+      [event.attributes.tokenIn, event.attributes.tokenOut].filter(Boolean) as string[],
+    handler: (event: Event, tokenSymbols: Map<string, string>, userAddress?: string | null, tokenImages?: Map<string, string>): ActivityCardData => {
+      const caller = event.attributes.caller || "";
+      const tokenIn = event.attributes.tokenIn || "";
+      const tokenOut = event.attributes.tokenOut || "";
+      const amountIn = event.attributes.amountIn || "0";
+      const amountOut = event.attributes.amountOut || "0";
+
+      const tokenInSymbol = tokenSymbols.get(tokenIn);
+      const tokenOutSymbol = tokenSymbols.get(tokenOut);
+
+      const fields: ActivityField[] = [
+        {
+          label: "Amount In",
+          value: formatValue(amountIn, tokenIn),
+          type: "amount",
+          badge: tokenInSymbol,
+          image: tokenImages?.get(tokenIn),
+          imageFallback: tokenInSymbol || tokenIn,
+          rawAmount: getFullAmount(amountIn),
+        },
+        {
+          label: "Amount Out",
+          value: formatValue(amountOut, tokenOut),
+          type: "amount",
+          badge: tokenOutSymbol,
+          image: tokenImages?.get(tokenOut),
+          imageFallback: tokenOutSymbol || tokenOut,
+          rawAmount: getFullAmount(amountOut),
+        },
+        {
+          label: "By",
+          value: caller,
+          type: "address",
+          isUserAddress: isUserAddress(caller, userAddress),
+        },
+      ];
+
+      return {
+        title: "Trade",
+        fields,
+        timestamp: event.block_timestamp || "",
+        eventId: event.id?.toString(),
+        layout: {
+          type: "two-line",
+          line1: {
+            fieldLabels: ["Amount In", "Amount Out"],
+            renderer: "amounts-with-arrow",
+          },
+          line2: {
+            fieldLabels: ["By"],
+            renderer: "addresses-with-bullet",
+          },
+        },
+      };
+    },
+  },
   "AddLiquidity": {
     contract_name: "Pool",
     event_name: "AddLiquidity",

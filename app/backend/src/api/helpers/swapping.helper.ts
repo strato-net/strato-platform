@@ -548,11 +548,12 @@ export const fetchPoolTokenAddresses = async (accessToken: string, poolAddress: 
 const FACTORY_POOLS_PAGE_SIZE = 500;
 
 /**
- * Index of a pool in the canonical PoolFactory's allPools record, or null when the
- * factory did not record it. Read page by page so a long record is never cut short.
+ * The canonical PoolFactory's allPools record as pool address -> index: the V2 and
+ * stable pools the TokenRouter accepts. Read page by page so a long record is never
+ * cut short.
  */
-export const fetchFactoryPoolIndex = async (accessToken: string, poolAddress: string): Promise<number | null> => {
-  const target = normalizeAddress(poolAddress);
+export const fetchFactoryPools = async (accessToken: string): Promise<Map<string, number>> => {
+  const pools = new Map<string, number>();
   for (let offset = 0; ; offset += FACTORY_POOLS_PAGE_SIZE) {
     const { data } = await cirrus.get(accessToken, `/${PoolFactory}-allPools`, {
       params: {
@@ -564,9 +565,11 @@ export const fetchFactoryPoolIndex = async (accessToken: string, poolAddress: st
       }
     });
     const rows: { key: string | number; value?: string }[] = Array.isArray(data) ? data : [];
-    const match = rows.find((row) => normalizeAddress(row.value) === target);
-    if (match) return Number(match.key);
-    if (rows.length < FACTORY_POOLS_PAGE_SIZE) return null;
+    for (const row of rows) {
+      const address = normalizeAddress(row.value);
+      if (address && !pools.has(address)) pools.set(address, Number(row.key));
+    }
+    if (rows.length < FACTORY_POOLS_PAGE_SIZE) return pools;
   }
 };
 
