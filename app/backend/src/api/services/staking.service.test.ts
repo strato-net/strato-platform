@@ -487,7 +487,8 @@ test("a Cirrus failure leaves the APYs unknown instead of failing the page, and 
   });
 
   const info = await service.getStratoStakingInfo("access-token");
-  assert.equal(info.validators[0].estimatedApy, "0.00");
+  // Unknown, not "earned nothing".
+  assert.equal(info.validators[0].estimatedApy, "-");
   assert.equal(info.estimatedApy, "-");
   assert.equal(await service.getStratoStakingNetworkApy("access-token"), null);
 
@@ -622,4 +623,64 @@ test("expected APY falls back to the staking contract's voting weights without p
 
   const unreadable = await mockV2(t, "0".repeat(39) + "4", expectedState(matured, lagging, governance, true), () => [], { [governance]: new Error("bloc down") });
   assert.deepEqual((await unreadable.service.getStratoStakingInfo("access-token")).validators.map((v) => v.expectedApy), even);
+});
+
+test("a failed read of the stake events since the history leaves realized APY unknown too", async (t) => {
+  const [paid, unpaid] = ["e4", "e5"].map((c) => c.repeat(20));
+  let tailFails = true;
+  const now = Math.floor(Date.now() / 1000);
+  const { service, eventReads } = await mockV2(t, "0".repeat(39) + "5", {
+    operators: {
+      [paid]: { exists: true, active: true, selfBond: units(3650), delegatedStake: "0" },
+      [unpaid]: { exists: true, active: true, selfBond: units(1000), delegatedStake: "0" },
+    },
+  }, (params) => {
+    if (isStakeEventRead(params)) {
+      if (params.id) {
+        if (tailFails) throw new Error("cirrus down");
+        return [];
+      }
+      return [{ id: 1, event_name: "SelfBonded", block_timestamp: cirrusTime(now - 7 * 24 * 3600 + 60), attributes: { operator: paid, validator: paid, amount: units(1) } }];
+    }
+    return isRewardRead(params) ? sumRewards([{ validator: paid, amount: 7n * UNIT, time: now - 3600 }], params) : [];
+  });
+
+  const info = await service.getStratoStakingInfo("access-token");
+  assert.deepEqual(info.validators.map((v) => v.estimatedApy), ["-", "-"]);
+  assert.equal(info.estimatedApy, "-");
+  assert.equal(await service.getStratoStakingNetworkApy("access-token"), null);
+
+  // The failure is not kept for the snapshot: the next read retries, and a validator the
+  // week paid nothing reads 0.00, not unknown.
+  tailFails = false;
+  const recovered = await service.getStratoStakingInfo("access-token");
+  assert.equal(recovered.validators[0].estimatedApy, "10.00");
+  assert.equal(recovered.validators[1].estimatedApy, "0.00");
+  assert.ok(eventReads.filter((params) => isStakeEventRead(params) && params.id === "gt.1").length >= 2);
+});
+
+test("a seated record that was kicked still counts toward the emission and the proposer draw", async (t) => {
+  // Kicked while the governance link was off: inactive, its self-bond released, still seated
+  // with its delegated stake, as StratoStaking._kick leaves it.
+  const [a, b, kicked] = ["a8", "b9", "c0"].map((c) => c.repeat(20));
+  const { service } = await mockV2(t, "0".repeat(39) + "6", {
+    maxCommissionBps: "2000",
+    governanceSyncEnabled: false,
+    // S0 equal to the set's 3000 of stake: 300 STRATO a year.
+    emissionStartTime: "1",
+    emissionRateE0: units(300),
+    emissionStakeS0: units(3000),
+    emissionReserveR0: units(1_000_000),
+    emissionReserve: units(1_000_000),
+    operators: {
+      [a]: { exists: true, active: true, selfBond: units(1000), delegatedStake: "0" },
+      [b]: { exists: true, active: true, commissionBps: "1000", selfBond: units(1000), delegatedStake: "0" },
+      [kicked]: { exists: true, active: false, selfBond: "0", delegatedStake: units(1000) },
+    },
+    isValidator: { [a]: true, [b]: true, [kicked]: true },
+  }, () => []);
+
+  const info = await service.getStratoStakingInfo("access-token");
+  // A third of 300 a year on 1000 each; leaving the kicked record out would show 12.24%.
+  assert.deepEqual(info.validators.map((v) => v.expectedApy), ["10.00", "9.00", "0.00"]);
 });

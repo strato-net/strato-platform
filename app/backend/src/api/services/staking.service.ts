@@ -62,7 +62,8 @@ export interface StratoOperatorInfo {
   delegatedStake: string;
   totalStake: string;
   // v2: realized APY over the trailing 7 days, on the stake the validator had when each
-  // reward was earned, net of commission. v1: the funded schedule's rate.
+  // reward was earned, net of commission; "-" while Cirrus cannot answer. v1: the funded
+  // schedule's rate.
   estimatedApy: string;
   // v2: what the validator would pay a year at today's stake, proposer weight (governance's
   // published validatorStake), emission reserve and commission (a projection: missed proposals, jailing and stake moves are not
@@ -1171,12 +1172,13 @@ const getStakeTail = (accessToken: string, state: Record<string, any>, history: 
 };
 
 // Each validator's realized yield over the trailing week, with the stakes of `state`
-// brought back to the history's end first. Empty when Cirrus could not answer.
-const getRealizedYields = async (accessToken: string, state: Record<string, any>): Promise<Map<string, Ratio>> => {
+// brought back to the history's end first. null when Cirrus could not answer either read:
+// the realized APYs are then unknown ("-"), not zero.
+const getRealizedYields = async (accessToken: string, state: Record<string, any>): Promise<Map<string, Ratio> | null> => {
   const history = await getRewardHistory(accessToken);
-  if (!history) return new Map();
+  if (!history) return null;
   const tail = await getStakeTail(accessToken, state, history);
-  if (!tail) return new Map();
+  if (!tail) return null;
   return realizedYields({ ...history, changes: [...history.changes, ...tail] }, recordStakes(v2ValidatorRecords(state)));
 };
 
@@ -1279,7 +1281,8 @@ const recordStakes = (records: V2ValidatorRecord[]): Map<string, bigint> =>
 // The network's realized APY, gross of commission: each listed record's realized yield
 // weighted by its stake now. With no stake changes in the window this is the week's
 // rewards over the rewardable stake.
-const networkApyBps = (records: V2ValidatorRecord[], yields: Map<string, Ratio>): bigint => {
+const networkApyBps = (records: V2ValidatorRecord[], yields: Map<string, Ratio> | null): bigint => {
+  if (!yields) return 0n;
   let stake = 0n;
   let weighted = ZERO_RATIO;
   for (const record of records) {
@@ -1327,10 +1330,13 @@ type ExpectedYield = {
 };
 
 // The schedule's yearly release, at the consensus set's full stake as the contract measures
-// it, and the proposer draw it is shared by. Consensus draws by the weights governance
-// publishes (publishedProposerWeights), over every validator governance lists, including any
-// staking does not pay. Without them (link off, nothing published, read failed) the staking
-// contract's voting weights stand in: stake less what is still waiting out the stake delay.
+// it, and the proposer draw it is shared by. Every seated record counts, active or not, as in
+// StratoStaking.consensusWeight: a record kicked while the governance link is off stays
+// seated with its delegated stake, draws proposals and is paid nothing (expectedApyBps).
+// Consensus draws by the weights governance publishes (publishedProposerWeights), over every
+// validator governance lists, including any staking does not pay. Without them (link off,
+// nothing published, read failed) the staking contract's voting weights stand in: stake
+// less what is still waiting out the stake delay.
 const expectedYieldBasis = (
   state: Record<string, any>,
   records: V2ValidatorRecord[],
@@ -1339,7 +1345,7 @@ const expectedYieldBasis = (
   let consensusWeight = 0n;
   const votingWeights = new Map<string, bigint>();
   for (const record of records) {
-    if (!record.isValidator || !record.active) continue;
+    if (!record.isValidator) continue;
     consensusWeight += record.totalStake;
     votingWeights.set(record.validator, record.votingWeight);
   }
@@ -1939,7 +1945,7 @@ const getV2StakingInfo = async (
     const operatorPendingFees = parseBigIntLike(value.pendingSelfBondFees) + parseBigIntLike(value.pendingFeeCommission);
 
     const commissionBps = effectiveCommissionBps(state, record.commissionBps);
-    const apyBps = realizedApyBps(yields.get(validator), commissionBps);
+    const apyBps = realizedApyBps(yields?.get(validator), commissionBps);
     const expectedBps = expectedApyBps(expectedBasis, record, commissionBps);
 
     if (user && record.operator === user) {
@@ -1948,7 +1954,7 @@ const getV2StakingInfo = async (
       // Self-bond is part of the operator's position; _creditRewards pays it the per-stake
       // rate with no commission taken.
       userTotalStake += record.selfBond;
-      userWeightedApyBps += record.selfBond * realizedApyBps(yields.get(validator), 0n);
+      userWeightedApyBps += record.selfBond * realizedApyBps(yields?.get(validator), 0n);
       userWeightedExpectedBps += record.selfBond * expectedApyBps(expectedBasis, record, 0n);
     }
     if (record.active) activeValidatorCount += 1n;
@@ -1984,7 +1990,8 @@ const getV2StakingInfo = async (
       selfBond: record.selfBond.toString(),
       delegatedStake: record.delegatedStake.toString(),
       totalStake: record.totalStake.toString(),
-      estimatedApy: formatBpsAsPercent(apyBps),
+      // "-" while the week's history is unavailable; "0.00" when it was read and paid nothing.
+      estimatedApy: yields ? formatBpsAsPercent(apyBps) : "-",
       expectedApy: formatBpsAsPercent(expectedBps),
       userStake: userStake.toString(),
       pendingRewards: pendingRewards.toString(),
@@ -1995,7 +2002,9 @@ const getV2StakingInfo = async (
   });
 
   // Your actual (stake-weighted) APYs once you hold stake; the network's until then.
-  const estimatedApy = apyOrDash(userTotalStake > 0n ? userWeightedApyBps / userTotalStake : networkApyBps(records, yields));
+  const estimatedApy = !yields
+    ? "-"
+    : apyOrDash(userTotalStake > 0n ? userWeightedApyBps / userTotalStake : networkApyBps(records, yields));
   const expectedApy = apyOrDash(
     userTotalStake > 0n ? userWeightedExpectedBps / userTotalStake : networkExpectedApyBps(expectedBasis, records)
   );
