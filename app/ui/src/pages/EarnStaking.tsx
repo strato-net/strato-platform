@@ -70,7 +70,7 @@ type StakingValidator = ValidatorLifecycle & {
   // V2: realized over the trailing 7 days on the stake the validator had when each reward was
   // earned, net of commission. V1: the reward schedule's rate.
   estimatedApy: string;
-  // V2: projected from current stake, voting weight and emission ("0.00" outside the set).
+  // V2: projected from current stake, proposer weight and emission ("0.00" outside the set).
   // V1 and older backends: absent or equal to estimatedApy, and not shown.
   expectedApy?: string;
   userStake: string;
@@ -890,7 +890,7 @@ const EarnStaking = () => {
   const showExpectedApy = isV2;
   const expectedApyLabel = "Expected APY";
   const realizedApyTooltip = "Realized over the last 7 days on the stake each validator had when the rewards were earned, net of commission. Active platform rewards add to the displayed rate.";
-  const expectedApyTooltip = "Projected from this validator's current stake and voting weight, the current emission rate and its commission. Stake still waiting out the stake delay does not vote yet, so it lowers this figure until it matures. An estimate: missed proposals, jailing and later stake moves are not accounted for. Active platform rewards add to the displayed rate.";
+  const expectedApyTooltip = "Projected from this validator's current stake, the weight consensus currently gives it when choosing block proposers, the current emission rate and its commission. New stake counts toward that weight only after the stake delay and the validator's next sync, so it lowers this figure until then. An estimate: missed proposals, jailing and later stake moves are not accounted for. Active platform rewards add to the displayed rate.";
 
   const filteredValidators = useMemo(() => {
     const query = validatorSearch.trim().toLowerCase();
@@ -1382,7 +1382,7 @@ const EarnStaking = () => {
           <StatCard
             label="APY"
             tooltip={isV2
-              ? "Realized: the past 7 days of STRATO block rewards, annualized on the stake each validator had when they were earned, net of commission and weighted across your stake (the network's rate until you stake). Expected: projected from each validator's current stake and voting weight; an estimate that does not account for missed proposals, jailing or later stake moves. Active platform rewards add to both."
+              ? "Realized: the past 7 days of STRATO block rewards, annualized on the stake each validator had when they were earned, net of commission and weighted across your stake (the network's rate until you stake). Expected: projected from each validator's current stake and its weight in block-proposer selection; an estimate that does not account for missed proposals, jailing or later stake moves. Active platform rewards add to both."
               : "Estimated annual yield for delegating STRATO. Native APY comes from the staking reward schedule, net of validator commission. Rewards APY comes from platform reward emissions."}
             value={showExpectedApy ? (
               <>

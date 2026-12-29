@@ -248,12 +248,15 @@ const units = (n: number | bigint) => (BigInt(n) * UNIT).toString();
 const cirrusTime = (epochSeconds: number) => new Date(epochSeconds * 1000).toISOString().replace("T", " ").replace(/\.\d{3}Z$/, " UTC");
 
 // Points the service at `staking` (a fresh address per test, so no cached snapshot or reward
-// history carries over), serves `state` from bloc and routes Cirrus Event reads to `events`.
+// history carries over), serves `state` from bloc (a function is read on every bloc read),
+// any other contract from `blocByAddress` (an Error fails that read), and routes Cirrus
+// Event reads to `events`.
 const mockV2 = async (
   t: any,
   staking: string,
-  state: Record<string, any>,
-  events: (params: Record<string, any>) => any[] | Promise<any[]>
+  state: Record<string, any> | (() => Record<string, any>),
+  events: (params: Record<string, any>) => any[] | Promise<any[]>,
+  blocByAddress: Record<string, Record<string, any> | Error> = {}
 ) => {
   process.env.OAUTH_DISCOVERY_URL ??= "http://localhost/discovery";
   process.env.NODE_URL ??= "http://localhost";
@@ -267,7 +270,15 @@ const mockV2 = async (
     (config as any).stratoStaking = previousStaking;
   });
 
-  t.mock.method(bloc, "get", (async () => ({ status: 200, data: { creditBlockReward: "function (address) returns ()", ...state } })) as any);
+  t.mock.method(bloc, "get", (async (_token: string, path: string) => {
+    const other = Object.entries(blocByAddress).find(([address]) => path.includes(address));
+    if (other) {
+      if (other[1] instanceof Error) throw other[1];
+      return { status: 200, data: other[1] };
+    }
+    const current = typeof state === "function" ? state() : state;
+    return { status: 200, data: { creditBlockReward: "function (address) returns ()", ...current } };
+  }) as any);
   const eventReads: Record<string, any>[] = [];
   t.mock.method(cirrus, "get", (async (_token: string, path: string, options: any) => {
     const params = options?.params || {};
@@ -325,12 +336,13 @@ test("realized APY divides each part of the week's rewards by the stake the vali
   // The network figure (shown with no stake held) is the same 7.30%.
   assert.equal(info.estimatedApy, "7.30");
   assert.equal(await service.getStratoStakingNetworkApy("access-token"), "7.30");
-  // One stake-event read and one reward sum per half, cut at the move.
-  assert.equal(eventReads.filter(isStakeEventRead).length, 1);
+  // One reward sum per half, cut at the move: (since, move] and (move, ...).
   const rewardReads = eventReads.filter(isRewardRead);
   assert.equal(rewardReads.length, 2);
-  assert.match(rewardReads[0].and, new RegExp(`block_timestamp\\.lt\\.${cirrusTime(moveTime)}\\)$`));
-  assert.equal(rewardReads[1].block_timestamp, `gte.${cirrusTime(moveTime)}`);
+  assert.match(rewardReads[0].and, new RegExp(`^\\(block_timestamp\\.gte\\.[^,]+,block_timestamp\\.lte\\.${cirrusTime(moveTime)}\\)$`));
+  assert.equal(rewardReads[1].block_timestamp, `gt.${cirrusTime(moveTime)}`);
+  // The week's stake events, then (once for the snapshot both calls share) those indexed since.
+  assert.deepEqual(eventReads.filter(isStakeEventRead).map((params) => params.id), [undefined, "gt.12"]);
 });
 
 test("with no stake events in the week realized APY is the week's rewards over today's stake", async (t) => {
@@ -482,4 +494,132 @@ test("a Cirrus failure leaves the APYs unknown instead of failing the page, and 
   failing = false;
   const recovered = await service.getStratoStakingInfo("access-token");
   assert.equal(recovered.validators[0].estimatedApy, "10.00");
+});
+
+// Reward rows as Cirrus would filter and sum them for a reward read's block_timestamp bounds.
+const sumRewards = (rows: Array<{ validator: string; amount: bigint; time: number }>, params: Record<string, any>) => {
+  const filters = `${params.block_timestamp ? `block_timestamp.${params.block_timestamp}` : ""},${params.and || ""}`;
+  const bounds = [...filters.matchAll(/block_timestamp\.(gte|gt|lte|lt)\.([^,)]+)/g)]
+    .map(([, op, value]) => ({ op, time: new Date(value).getTime() / 1000 }));
+  const within = (time: number) => bounds.every(({ op, time: bound }) =>
+    op === "gte" ? time >= bound : op === "gt" ? time > bound : op === "lte" ? time <= bound : time < bound);
+  const sums = new Map<string, bigint>();
+  for (const row of rows) if (within(row.time)) sums.set(row.validator, (sums.get(row.validator) || 0n) + row.amount);
+  return [...sums].map(([validator, amount]) => ({ validator, amount: amount.toString() }));
+};
+
+test("a reward in the same second as a stake change is divided by the stake from before it", async (t) => {
+  // processBlock pays the block's producer inside the first transaction's fee payment, before
+  // any transaction body: a block that stakes is paid on the stake from before it.
+  const validator = "f1".repeat(20);
+  const now = Math.floor(Date.now() / 1000);
+  const stakeTime = now - REWARD_HALF_WEEK;
+  // 0.0007 per staked STRATO at the staking block (on 1000) and again later (on 2000): 7.30%.
+  const rewards = [
+    { validator, amount: 1000n * 7n * 10n ** 14n, time: stakeTime },
+    { validator, amount: 2000n * 7n * 10n ** 14n, time: stakeTime + 3600 },
+  ];
+  const { service } = await mockV2(t, "1".repeat(40), {
+    operators: { [validator]: { exists: true, active: true, selfBond: units(1000), delegatedStake: units(1000) } },
+  }, (params) => {
+    if (isStakeEventRead(params)) {
+      return params.id ? [] : [{
+        id: 1,
+        event_name: "Staked",
+        block_timestamp: cirrusTime(stakeTime),
+        attributes: { user: "e".repeat(40), validator, amount: units(1000) },
+      }];
+    }
+    return isRewardRead(params) ? sumRewards(rewards, params) : [];
+  });
+
+  const info = await service.getStratoStakingInfo("access-token");
+  // Dividing the staking block's reward by the 2000 after it would show 5.47%.
+  assert.equal(info.validators[0].estimatedApy, "7.30");
+});
+
+test("stake that arrives after the week's history was read does not change the week's realized APY", async (t) => {
+  const validator = "f2".repeat(20);
+  const now = Math.floor(Date.now() / 1000);
+  // 7 a week on 3650: 10%.
+  const rewards = [{ validator, amount: 7n * UNIT, time: now - 3600 }];
+  let stake = 3650;
+  const stakeEvents: any[] = [];
+  const { service, eventReads } = await mockV2(t, "0".repeat(39) + "1", () => ({
+    operators: { [validator]: { exists: true, active: true, selfBond: units(stake), delegatedStake: "0" } },
+  }), (params) => {
+    if (isStakeEventRead(params)) return [...stakeEvents];
+    return isRewardRead(params) ? sumRewards(rewards, params) : [];
+  });
+
+  assert.equal((await service.getStratoStakingInfo("access-token")).validators[0].estimatedApy, "10.00");
+  const historyReads = eventReads.filter(isRewardRead).length;
+
+  // Someone doubles the stake; the page reads fresh state right after the write while the
+  // history is still cached.
+  stake = 7300;
+  stakeEvents.push({
+    id: 5,
+    event_name: "Staked",
+    block_timestamp: cirrusTime(Math.floor(Date.now() / 1000)),
+    attributes: { user: "e".repeat(40), validator, amount: units(3650) },
+  });
+  const after = await service.getStratoStakingInfo("access-token", undefined, true);
+  assert.equal(after.validators[0].totalStake, units(7300));
+  // Not halved to 5%.
+  assert.equal(after.validators[0].estimatedApy, "10.00");
+  assert.equal(eventReads.filter(isRewardRead).length, historyReads);
+});
+
+// Two seated validators with 1000 each, both matured, and 200 STRATO a year of emission.
+const expectedState = (matured: string, lagging: string, governance: string, governanceSyncEnabled: boolean) => ({
+  maxCommissionBps: "2000",
+  governance,
+  governanceSyncEnabled,
+  emissionStartTime: "1",
+  emissionRateE0: units(200),
+  emissionStakeS0: units(2000),
+  emissionReserveR0: units(1_000_000),
+  emissionReserve: units(1_000_000),
+  operators: {
+    [matured]: { exists: true, active: true, selfBond: units(1000), delegatedStake: "0" },
+    [lagging]: { exists: true, active: true, commissionBps: "1000", selfBond: units(1000), delegatedStake: "0" },
+  },
+  isValidator: { [matured]: true, [lagging]: true },
+});
+
+test("expected APY follows the proposer weights governance has published", async (t) => {
+  const [matured, lagging, held] = ["a3", "b4", "c5"].map((c) => c.repeat(20));
+  const governance = "0".repeat(37) + "200";
+  // `lagging` matured 500 more since its last sync, which governance has not seen (and the
+  // stake quantum rounds what it holds); a validator governance seated itself also draws.
+  const governanceState = {
+    validatorMap: { [matured]: "1", [lagging]: "2", [held]: "3" },
+    validatorStake: { [matured]: units(1000), [lagging]: units(500), [held]: units(500) },
+    stakingManaged: { [matured]: true, [lagging]: true },
+  };
+  const { service } = await mockV2(t, "0".repeat(39) + "2", expectedState(matured, lagging, governance, true), () => [], { [governance]: governanceState });
+
+  const info = await service.getStratoStakingInfo("access-token");
+  const expectedOf = (validator: string) => info.validators.find((v) => v.address === validator)?.expectedApy;
+  // Half of the draw: 100 a year on 1000. A quarter: 50 on 1000, less 10% commission.
+  assert.equal(expectedOf(matured), "10.00");
+  assert.equal(expectedOf(lagging), "4.50");
+});
+
+test("expected APY falls back to the staking contract's voting weights without published ones", async (t) => {
+  const [matured, lagging] = ["a6", "b7"].map((c) => c.repeat(20));
+  const governance = "0".repeat(37) + "300";
+  const governanceState = {
+    validatorMap: { [matured]: "1", [lagging]: "2" },
+    validatorStake: { [matured]: units(1000), [lagging]: units(500) },
+  };
+  // Even voting weights: 100 a year on 1000 each, the second less 10% commission.
+  const even = ["10.00", "9.00"];
+
+  const linkOff = await mockV2(t, "0".repeat(39) + "3", expectedState(matured, lagging, governance, false), () => [], { [governance]: governanceState });
+  assert.deepEqual((await linkOff.service.getStratoStakingInfo("access-token")).validators.map((v) => v.expectedApy), even);
+
+  const unreadable = await mockV2(t, "0".repeat(39) + "4", expectedState(matured, lagging, governance, true), () => [], { [governance]: new Error("bloc down") });
+  assert.deepEqual((await unreadable.service.getStratoStakingInfo("access-token")).validators.map((v) => v.expectedApy), even);
 });
