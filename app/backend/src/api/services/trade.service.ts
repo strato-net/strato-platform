@@ -282,6 +282,7 @@ const pairCandidateToTrade = (
       isDisabled: row.isDisabled,
     },
     v2: row.isStable ? undefined : { reserveIn, reserveOut, feeBps: BigInt(row.feeBps) },
+    ...(row.coins ? { coins: row.coins } : {}),
   };
 };
 
@@ -636,20 +637,18 @@ const quoteLeg = async (
 };
 
 /**
- * Exact quote for a route, hop by hop with each pool's own math. A hop can only
- * trade what its neighbour produces, so hops are quoted in sequence: exact input
- * runs forwards (each hop's output feeds the next), exact output backwards (each
- * hop must deliver the next hop's input). Any hop failing, or filling partially,
+ * Quotes a route's hops in sequence, each with its pool's own math, returned in hop
+ * order. A hop can only trade what its neighbour produces: exact input runs
+ * forwards (each hop's output feeds the next), exact output backwards (each hop
+ * must deliver the next hop's input). Any hop failing, or filling partially,
  * fails the route — the router executes all hops or none.
  */
-const quoteRoute = async (
+const quoteHops = async (
   accessToken: string,
-  candidate: TradeCandidate,
+  legs: TradeCandidate[],
   amount: bigint,
   exactOut: boolean
-): Promise<TradeQuote> => {
-  const { pool } = candidate;
-  const legs = candidate.legs!;
+): Promise<TradeQuote[]> => {
   const hopQuotes: TradeQuote[] = [];
   let hopAmount = amount;
   for (const leg of exactOut ? [...legs].reverse() : legs) {
@@ -667,7 +666,27 @@ const quoteRoute = async (
     hopQuotes.push(quote);
     hopAmount = BigInt(exactOut ? quote.amountIn : quote.amountOut);
   }
-  if (exactOut) hopQuotes.reverse();
+  return exactOut ? hopQuotes.reverse() : hopQuotes;
+};
+
+/**
+ * Exact quote for a route. Exact output is quoted backwards for the input it needs,
+ * then re-run forwards from that input, because that is how the router executes:
+ * every hop as exact input of the previous hop's whole output, reverting unless the
+ * pool takes all of it. Exact-output rounding can hand a later hop more than the
+ * backward pass asked of it, which a pool at its liquidity limit cannot fill — the
+ * forward pass catches that, and its amounts are the ones reported.
+ */
+const quoteRoute = async (
+  accessToken: string,
+  candidate: TradeCandidate,
+  amount: bigint,
+  exactOut: boolean
+): Promise<TradeQuote> => {
+  const { pool } = candidate;
+  const legs = candidate.legs!;
+  let hopQuotes = await quoteHops(accessToken, legs, amount, exactOut);
+  if (exactOut) hopQuotes = await quoteHops(accessToken, legs, BigInt(hopQuotes[0].amountIn), false);
 
   const amountIn = BigInt(hopQuotes[0].amountIn);
   const amountOut = BigInt(hopQuotes[hopQuotes.length - 1].amountOut);

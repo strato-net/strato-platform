@@ -632,6 +632,9 @@ export interface PairPoolCandidate {
   tokenBBalance: string;
   aToBRatio: string;
   bToARatio: string;
+  /** every coin (lowercase) when the row is a multi-token stable pool's Pool-table
+   *  entry (tokenA/tokenB are its first two coins) */
+  coins?: string[];
 }
 
 export interface MultiTokenPoolCandidate extends MultiTokenStablePool {
@@ -690,7 +693,7 @@ export const getPairPoolCandidates = async (
 
   const factoryFeeBps = Number((factoryResult.data as { swapFeeRate: number }[])[0]?.swapFeeRate ?? 30);
 
-  type RawRow = Omit<PairPoolCandidate, "feeBps"> & { swapFeeRate: number };
+  type RawRow = Omit<PairPoolCandidate, "feeBps" | "coins"> & { swapFeeRate: number };
   const rows = (pairResult.data as RawRow[]).filter(
     (row) =>
       !config.hiddenSwapPools.has(row.address) &&
@@ -722,9 +725,16 @@ export const getPairPoolCandidates = async (
     ? await fetchStablePoolFees(accessToken, stableAddresses)
     : new Map<string, number>();
 
+  // a multi-token stable pool also has a Pool-table row (its first two coins), which
+  // wins over its multi-token entry above; it keeps the full coin list
+  const multiCoins = new Map(
+    multiPools.map((pool) => [pool.address, pool.coins.map((c) => c.tokenAddress.toLowerCase())])
+  );
+
   return {
     pools: rows.map((row) => ({
       ...row,
+      ...(multiCoins.has(row.address) ? { coins: multiCoins.get(row.address) } : {}),
       feeBps: row.isStable
         ? stableFeeMap.get(row.address) ?? factoryFeeBps
         : row.swapFeeRate || factoryFeeBps,

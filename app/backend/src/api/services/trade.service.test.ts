@@ -7,6 +7,7 @@ import * as oracleService from "./oracle.service";
 import * as swappingHelper from "../helpers/swapping.helper";
 import * as txBuilder from "../../utils/txBuilder";
 import * as txHelper from "../../utils/txHelper";
+import { cirrus } from "../../utils/appApiHelper";
 import { getV2QuoteExactIn, getV2QuoteExactOut } from "../helpers/poolV2Math.helper";
 import {
   buildRouteSteps,
@@ -113,6 +114,12 @@ const mockV2Pools = (
         .map((address, index) => [address, index])
     )
   );
+  mockTokenData(t);
+  return pairQueries;
+};
+
+/** no V3 pools; token metadata from SYMBOLS; every oracle price 1 */
+const mockTokenData = (t: any) => {
   t.mock.method(poolV3Service, "getPoolsByPair", async () => []);
   t.mock.method(swappingHelper, "fetchTokenMetadata", async (_token: string, addresses: string[]) =>
     new Map(addresses.map((address) => [address, { ...pairToken(address), _totalSupply: "0", balances: [], images: [] }]))
@@ -121,7 +128,6 @@ const mockV2Pools = (
     const addresses = params.key.replace(/^in\.\(|\)$/g, "").split(",");
     return new Map(addresses.map((address) => [address, WAD.toString()]));
   });
-  return pairQueries;
 };
 
 const inHub: V2Pool = { address: IN_HUB_POOL, tokenA: IN, tokenB: HUB, reserveA: 1000n * WAD, reserveB: 2000n * WAD };
@@ -174,7 +180,7 @@ test("a route pool takes its sides from the first and last hop, its TVL from the
   assert.deepEqual(pool.route!.map((leg) => leg.poolLabel), ["V2", "V2"]);
 });
 
-test("exact output quotes the hops backwards: the first hop must deliver the second hop's input", async (t) => {
+test("exact output quotes the hops backwards for the input, then forwards from it as the router runs them", async (t) => {
   withConfig(t, { tokenRouter: ROUTER });
   mockV2Pools(t, [inHub, hubOut]);
   const amount = 5n * WAD;
@@ -183,12 +189,59 @@ test("exact output quotes the hops backwards: the first hop must deliver the sec
 
   const second = getV2QuoteExactOut(amount, hubOut.reserveB, hubOut.reserveA, 30n);
   const first = getV2QuoteExactOut(second.amountIn, inHub.reserveA, inHub.reserveB, 30n);
+  // then re-run forwards from that input, as the router executes it
+  const forwardFirst = getV2QuoteExactIn(first.amountIn, inHub.reserveA, inHub.reserveB, 30n);
+  const forwardSecond = getV2QuoteExactIn(forwardFirst.amountOut, hubOut.reserveB, hubOut.reserveA, 30n);
   const [quote] = response.quotes;
   assert.equal(quote.exactOut, true);
   assert.equal(quote.amountIn, first.amountIn.toString());
-  assert.equal(quote.amountOut, amount.toString());
-  assert.equal(quote.route![0].amountOut, second.amountIn.toString());
+  assert.equal(quote.amountOut, forwardSecond.amountOut.toString());
+  assert.ok(forwardSecond.amountOut >= amount);
+  assert.equal(quote.route![0].amountOut, forwardFirst.amountOut.toString());
+  assert.ok(forwardFirst.amountOut >= second.amountIn);
   assert.equal(response.bestPoolAddress, ROUTE_ID);
+});
+
+test("an exact-output route whose forward run partially fills a hop is an error quote, never best", async (t) => {
+  withConfig(t, { tokenRouter: ROUTER });
+  mockV2Pools(t, [inHub]);
+  const V3_POOL = "f".repeat(40);
+  const hubNeeded = 25n * WAD; // all the V3 pool can take for the requested output
+  t.mock.method(poolV3Service, "getPoolsByPair", async (_token: string, a: string, b: string) =>
+    new Set([a, b]).has(HUB) && new Set([a, b]).has(OUT)
+      ? [{
+          address: V3_POOL,
+          fee: 3000,
+          token0: { address: HUB, symbol: "USDST", name: "USDST", decimals: 18 },
+          token1: { address: OUT, symbol: "TKOUT", name: "TKOUT", decimals: 18 },
+          token0Balance: (1000n * WAD).toString(),
+          token1Balance: (100n * WAD).toString(),
+          priceWad: (WAD / 10n).toString(),
+          oraclePriceWad: "0",
+          totalLiquidityUSD: 1100,
+          isPaused: false,
+          isDisabled: false,
+        }]
+      : []
+  );
+  const v3Quotes = t.mock.method(poolV3Service, "getQuote", async (_token: string, _pool: string, _zeroForOne: boolean, specified: bigint) => ({
+    amountIn: (specified < 0n ? hubNeeded : specified).toString(),
+    amountOut: (specified < 0n ? -specified : 2n * WAD).toString(),
+    feeAmount: "0",
+    fee: 3000,
+    priceImpact: 1,
+    // the pool is at its limit: it fills the backward request exactly, and any
+    // exact input of at least that much stops short
+    partialFill: specified > 0n && specified >= hubNeeded,
+  }));
+
+  const response = await getTradeQuotes("token", IN, OUT, 2n * WAD, "EXACT_OUTPUT");
+
+  const route = response.quotes.find((q) => q.poolType === "route")!;
+  assert.equal(route.error, "Pool has insufficient liquidity for this trade");
+  assert.equal(response.bestPoolAddress, null);
+  // backward (exact output) then forward (exact input of the first hop's rounded-up output)
+  assert.deepEqual(v3Quotes.mock.calls.map((call) => call.arguments[3] > 0n), [false, true]);
 });
 
 test("a route is best only when it beats the direct pool", async (t) => {
@@ -255,6 +308,65 @@ test("two hubs that both pools hold give one route, through the first hub, which
     [IN, HUB, HUB2, OUT]
       .filter((token) => (address === MULTI_P ? token !== OUT : token !== IN))
       .map((tokenAddress, coinIndex) => ({ coinIndex, tokenAddress }))
+  );
+  const steps = await buildRouteSteps("token", pools[0].address, IN, OUT);
+  assert.deepEqual(steps.map((step) => [step.tokenIn, step.tokenOut]), [[IN, HUB], [HUB, OUT]]);
+});
+
+test("a multi-token pool's Pool-table row keeps all its coins, so two hubs still give one route", async (t) => {
+  withConfig(t, { tokenRouter: ROUTER, tradeRouteHubs: [HUB, HUB2] });
+  const balance = 1000n * WAD;
+  // P = [IN, HUB2, HUB] and Q = [HUB2, OUT, HUB]: each also has a Pool-table row for
+  // its first two coins (IN/HUB2 and HUB2/OUT), multi-token entries for the rest
+  const stables = [
+    { address: MULTI_P, coins: [IN, HUB2, HUB] },
+    { address: MULTI_Q, coins: [HUB2, OUT, HUB] },
+  ];
+  // the real getPairPoolCandidates, over stubbed Cirrus rows
+  mockTokenData(t);
+  t.mock.method(swappingHelper, "fetchFactoryPools", async () => new Map(stables.map((p, i) => [p.address, i])));
+  t.mock.method(swappingHelper, "fetchStablePoolFees", async () => new Map());
+  t.mock.method(swappingHelper, "fetchMultiTokenStablePools", async () =>
+    stables.map((p) => ({
+      address: p.address,
+      lpToken: "",
+      fee: "0",
+      coins: p.coins.map((tokenAddress, coinIndex) => ({ coinIndex, tokenAddress })),
+      tokenBalances: new Map(p.coins.map((coin) => [coin, balance.toString()])),
+      isPaused: false,
+      isDisabled: false,
+    }))
+  );
+  t.mock.method(cirrus, "get", async (_token: string, path: string, options: { params: Record<string, string> }) => {
+    if (path === "/BlockApps-PoolFactory") return { data: [{ swapFeeRate: 30 }] };
+    assert.equal(path, "/BlockApps-Pool");
+    const pair = options.params.tokenA.replace(/^in\.\(|\)$/g, "").split(",");
+    return {
+      data: stables
+        .filter((p) => pair.includes(p.coins[0]) && pair.includes(p.coins[1]))
+        .map((p) => ({
+          address: p.address,
+          tokenA: pairToken(p.coins[0]),
+          tokenB: pairToken(p.coins[1]),
+          tokenABalance: balance.toString(),
+          tokenBBalance: balance.toString(),
+          swapFeeRate: 0,
+          aToBRatio: "1",
+          bToARatio: "1",
+          isStable: true,
+          isPaused: false,
+          isDisabled: false,
+        })),
+    };
+  });
+
+  const pools = await getTradePools("token", IN, OUT);
+
+  assert.deepEqual(pools.map((pool) => pool.address), [`route:${MULTI_P}:${MULTI_Q}`]);
+  assert.deepEqual(pools[0].route!.map((leg) => [leg.tokenIn.address, leg.tokenOut.address]), [[IN, HUB], [HUB, OUT]]);
+
+  t.mock.method(swappingHelper, "fetchPoolCoins", async (_token: string, address: string) =>
+    stables.find((p) => p.address === address)!.coins.map((tokenAddress, coinIndex) => ({ coinIndex, tokenAddress }))
   );
   const steps = await buildRouteSteps("token", pools[0].address, IN, OUT);
   assert.deepEqual(steps.map((step) => [step.tokenIn, step.tokenOut]), [[IN, HUB], [HUB, OUT]]);
