@@ -545,6 +545,31 @@ export const fetchPoolTokenAddresses = async (accessToken: string, poolAddress: 
   return poolData[0];
 };
 
+const FACTORY_POOLS_PAGE_SIZE = 500;
+
+/**
+ * Index of a pool in the canonical PoolFactory's allPools record, or null when the
+ * factory did not record it. Read page by page so a long record is never cut short.
+ */
+export const fetchFactoryPoolIndex = async (accessToken: string, poolAddress: string): Promise<number | null> => {
+  const target = normalizeAddress(poolAddress);
+  for (let offset = 0; ; offset += FACTORY_POOLS_PAGE_SIZE) {
+    const { data } = await cirrus.get(accessToken, `/${PoolFactory}-allPools`, {
+      params: {
+        address: "eq." + constants.poolFactory,
+        select: "key,value",
+        order: "key.asc",
+        limit: String(FACTORY_POOLS_PAGE_SIZE),
+        offset: String(offset),
+      }
+    });
+    const rows: { key: string | number; value?: string }[] = Array.isArray(data) ? data : [];
+    const match = rows.find((row) => normalizeAddress(row.value) === target);
+    if (match) return Number(match.key);
+    if (rows.length < FACTORY_POOLS_PAGE_SIZE) return null;
+  }
+};
+
 /**
  * Fetches pool balances and LP token supply for removeLiquidity operations
  */

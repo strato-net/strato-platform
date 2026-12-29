@@ -5,18 +5,27 @@
  * them, normalizes everything into the TradePool/TradeQuote shapes, fans out
  * exact quotes, and dispatches execution — but owns no pool-type-specific
  * queries or math itself (those live in the domain services and the
- * poolV2Math/stablePoolMath/poolV3Math helpers).
+ * poolV2Math/stablePoolMath/poolV3Math helpers). With a TokenRouter configured
+ * it also composes two-hop routes through a hub token (token -> hub -> token)
+ * out of the same direct pools, quoted hop by hop and executed in one call.
  */
 import { getV2QuoteExactIn, getV2QuoteExactOut } from "../helpers/poolV2Math.helper";
 import {
   fetchTokenMetadata,
   fetchPoolTokenAddresses,
   fetchPoolCoins,
+  fetchFactoryPoolIndex,
+  resolveCoinIndex,
   buildSwapToken,
+  buildTokenApprovalTx,
   getTokenBalance,
 } from "../helpers/swapping.helper";
 import { getOraclePrices } from "./oracle.service";
 import * as config from "../../config/config";
+import { ROUTE_ACTION, TRADE_ROUTE_ID_PATTERN, TRADE_ROUTE_ID_PREFIX } from "../../config/swapConstants";
+import { buildFunctionTx } from "../../utils/txBuilder";
+import { executeTransaction } from "../../utils/txHelper";
+import { RouteStepData } from "../../types/types";
 import {
   swap as executeV2Swap,
   exchangeMultiToken,
@@ -34,6 +43,7 @@ import {
   swap as executeV3Swap,
   getFundedPoolTokenBalances as getV3FundedTokenBalances,
   getPoolTokenPairs as getV3PoolTokenPairs,
+  getRouteSwapStep as getV3RouteSwapStep,
 } from "./poolV3.service";
 import {
   RawToken,
@@ -41,6 +51,7 @@ import {
   TradePoolSide,
   TradeQuote,
   TradeQuoteResponse,
+  TradeRouteLeg,
   TradeSwapParams,
   TransactionResponse,
   SwapHistoryResponse,
@@ -146,7 +157,48 @@ export const getTradePairableTokens = async (
 
   const tokenMap = new Map(tokens.map((t) => [t.address, t]));
   await mergeTokenBalances(accessToken, tokenMap, v3Balances, userAddress);
+  if (config.tokenRouter) {
+    await mergeRoutePairables(accessToken, tokenMap, normalizeAddress(tokenAddress), userAddress);
+  }
   return [...tokenMap.values()];
+};
+
+/** Route hubs a pair can go through: configured, deduplicated, neither of the traded tokens */
+const routeHubsFor = (...tokens: string[]): string[] =>
+  [...new Set(config.tradeRouteHubs)].filter((hub) => !tokens.includes(hub));
+
+/**
+ * Tokens reachable through a route hub the token trades with directly (multi-hop
+ * via the TokenRouter): each such hub's own pairables join the list. Direct
+ * entries win; the token itself is never listed.
+ */
+const mergeRoutePairables = async (
+  accessToken: string,
+  tokenMap: Map<string, SwapToken>,
+  tokenAddress: string,
+  userAddress: string
+): Promise<void> => {
+  const hubs = routeHubsFor(tokenAddress).filter((hub) => tokenMap.has(hub));
+  const reachable = await Promise.all(
+    hubs.map(async (hub) => {
+      try {
+        const [hubTokens, hubV3Balances] = await Promise.all([
+          getSwapableTokenPairs(accessToken, hub, userAddress),
+          getV3FundedTokenBalances(accessToken, hub),
+        ]);
+        const hubMap = new Map(hubTokens.map((t) => [t.address, t]));
+        await mergeTokenBalances(accessToken, hubMap, hubV3Balances, userAddress);
+        return [...hubMap.values()];
+      } catch (err) {
+        // a failed hub lookup only loses its routed tokens, never the direct list
+        console.error(`Trade route pairables via ${hub} failed:`, err);
+        return [];
+      }
+    })
+  );
+  for (const token of reachable.flat()) {
+    if (token.address !== tokenAddress && !tokenMap.has(token.address)) tokenMap.set(token.address, token);
+  }
 };
 
 // ============================================================================
@@ -159,6 +211,8 @@ interface TradeCandidate {
   v2?: { reserveIn: bigint; reserveOut: bigint; feeBps: bigint };
   /** v3 orientation for the requested pair */
   v3ZeroForOne?: boolean;
+  /** route hops in order, each a direct candidate (poolType "route" only) */
+  legs?: TradeCandidate[];
 }
 
 const toWadRate = (decimalString: string | undefined): bigint => {
@@ -230,10 +284,10 @@ const pairCandidateToTrade = (
 };
 
 /**
- * All pools that can trade tokenIn -> tokenOut, across the three pool types,
- * normalized and oriented to the requested direction.
+ * All pools that can trade tokenIn -> tokenOut directly, across the three pool
+ * types, normalized and oriented to the requested direction.
  */
-export const findCandidatePools = async (
+const findDirectCandidates = async (
   accessToken: string,
   tokenIn: string,
   tokenOut: string
@@ -334,6 +388,107 @@ export const findCandidatePools = async (
   return candidates;
 };
 
+const isActive = ({ pool }: TradeCandidate): boolean => !pool.isPaused && !pool.isDisabled;
+
+/** the route id for a sequence of hop pools: "route:<pool1>:<pool2>" */
+const routeId = (poolAddresses: string[]): string =>
+  TRADE_ROUTE_ID_PREFIX + poolAddresses.map(normalizeAddress).join(":");
+
+const toRouteLeg = ({ pool }: TradeCandidate): TradeRouteLeg => ({
+  poolAddress: pool.address,
+  poolType: pool.poolType as TradeRouteLeg["poolType"],
+  poolLabel: pool.poolLabel,
+  tokenIn: pool.tokenIn,
+  tokenOut: pool.tokenOut,
+  feeBps: pool.feeBps,
+});
+
+/** product of 1e18 rates; 0 when any rate is missing */
+const multiplyRates = (rates: (string | undefined)[]): bigint =>
+  rates.reduce((product, rate) => (product * BigInt(rate || "0")) / WAD, WAD);
+
+/**
+ * A route candidate over direct candidates that chain (each hop's tokenOut is the
+ * next hop's tokenIn). Its sides are the first hop's input and the last hop's
+ * output (so the To-side liquidity cap applies to the hop that delivers), its fee
+ * sums the hops, its rates multiply them, and its TVL is the shallowest hop's.
+ */
+const routeCandidate = (legs: TradeCandidate[]): TradeCandidate => {
+  const pools = legs.map((leg) => leg.pool);
+  const oracleRateWad = multiplyRates(pools.map((pool) => pool.oracleRateWad));
+  return {
+    pool: {
+      address: routeId(pools.map((pool) => pool.address)),
+      poolType: "route",
+      poolLabel: `Via ${pools.slice(1).map((pool) => pool.tokenIn.symbol).join(", ")}`,
+      feeBps: pools.reduce((sum, pool) => sum + pool.feeBps, 0),
+      tokenIn: pools[0].tokenIn,
+      tokenOut: pools[pools.length - 1].tokenOut,
+      spotRateWad: multiplyRates(pools.map((pool) => pool.spotRateWad)).toString(),
+      oracleRateWad: oracleRateWad > 0n ? oracleRateWad.toString() : undefined,
+      totalLiquidityUSD: Math.min(...pools.map((pool) => pool.totalLiquidityUSD)),
+      isPaused: pools.some((pool) => pool.isPaused),
+      isDisabled: pools.some((pool) => pool.isDisabled),
+      route: legs.map(toRouteLeg),
+    },
+    legs,
+  };
+};
+
+/**
+ * Two-hop routes tokenIn -> hub -> tokenOut, one per configured hub: each hop
+ * uses its deepest active direct pool (the exact quote comes later, hop by hop).
+ * A hub missing an active pool on either side yields no route.
+ */
+const findRouteCandidates = async (accessToken: string, a: string, b: string): Promise<TradeCandidate[]> => {
+  const deepestActive = (candidates: TradeCandidate[]): TradeCandidate | undefined =>
+    candidates
+      .filter(isActive)
+      .reduce<TradeCandidate | undefined>(
+        (deepest, c) => (!deepest || c.pool.totalLiquidityUSD > deepest.pool.totalLiquidityUSD ? c : deepest),
+        undefined
+      );
+
+  const routes = await Promise.all(
+    routeHubsFor(a, b).map(async (hub) => {
+      try {
+        const [firstHops, secondHops] = await Promise.all([
+          findDirectCandidates(accessToken, a, hub),
+          findDirectCandidates(accessToken, hub, b),
+        ]);
+        const first = deepestActive(firstHops);
+        const second = deepestActive(secondHops);
+        return first && second ? routeCandidate([first, second]) : null;
+      } catch (err) {
+        // a failed hub lookup only loses its route, never the direct pools
+        console.error(`Trade route discovery via ${hub} failed:`, err);
+        return null;
+      }
+    })
+  );
+  return routes.filter((route): route is TradeCandidate => route !== null);
+};
+
+/**
+ * Every candidate for tokenIn -> tokenOut: the direct pools of all three types,
+ * plus two-hop routes through the configured hubs when a TokenRouter is set.
+ */
+export const findCandidatePools = async (
+  accessToken: string,
+  tokenIn: string,
+  tokenOut: string
+): Promise<TradeCandidate[]> => {
+  const a = normalizeAddress(tokenIn);
+  const b = normalizeAddress(tokenOut);
+  if (a === b) throw new Error("Cannot trade a token with itself");
+
+  const [direct, routes] = await Promise.all([
+    findDirectCandidates(accessToken, a, b),
+    config.tokenRouter ? findRouteCandidates(accessToken, a, b) : [],
+  ]);
+  return [...direct, ...routes];
+};
+
 export const getTradePools = async (
   accessToken: string,
   tokenIn: string,
@@ -361,6 +516,7 @@ const errorQuote = (candidate: TradeCandidate, exactOut: boolean, message: strin
   priceImpact: 0,
   poolTvlUsd: candidate.pool.totalLiquidityUSD,
   error: message,
+  ...(candidate.pool.route ? { route: candidate.pool.route } : {}),
 });
 
 const priceImpactPercent = (execWad: bigint, spotWad: bigint): number => {
@@ -370,7 +526,8 @@ const priceImpactPercent = (execWad: bigint, spotWad: bigint): number => {
   return Math.abs((exec - spot) / spot) * 100;
 };
 
-const quoteCandidate = async (
+/** exact quote on one direct pool, with that pool type's own math */
+const quoteLeg = async (
   accessToken: string,
   candidate: TradeCandidate,
   tokenIn: string,
@@ -448,6 +605,78 @@ const quoteCandidate = async (
   };
 };
 
+/**
+ * Exact quote for a route, hop by hop with each pool's own math. A hop can only
+ * trade what its neighbour produces, so hops are quoted in sequence: exact input
+ * runs forwards (each hop's output feeds the next), exact output backwards (each
+ * hop must deliver the next hop's input). Any hop failing, or filling partially,
+ * fails the route — the router executes all hops or none.
+ */
+const quoteRoute = async (
+  accessToken: string,
+  candidate: TradeCandidate,
+  amount: bigint,
+  exactOut: boolean
+): Promise<TradeQuote> => {
+  const { pool } = candidate;
+  const legs = candidate.legs!;
+  const hopQuotes: TradeQuote[] = [];
+  let hopAmount = amount;
+  for (const leg of exactOut ? [...legs].reverse() : legs) {
+    const quote = await quoteLeg(
+      accessToken,
+      leg,
+      leg.pool.tokenIn.address,
+      leg.pool.tokenOut.address,
+      hopAmount,
+      exactOut
+    );
+    if (quote.partialFill || BigInt(quote.amountIn) <= 0n || BigInt(quote.amountOut) <= 0n) {
+      throw new Error("Pool has insufficient liquidity for this trade");
+    }
+    hopQuotes.push(quote);
+    hopAmount = BigInt(exactOut ? quote.amountIn : quote.amountOut);
+  }
+  if (exactOut) hopQuotes.reverse();
+
+  const amountIn = BigInt(hopQuotes[0].amountIn);
+  const amountOut = BigInt(hopQuotes[hopQuotes.length - 1].amountOut);
+  const spotWad = multiplyRates(hopQuotes.map((quote, i) => quote.spotRateWad ?? legs[i].pool.spotRateWad));
+  return {
+    poolAddress: pool.address,
+    poolType: pool.poolType,
+    poolLabel: pool.poolLabel,
+    tokenIn: pool.tokenIn.address,
+    tokenOut: pool.tokenOut.address,
+    exactOut,
+    amountIn: amountIn.toString(),
+    amountOut: amountOut.toString(),
+    feeAmount: "0",
+    feeBps: hopQuotes.reduce((sum, quote) => sum + quote.feeBps, 0),
+    priceImpact: priceImpactPercent((amountOut * WAD) / amountIn, spotWad),
+    spotRateWad: spotWad.toString(),
+    poolTvlUsd: pool.totalLiquidityUSD,
+    route: legs.map((leg, i) => ({
+      ...toRouteLeg(leg),
+      feeBps: hopQuotes[i].feeBps,
+      amountIn: hopQuotes[i].amountIn,
+      amountOut: hopQuotes[i].amountOut,
+    })),
+  };
+};
+
+const quoteCandidate = (
+  accessToken: string,
+  candidate: TradeCandidate,
+  tokenIn: string,
+  tokenOut: string,
+  amount: bigint,
+  exactOut: boolean
+): Promise<TradeQuote> =>
+  candidate.legs
+    ? quoteRoute(accessToken, candidate, amount, exactOut)
+    : quoteLeg(accessToken, candidate, tokenIn, tokenOut, amount, exactOut);
+
 export const getTradeQuotes = async (
   accessToken: string,
   tokenIn: string,
@@ -514,18 +743,165 @@ export const getTradeQuotes = async (
 // EXECUTION
 // ============================================================================
 
+/** A route hop's pool, identified the way executeTradeSwap identifies a pool */
+type RouteLegPool =
+  | { address: string; kind: "stable"; tokens: string[]; coins: { coinIndex: number; tokenAddress: string }[] }
+  | { address: string; kind: "v3" | "v2"; tokens: string[] };
+
+const fetchRouteLegPool = async (accessToken: string, address: string): Promise<RouteLegPool> => {
+  const coins = await fetchPoolCoins(accessToken, address);
+  if (coins.length > 0) {
+    return { address, kind: "stable", tokens: coins.map((c) => normalizeAddress(c.tokenAddress)), coins };
+  }
+  const v3Pair = (await getV3PoolTokenPairs(accessToken, [address])).get(address);
+  if (v3Pair) return { address, kind: "v3", tokens: [v3Pair.token0, v3Pair.token1].map(normalizeAddress) };
+  const pool = await fetchPoolTokenAddresses(accessToken, address);
+  if (pool) return { address, kind: "v2", tokens: [pool.tokenA, pool.tokenB].map(normalizeAddress) };
+  throw new Error(`Pool not found: ${address}`);
+};
+
+const requireFactoryPoolIndex = async (accessToken: string, address: string): Promise<string> => {
+  const index = await fetchFactoryPoolIndex(accessToken, address);
+  if (index === null) throw new Error(`Pool ${address} is not registered with the pool factory`);
+  return index.toString();
+};
+
+/**
+ * The router step for one hop, derived entirely from on-chain pool state: action,
+ * direction (V2 isAToB / V3 zeroForOne), stable coin indices, the V3 default price
+ * limit and the factory registration index. Every hop's own floor is 1 (the
+ * router requires a non-zero one); the trade's protection is the route's final
+ * minimum, which reverts every hop when missed.
+ */
+const buildRouteStep = async (
+  accessToken: string,
+  leg: RouteLegPool,
+  tokenIn: string,
+  tokenOut: string
+): Promise<RouteStepData> => {
+  const base = { target: leg.address, tokenIn, tokenOut, minAmountOut: "1" };
+
+  if (leg.kind === "stable") {
+    return {
+      ...base,
+      action: ROUTE_ACTION.SWAP_STABLE,
+      parameter1: resolveCoinIndex(leg.coins, tokenIn).toString(),
+      parameter2: resolveCoinIndex(leg.coins, tokenOut).toString(),
+      direction: false,
+      factoryPoolIndex: await requireFactoryPoolIndex(accessToken, leg.address),
+    };
+  }
+
+  if (leg.kind === "v3") {
+    const step = await getV3RouteSwapStep(accessToken, leg.address, tokenIn, tokenOut);
+    if (!step) throw new Error(`Pool ${leg.address} is not registered with the V3 pool factory`);
+    return {
+      ...base,
+      action: ROUTE_ACTION.SWAP_V3,
+      parameter1: step.sqrtPriceLimitX96,
+      parameter2: "0",
+      direction: step.zeroForOne,
+      factoryPoolIndex: "0",
+    };
+  }
+
+  return {
+    ...base,
+    action: ROUTE_ACTION.SWAP_V2,
+    parameter1: "0",
+    parameter2: "0",
+    direction: leg.tokens[0] === tokenIn,
+    factoryPoolIndex: await requireFactoryPoolIndex(accessToken, leg.address),
+  };
+};
+
+/** the hop pools of a route id, bare lowercase, in order */
+export const parseRouteId = (id: string): string[] => {
+  const trimmed = id.trim();
+  if (!TRADE_ROUTE_ID_PATTERN.test(trimmed)) throw new Error(`Invalid route: ${id}`);
+  return trimmed.slice(TRADE_ROUTE_ID_PREFIX.length).split(":").map(normalizeAddress);
+};
+
+/**
+ * Router steps for a route id: the client names only the pools, everything else
+ * is resolved here — the hub (a configured hub both pools hold), each hop's
+ * orientation and parameters. Hidden pools and pools that do not chain
+ * tokenIn -> hub -> tokenOut are refused.
+ */
+export const buildRouteSteps = async (
+  accessToken: string,
+  id: string,
+  tokenIn: string,
+  tokenOut: string
+): Promise<RouteStepData[]> => {
+  const poolAddresses = parseRouteId(id);
+  if (poolAddresses.some((address) => config.hiddenSwapPools.has(address))) {
+    throw new Error("Pool is not available for trading");
+  }
+  const [first, second] = await Promise.all(poolAddresses.map((address) => fetchRouteLegPool(accessToken, address)));
+  const hub = routeHubsFor(tokenIn, tokenOut).find(
+    (h) =>
+      first.tokens.includes(tokenIn) && first.tokens.includes(h) &&
+      second.tokens.includes(h) && second.tokens.includes(tokenOut)
+  );
+  if (!hub) throw new Error("Route does not connect the traded tokens through a trade hub");
+  return Promise.all([
+    buildRouteStep(accessToken, first, tokenIn, hub),
+    buildRouteStep(accessToken, second, hub, tokenOut),
+  ]);
+};
+
+/**
+ * A routed trade: approve the router for the input, then one
+ * TokenRouter.executeRouteWithActions call that runs every hop and pays the
+ * output to the user, reverting unless it reaches minAmountOut.
+ */
+const executeRouteSwap = async (
+  accessToken: string,
+  params: TradeSwapParams,
+  userAddress: string
+): Promise<TransactionResponse> => {
+  if (!config.tokenRouter) throw new Error("Multi-hop trading is not available");
+  const tokenIn = normalizeAddress(params.tokenIn);
+  const tokenOut = normalizeAddress(params.tokenOut);
+  if (tokenIn === tokenOut) throw new Error("Cannot trade a token with itself");
+
+  const steps = await buildRouteSteps(accessToken, params.poolAddress, tokenIn, tokenOut);
+  const tx = await buildFunctionTx([
+    buildTokenApprovalTx(tokenIn, config.tokenRouter, params.amountIn),
+    {
+      contractName: "TokenRouter",
+      contractAddress: config.tokenRouter,
+      method: "executeRouteWithActions",
+      args: {
+        tokenIn,
+        expectedTokenOut: tokenOut,
+        amountIn: params.amountIn,
+        recipient: userAddress,
+        steps,
+        deadline: Math.floor(Date.now() / 1000) + TRADE_DEADLINE_SECONDS,
+        minFinalOut: params.minAmountOut,
+      },
+    },
+  ], userAddress, accessToken);
+  return executeTransaction(accessToken, tx);
+};
+
 /**
  * One execute entrypoint for all pool types: identifies which contract the
  * pool address belongs to (via the domain services) and dispatches to the
  * matching swap call. StablePool is checked before Pool because 2-coin stable
  * pools exist in both tables — they execute via exchange(i,j,...), the same
- * path their quote simulated.
+ * path their quote simulated. A route id executes through the TokenRouter.
  */
 export const executeTradeSwap = async (
   accessToken: string,
   params: TradeSwapParams,
   userAddress: string
 ): Promise<TransactionResponse> => {
+  if (params.poolAddress.trim().toLowerCase().startsWith(TRADE_ROUTE_ID_PREFIX)) {
+    return executeRouteSwap(accessToken, params, userAddress);
+  }
   const poolAddress = normalizeAddress(params.poolAddress);
   // hidden pools are never listed or quoted; refuse execution too so a stale
   // client (cached quote from before the pool was hidden) cannot trade on them

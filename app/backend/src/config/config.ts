@@ -78,6 +78,14 @@ export const hiddenSwapPools: Set<string> = new Set([
   "6df32c9b8012794dc7d02bca289d918bb4633165", // Helium testnet (fee 3000)
 ]);
 
+// Hub tokens multi-hop trades route through (TokenRouter, token -> hub -> token).
+// TRADE_ROUTE_HUBS is a comma-separated list of bare addresses; the default is USDST
+// (constants.USDST — not imported, constants imports this module).
+export const tradeRouteHubs: string[] = (process.env.TRADE_ROUTE_HUBS || "937efa7e3a77e20bbdbd7c0d32b6514f368c1010")
+  .split(",")
+  .map((address) => address.trim().replace(/^0x/i, "").toLowerCase())
+  .filter((address) => /^[0-9a-f]{40}$/.test(address));
+
 // Yield-bearing tokens. APY computed from on-chain exchange rate history mapping.
 export const yieldBenchmarks = [
   { tokenSymbol: "wstETH", baseSymbol: "ETH", tokenAddress: "f2aa370405030a434ae07e7826178325c675e925" },
@@ -140,6 +148,10 @@ export const defaultPoolV3FactoryFor: Record<string, string> = {
   "33056204878082667": "5d630126d908b46bcf8d00bc15e591a459375809", // Upquark mainnet
   "7381244120123405172": "ddf7c27f27ac43b25043e100c2076e515526b9ae" // Forktest rehearsal
 };
+
+// TokenRouter (multi-hop trades). Populate per network once the router is deployed and
+// initialized (or set TOKEN_ROUTER); while empty, trades only use direct pools.
+export const defaultTokenRouterFor: Record<string, string> = {};
 
 // PositionManagerV3 (V3 position NFTs). Deployed once per network behind a Proxy; its
 // address is the owner key of every managed pool position, so it must never change.
@@ -264,6 +276,7 @@ export let escrow: string = '';
 export let vaultFactory: string = '';
 export let poolV3Factory: string = '';
 export let positionManagerV3: string = '';
+export let tokenRouter: string = '';
 export let nftFactory: string = '';
 export let metalForge: string = '';
 export let vault: string = '';
@@ -346,6 +359,10 @@ function setPositionManagerV3Config(networkId: string) {
         `defaultPositionManagerV3For is populated after deployment)`
     );
   }
+}
+
+function setTokenRouterConfig(networkId: string) {
+  tokenRouter = (process.env.TOKEN_ROUTER || defaultTokenRouterFor[networkId] || "").replace(/^0x/i, "").toLowerCase();
 }
 
 function setNftFactoryConfig(networkId: string) {
@@ -462,6 +479,7 @@ export async function initNetworkConfig() {
   setVaultFactoryConfig(networkId);
   setPoolV3FactoryConfig(networkId);
   setPositionManagerV3Config(networkId);
+  setTokenRouterConfig(networkId);
   setNftFactoryConfig(networkId);
   setStratoNativeBridgeConfig(networkId);
   setStratoTokenConfig(networkId);
@@ -497,7 +515,7 @@ export async function getInternalAddresses() {
   ];
 
   // Network-specific addresses (set by initNetworkConfig)
-  addresses.push(rewards || '', escrow, vaultFactory, positionManagerV3);
+  addresses.push(rewards || '', escrow, vaultFactory, positionManagerV3, tokenRouter);
   addresses.push(stratoStaking, validatorRegistry);
   addresses.push(
     saveUsdstVault,
