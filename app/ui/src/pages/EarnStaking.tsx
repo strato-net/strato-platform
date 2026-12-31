@@ -67,7 +67,12 @@ type StakingValidator = ValidatorLifecycle & {
   // it (only a seat from before the self-bond rule, until its grace ends).
   requiredStake?: string;
   requiredStakeCountsDelegations?: boolean;
+  // V2: realized over the trailing 7 days on the stake the validator had when each reward was
+  // earned, net of commission. V1: the reward schedule's rate.
   estimatedApy: string;
+  // V2: projected from current stake, proposer weight and emission ("0.00" outside the set).
+  // V1 and older backends: absent or equal to estimatedApy, and not shown.
+  expectedApy?: string;
   userStake: string;
   pendingRewards: string;
   pendingFees: string;
@@ -91,7 +96,7 @@ type StakingActionMode = "stake" | "claim" | "unstake" | "move";
 // endpoint remain intact so it can be re-enabled by flipping this flag.
 const SHOW_MOVE_BUTTON = false;
 
-type ValidatorSortKey = "blocks" | "uptime" | "totalStake" | "userStake" | "rewards" | "apy" | "commission";
+type ValidatorSortKey = "blocks" | "uptime" | "totalStake" | "userStake" | "rewards" | "apy" | "expectedApy" | "commission";
 type ProcessingAction =
   | "stake" | "claim" | "unstake" | "move" | "withdraw" | "operator-claim" | "commission" | "bond" | "self-unbond"
   | "claim-fees" | "operator-claim-fees" | "register" | "operator" | "activate" | "exit" | "cancel-exit" | "profile";
@@ -136,7 +141,9 @@ type StakingInfo = {
   periodFinish: string;
   rewardPeriodName: string;
   rewardPeriodDescription: string;
+  // The user's stake-weighted APYs once they hold stake, the network's until then.
   estimatedApy: string;
+  expectedApy?: string;
   minStake: string;
   // V2: the operator's own bond a new seat needs (StratoStaking selfBondMinimum, 10,000 until set).
   minSelfBond: string;
@@ -879,6 +886,11 @@ const EarnStaking = () => {
     [feeQuote, info?.stratoTokenAddress, info?.walletBalance]
   );
   const apyLabel = isV2 ? "APY (7d)" : "Est. APY";
+  // V2 shows a projection beside the realized 7-day figure; V1's schedule rate is already one.
+  const showExpectedApy = isV2;
+  const expectedApyLabel = "Expected APY";
+  const realizedApyTooltip = "Realized over the last 7 days on the stake each validator had when the rewards were earned, net of commission. Active platform rewards add to the displayed rate.";
+  const expectedApyTooltip = "Projected from this validator's current stake, the weight consensus currently gives it when choosing block proposers, the current emission rate and its commission. New stake counts toward that weight only after the stake delay and the validator's next sync, so it lowers this figure until then. An estimate: missed proposals, jailing and later stake moves are not accounted for. Active platform rewards add to the displayed rate.";
 
   const filteredValidators = useMemo(() => {
     const query = validatorSearch.trim().toLowerCase();
@@ -910,6 +922,7 @@ const EarnStaking = () => {
       case "userStake": return stakeWithSelfBond(validator);
       case "rewards": return BigInt(validator.pendingRewards || "0");
       case "apy": return parseFloat(validator.estimatedApy) || 0;
+      case "expectedApy": return parseFloat(validator.expectedApy || "") || 0;
       case "commission": return Number(validator.commissionBps || "0");
     }
   };
@@ -1369,9 +1382,16 @@ const EarnStaking = () => {
           <StatCard
             label="APY"
             tooltip={isV2
-              ? "The native rate annualizes the past 7 days of STRATO block rewards using current stake. Active platform rewards add to the displayed rate."
+              ? "Realized: the past 7 days of STRATO block rewards, annualized on the stake each validator had when they were earned, net of commission and weighted across your stake (the network's rate until you stake). Expected: projected from each validator's current stake and its weight in block-proposer selection; an estimate that does not account for missed proposals, jailing or later stake moves. Active platform rewards add to both."
               : "Estimated annual yield for delegating STRATO. Native APY comes from the staking reward schedule, net of validator commission. Rewards APY comes from platform reward emissions."}
-            value={apyWithBreakdown(info.estimatedApy)}
+            value={showExpectedApy ? (
+              <>
+                {apyWithBreakdown(info.estimatedApy)}
+                <span className="block text-xs font-normal text-muted-foreground">
+                  {expectedApyLabel} {combinedApy(info.expectedApy || "-")}
+                </span>
+              </>
+            ) : apyWithBreakdown(info.estimatedApy)}
             icon={TrendingUp}
           />
           <StatCard
@@ -1624,6 +1644,12 @@ const EarnStaking = () => {
                           <p className="text-xs text-muted-foreground">{apyLabel}</p>
                           <p className="font-semibold">{apyWithBreakdown(validator.estimatedApy)}</p>
                         </div>
+                        {showExpectedApy && (
+                          <div className="rounded-md bg-muted/30 px-3 py-2">
+                            <p className="text-xs text-muted-foreground">{expectedApyLabel}</p>
+                            <p className="font-semibold">{apyWithBreakdown(validator.expectedApy || "-")}</p>
+                          </div>
+                        )}
                         <div className="rounded-md bg-muted/30 px-3 py-2">
                           <p className="text-xs text-muted-foreground">Commission</p>
                           <p className="font-semibold">{formatPercentFromBps(validator.commissionBps)}</p>
@@ -1681,7 +1707,7 @@ const EarnStaking = () => {
               </div>
 
               <div className="hidden max-h-[34rem] overflow-auto rounded-lg border border-border md:block">
-                <table className="w-full min-w-[1180px]">
+                <table className={`w-full ${showExpectedApy ? "min-w-[1300px]" : "min-w-[1180px]"}`}>
                   <thead className="sticky top-0 z-10 bg-muted">
                     <tr className="border-b border-border">
                       <th className="px-4 py-3 text-left text-xs font-medium text-muted-foreground">Validator</th>
@@ -1703,10 +1729,13 @@ const EarnStaking = () => {
                       <SortHeader
                         label={apyLabel}
                         tooltip={isV2
-                          ? "The native rate annualizes this validator's past 7 days of STRATO block rewards using its current stake and commission. Active platform rewards add to the displayed rate."
+                          ? realizedApyTooltip
                           : "Estimated annual yield from this validator: Native APY after its commission, plus platform Rewards APY when active."}
                         {...sortHeaderProps("apy")}
                       />
+                      {showExpectedApy && (
+                        <SortHeader label={expectedApyLabel} tooltip={expectedApyTooltip} {...sortHeaderProps("expectedApy")} />
+                      )}
                       <SortHeader label="Commission" tooltip="The percentage of your staking rewards this validator keeps as a fee for operating the node." {...sortHeaderProps("commission")} />
                       <th className="px-4 py-3 text-right text-xs font-medium text-muted-foreground">Actions</th>
                     </tr>
@@ -1743,6 +1772,9 @@ const EarnStaking = () => {
                           <td className="px-4 py-3 text-right text-sm">{formatToken(stakeWithSelfBond(validator), decimals)}</td>
                           <td className="px-4 py-3 text-right text-sm">{formatToken(validator.pendingRewards, decimals)}</td>
                           <td className="px-4 py-3 text-right text-sm">{apyWithBreakdown(validator.estimatedApy)}</td>
+                          {showExpectedApy && (
+                            <td className="px-4 py-3 text-right text-sm">{apyWithBreakdown(validator.expectedApy || "-")}</td>
+                          )}
                           <td className="px-4 py-3 text-right text-sm">{formatPercentFromBps(validator.commissionBps)}</td>
                           <td className="px-4 py-3">
                             <div className="flex justify-end gap-2">
@@ -1920,11 +1952,21 @@ const EarnStaking = () => {
                     )}
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2 text-sm">
+                  <div className={`grid gap-2 text-sm ${showExpectedApy ? "grid-cols-3" : "grid-cols-2"}`}>
                     <div className="rounded-md bg-muted/40 px-3 py-2">
-                      <p className="text-xs text-muted-foreground">{apyLabel}</p>
+                      <p className="text-xs text-muted-foreground">
+                        {isV2 ? <TipLabel label={apyLabel} tooltip={realizedApyTooltip} /> : apyLabel}
+                      </p>
                       <p className="font-semibold">{apyWithBreakdown(actionValidator.estimatedApy)}</p>
                     </div>
+                    {showExpectedApy && (
+                      <div className="rounded-md bg-muted/40 px-3 py-2">
+                        <p className="text-xs text-muted-foreground">
+                          <TipLabel label={expectedApyLabel} tooltip={expectedApyTooltip} />
+                        </p>
+                        <p className="font-semibold">{apyWithBreakdown(actionValidator.expectedApy || "-")}</p>
+                      </div>
+                    )}
                     <div className="rounded-md bg-muted/40 px-3 py-2">
                       <p className="text-xs text-muted-foreground">Commission</p>
                       <p className="font-semibold">{formatPercentFromBps(actionValidator.commissionBps)}</p>

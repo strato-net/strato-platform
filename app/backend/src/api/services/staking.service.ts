@@ -61,7 +61,15 @@ export interface StratoOperatorInfo {
   selfBond: string;
   delegatedStake: string;
   totalStake: string;
+  // v2: realized APY over the trailing 7 days, on the stake the validator had when each
+  // reward was earned, net of commission; "-" while Cirrus cannot answer. v1: the funded
+  // schedule's rate.
   estimatedApy: string;
+  // v2: what the validator would pay a year at today's stake, proposer weight (governance's
+  // published validatorStake), emission reserve and commission (a projection: missed proposals, jailing and stake moves are not
+  // modelled); "0.00" outside the consensus set or before an emission schedule is committed.
+  // v1: the same as estimatedApy, which is already the schedule's forward rate.
+  expectedApy: string;
   userStake: string;
   pendingRewards: string;
   pendingFees: string;
@@ -113,7 +121,11 @@ export interface StratoStakingInfo {
   rewardPeriodDescription: string;
   baseRewardRate: string;
   stakeRewardRate: string;
+  // The user's stake-weighted APY (self-bond at no commission) once they hold stake, the
+  // network's until then (v2: gross of commission; v1: the best active validator's); "-" when
+  // unknown. estimatedApy is realized, expectedApy projected, as on StratoOperatorInfo.
   estimatedApy: string;
+  expectedApy: string;
   // validator set / consensus parameters
   minStake: string;
   minSelfBond: string;
@@ -289,6 +301,7 @@ const emptyInfo = (): StratoStakingInfo => ({
   baseRewardRate: "0",
   stakeRewardRate: "0",
   estimatedApy: "-",
+  expectedApy: "-",
   minStake: "0",
   minSelfBond: "0",
   selfBondGraceUntil: "0",
@@ -404,21 +417,53 @@ const getStakingBlocState = (accessToken: string, fresh = false): Promise<Record
 // admins voted out of the set, and _heldByGovernance, seats it lists that were never handed
 // to staking (neither pinned in nor staking-managed). Staking reads the pin only while its
 // governance link is on. A read that fails leaves them unknown; the contract still applies them.
-const getPinnedOut = async (accessToken: string, state: Record<string, any>, fresh = false): Promise<Set<string>> => {
+// Governance's state while staking's link to it is on; null while it is off or unset, or
+// when the read fails.
+const getLinkedGovernanceState = async (
+  accessToken: string,
+  state: Record<string, any>,
+  fresh = false
+): Promise<Record<string, any> | null> => {
   const governance = normalizeAddress(state.governance);
-  if (!parseBoolLike(state.governanceSyncEnabled) || !governance || /^0+$/.test(governance)) return new Set();
+  if (!parseBoolLike(state.governanceSyncEnabled) || !governance || /^0+$/.test(governance)) return null;
   try {
-    const governanceState = await getBlocState(accessToken, extractContractName(MercataGovernance), governance, fresh);
-    const flagged = (map: unknown) => new Set([...addressKeyed(map)].filter(([, on]) => parseBoolLike(on)).map(([validator]) => validator));
-    const pinnedIn = flagged(governanceState.pinnedIn);
-    const stakingManaged = flagged(governanceState.stakingManaged);
-    const held = [...addressKeyed(governanceState.validatorMap)]
-      .filter(([validator, index]) => parseBigIntLike(index) > 0n && !pinnedIn.has(validator) && !stakingManaged.has(validator))
-      .map(([validator]) => validator);
-    return new Set([...flagged(governanceState.pinnedOut), ...held]);
+    return await getBlocState(accessToken, extractContractName(MercataGovernance), governance, fresh);
   } catch {
-    return new Set();
+    return null;
   }
+};
+
+const pinnedOutOf = (governanceState: Record<string, any> | null): Set<string> => {
+  if (!governanceState) return new Set();
+  const flagged = (map: unknown) => new Set([...addressKeyed(map)].filter(([, on]) => parseBoolLike(on)).map(([validator]) => validator));
+  const pinnedIn = flagged(governanceState.pinnedIn);
+  const stakingManaged = flagged(governanceState.stakingManaged);
+  const held = [...addressKeyed(governanceState.validatorMap)]
+    .filter(([validator, index]) => parseBigIntLike(index) > 0n && !pinnedIn.has(validator) && !stakingManaged.has(validator))
+    .map(([validator]) => validator);
+  return new Set([...flagged(governanceState.pinnedOut), ...held]);
+};
+
+const getPinnedOut = async (accessToken: string, state: Record<string, any>, fresh = false): Promise<Set<string>> =>
+  pinnedOutOf(await getLinkedGovernanceState(accessToken, state, fresh));
+
+// The weights consensus draws proposers by: governance's validatorStake for every validator
+// it lists. Staking publishes them only when it syncs a validator (not when stake matures)
+// and governance skips moves under stakeQuantum and rounds down to it, so they can trail the
+// staking contract's own voting weights. null without governance state or with no weight
+// published.
+const publishedProposerWeights = (governanceState: Record<string, any> | null): Map<string, bigint> | null => {
+  if (!governanceState) return null;
+  const stakes = addressKeyed(governanceState.validatorStake);
+  const weights = new Map<string, bigint>();
+  let total = 0n;
+  for (const [validator, index] of addressKeyed(governanceState.validatorMap)) {
+    if (parseBigIntLike(index) <= 0n) continue;
+    const weight = parseBigIntLike(stakes.get(validator));
+    weights.set(validator, weight);
+    total += weight;
+  }
+  return total > 0n ? weights : null;
 };
 
 // A committed write makes every cached snapshot stale; drop them so the next /info read
@@ -912,61 +957,324 @@ const v2UnbondingRequests = (state: Record<string, any>, user: string): StratoUn
 };
 
 // ---- v2 realized block-reward APY ----
+//
+// Realized APY is what the trailing week's STRATO rewards paid per unit of the stake that
+// was behind the validator when each reward was earned, not per unit of today's stake:
+// dividing a week of rewards by the current stake makes a validator that just lost stake
+// look better and one that just gained stake look worse. The week is cut into segments at
+// the times stake changed, rewards are summed per segment and validator in Postgres, and
+// each segment's rewards are divided by the stake the validator had during it, rebuilt by
+// undoing the week's stake events from the current snapshot.
+//
+// Reads per refresh (one per RECENT_REWARDS_TTL_MS, shared by every request): one paged read
+// of the week's stake events, plus at most MAX_REWARD_SEGMENTS reward sums, at most
+// REWARD_SEGMENT_CONCURRENCY at a time. Plus, once per bloc snapshot, one paged read of the
+// stake events indexed since (getStakeTail), so the snapshot's stakes and the history agree.
 
 const REWARD_WINDOW_DAYS = 7n;
 const REWARD_WINDOW_SECONDS = 7 * 24 * 60 * 60;
 const RECENT_REWARDS_TTL_MS = 60 * 1000;
-let recentRewardsCache: { address: string; expiresAt: number; totals: Promise<Map<string, bigint>> } | null = null;
+// A busy week is not cut at every stake event: past this many segments the cuts snap to a
+// grid of REWARD_WINDOW_SECONDS / MAX_REWARD_SEGMENTS (3.5 hours) and each segment is divided
+// by the validator's time-weighted stake over it.
+const MAX_REWARD_SEGMENTS = 48;
+const REWARD_SEGMENT_CONCURRENCY = 6;
+
+// Every event that changes a record's selfBond + delegatedStake (StratoStaking: stake,
+// moveStake and refileStake via _moveDelegation, unstake, selfBond, unbondSelf and
+// _releaseSelfBond). One missing here would skew every earlier segment of its validator.
+const STAKE_EVENT_NAMES = ["Staked", "StakeMoved", "UnbondingStarted", "SelfBonded", "SelfBondUnbondingStarted"];
+
+// A change of `delta` to the stake behind `validator`, at `time` (unix seconds).
+type StakeChange = { time: number; validator: string; delta: bigint };
+
+// STRATO credited per validator in (start, end] (the first segment also takes `start`).
+type RewardSegment = { start: number; end: number; credited: Map<string, bigint> };
+
+// eventIds: the Cirrus ids of the stake events read, lastEventId the highest (0 when none),
+// so the events that arrive after the history was read can be told apart (getStakeTail).
+type RewardHistory = {
+  since: number;
+  until: number;
+  changes: StakeChange[];
+  segments: RewardSegment[];
+  eventIds?: Set<string>;
+  lastEventId?: bigint;
+};
+
+let rewardHistoryCache: { address: string; expiresAt: number; history: Promise<RewardHistory | null> } | null = null;
 
 // Cirrus keeps block_timestamp as text in this form ("2026-09-14 19:47:31 UTC"), so a gte
 // on the same form compares chronologically.
 const cirrusTimestamp = (epochSeconds: number): string =>
   new Date(epochSeconds * 1000).toISOString().replace("T", " ").replace(/\.\d{3}Z$/, " UTC");
 
-// STRATO block rewards and emission-schedule payouts credited per validator over the trailing
-// window. Summed in Postgres (otherwise one row per block), with ::text keeping 18-decimal
-// totals exact through JSON.
-const getRecentBlockRewards = (accessToken: string): Promise<Map<string, bigint>> => {
-  const address = stakingAddress();
-  if (!address) return Promise.resolve(new Map());
-  if (recentRewardsCache?.address === address && Date.now() < recentRewardsCache.expiresAt) {
-    return recentRewardsCache.totals;
-  }
-
-  const since = Math.floor(Date.now() / 1000) - REWARD_WINDOW_SECONDS;
-  const totals = cirrus.get(accessToken, `/${constants.Event}`, {
-    params: {
-      address: `eq.${address}`,
-      event_name: "in.(BlockRewardCredited,ProductionRewarded)",
-      block_timestamp: `gte.${cirrusTimestamp(since)}`,
-      select: "validator:attributes->>validator,amount:attributes->>amount::numeric.sum()::text",
-    },
-  })
-    .then(({ data }: { data: any[] }) => {
-      const byValidator = new Map<string, bigint>();
-      for (const row of data || []) {
-        const validator = normalizeAddress(row.validator);
-        if (validator) byValidator.set(validator, (byValidator.get(validator) || 0n) + parseBigIntLike(row.amount));
-      }
-      return byValidator;
-    })
-    .catch(() => {
-      if (recentRewardsCache === entry) recentRewardsCache = null;
-      return new Map<string, bigint>();
-    });
-
-  const entry = { address, expiresAt: Date.now() + RECENT_REWARDS_TTL_MS, totals };
-  recentRewardsCache = entry;
-  return totals;
+const parseCirrusTimestamp = (value: unknown): number | null => {
+  const ms = new Date(String(value || "")).getTime();
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
 };
 
-// What the trailing window's block rewards paid per unit of stake, net of commission,
-// annualised, in bps. Delegators receive amount * delegated/weight * (1 - commission),
-// i.e. amount * (1 - commission) / weight per unit.
-const realizedApyBps = (credited: bigint, stake: bigint, commissionBps: bigint): bigint => {
-  if (credited <= 0n || stake <= 0n) return 0n;
-  const netBps = BPS_DIVISOR - (commissionBps >= BPS_DIVISOR ? BPS_DIVISOR : commissionBps);
-  return (credited * 365n * netBps) / (REWARD_WINDOW_DAYS * stake);
+// An Event row's attributes: an object, or JSON text on some Cirrus versions.
+const eventAttributes = (attributes: unknown): Record<string, any> => {
+  if (typeof attributes === "string") {
+    try {
+      const parsed = JSON.parse(attributes);
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  return attributes && typeof attributes === "object" ? (attributes as Record<string, any>) : {};
+};
+
+// The stake changes a Cirrus Event row stands for; none for anything else.
+export const stakeChangesOf = (row: { event_name?: unknown; block_timestamp?: unknown; attributes?: unknown }): StakeChange[] => {
+  const time = parseCirrusTimestamp(row.block_timestamp);
+  const attributes = eventAttributes(row.attributes);
+  const amount = parseBigIntLike(attributes.amount);
+  if (time === null || amount <= 0n) return [];
+
+  const change = (validator: unknown, delta: bigint): StakeChange[] => {
+    const address = normalizeAddress(validator);
+    return address ? [{ time, validator: address, delta }] : [];
+  };
+  switch (row.event_name) {
+    case "Staked":
+    case "SelfBonded":
+      return change(attributes.validator, amount);
+    case "UnbondingStarted":
+    case "SelfBondUnbondingStarted":
+      return change(attributes.validator, -amount);
+    case "StakeMoved":
+      return [...change(attributes.fromValidator, -amount), ...change(attributes.toValidator, amount)];
+    default:
+      return [];
+  }
+};
+
+// Where the window is cut: every time stake changed, or, past MAX_REWARD_SEGMENTS segments,
+// those times rounded to the nearest point of an even grid.
+export const segmentBoundaries = (since: number, until: number, changeTimes: number[]): number[] => {
+  const inside = (times: number[]) => [...new Set(times)].filter((t) => t > since && t < until).sort((a, b) => a - b);
+  const exact = inside(changeTimes);
+  if (exact.length < MAX_REWARD_SEGMENTS) return exact;
+  const step = (until - since) / MAX_REWARD_SEGMENTS;
+  return inside(exact.map((t) => Math.round(since + Math.round((t - since) / step) * step)));
+};
+
+const readStakeEvents = (accessToken: string, address: string, filter: Record<string, string>): Promise<any[]> =>
+  cirrusGetAll(accessToken, `/${constants.Event}`, {
+    address: `eq.${address}`,
+    event_name: `in.(${STAKE_EVENT_NAMES.join(",")})`,
+    ...filter,
+    select: "id,event_name,block_timestamp,attributes",
+    order: "id.asc",
+  });
+
+const fetchRewardHistory = async (accessToken: string, address: string): Promise<RewardHistory> => {
+  const until = Math.floor(Date.now() / 1000);
+  const since = until - REWARD_WINDOW_SECONDS;
+
+  const stakeEvents = await readStakeEvents(accessToken, address, { block_timestamp: `gte.${cirrusTimestamp(since)}` });
+  const changes = stakeEvents.flatMap(stakeChangesOf).filter((change) => change.time >= since);
+  const eventIds = new Set(stakeEvents.map((row) => String(row.id)));
+  const lastEventId = stakeEvents.reduce((max: bigint, row) => {
+    const id = parseBigIntLike(row.id);
+    return id > max ? id : max;
+  }, 0n);
+
+  const cuts = [since, ...segmentBoundaries(since, until, changes.map((change) => change.time)), until];
+  const bounds = cuts.slice(0, -1).map((start, i) => ({ start, end: cuts[i + 1], last: i === cuts.length - 2 }));
+
+  // STRATO block rewards and emission-schedule payouts per validator, summed in Postgres
+  // (otherwise one row per block), with ::text keeping 18-decimal totals exact through JSON.
+  // Segments are (start, end]: a reward in the same second as a stake change belongs to the
+  // segment before it. StratoStaking.processBlock, which pays production, runs once per
+  // block inside the first transaction's fee payment (FeeRouter.payFees), before any
+  // transaction body, so it is credited on the stake from before that block's stake events.
+  // (Two blocks in one second could split the other way; that is ignored.) The first
+  // segment also takes `since`, and the last is left open so a reward credited after
+  // `until` still counts.
+  const sumSegment = async ({ start, end, last }: { start: number; end: number; last: boolean }): Promise<RewardSegment> => {
+    const lower = `${start === since ? "gte" : "gt"}.${cirrusTimestamp(start)}`;
+    const { data } = await cirrus.get(accessToken, `/${constants.Event}`, {
+      params: {
+        address: `eq.${address}`,
+        event_name: "in.(BlockRewardCredited,ProductionRewarded)",
+        ...(last
+          ? { block_timestamp: lower }
+          : { and: `(block_timestamp.${lower},block_timestamp.lte.${cirrusTimestamp(end)})` }),
+        select: "validator:attributes->>validator,amount:attributes->>amount::numeric.sum()::text",
+      },
+    });
+    const credited = new Map<string, bigint>();
+    for (const row of Array.isArray(data) ? data : []) {
+      const validator = normalizeAddress(row.validator);
+      if (validator) credited.set(validator, (credited.get(validator) || 0n) + parseBigIntLike(row.amount));
+    }
+    return { start, end, credited };
+  };
+
+  const segments: RewardSegment[] = [];
+  for (let i = 0; i < bounds.length; i += REWARD_SEGMENT_CONCURRENCY) {
+    segments.push(...await Promise.all(bounds.slice(i, i + REWARD_SEGMENT_CONCURRENCY).map(sumSegment)));
+  }
+  return { since, until, changes, segments, eventIds, lastEventId };
+};
+
+// The week's rewards and stake events, shared for RECENT_REWARDS_TTL_MS. null when Cirrus
+// could not answer: the APYs then read as unknown ("-") rather than failing the page, and
+// the failure is not cached.
+const getRewardHistory = (accessToken: string): Promise<RewardHistory | null> => {
+  const address = stakingAddress();
+  if (!address) return Promise.resolve(null);
+  if (rewardHistoryCache?.address === address && Date.now() < rewardHistoryCache.expiresAt) {
+    return rewardHistoryCache.history;
+  }
+
+  const history = fetchRewardHistory(accessToken, address).catch(() => {
+    if (rewardHistoryCache === entry) rewardHistoryCache = null;
+    return null;
+  });
+  const entry = { address, expiresAt: Date.now() + RECENT_REWARDS_TTL_MS, history };
+  rewardHistoryCache = entry;
+  return history;
+};
+
+// The stake events Cirrus has indexed since `history` was read, read once per bloc snapshot
+// (keyed by the snapshot object, which getBlocState shares for BLOC_STATE_TTL_MS and replaces
+// on a fresh read). The snapshot's stakes are newer than the cached history; undoing these
+// first brings them back to the history's end, so a deposit or move made after the history
+// was read does not change the week's denominators. What remains is Cirrus's indexing lag
+// behind the chain: an event in the snapshot but not yet indexed. null when Cirrus could
+// not answer (not cached).
+const stakeTailCache = new WeakMap<object, { history: RewardHistory; changes: Promise<StakeChange[] | null> }>();
+
+const getStakeTail = (accessToken: string, state: Record<string, any>, history: RewardHistory): Promise<StakeChange[] | null> => {
+  const cached = stakeTailCache.get(state);
+  if (cached?.history === history) return cached.changes;
+
+  const address = stakingAddress();
+  const lastEventId = history.lastEventId ?? 0n;
+  const changes = readStakeEvents(
+    accessToken,
+    address,
+    lastEventId > 0n ? { id: `gt.${lastEventId}` } : { block_timestamp: `gte.${cirrusTimestamp(history.since)}` }
+  )
+    .then((rows) => rows.filter((row) => !history.eventIds?.has(String(row.id))).flatMap(stakeChangesOf))
+    .catch(() => {
+      if (stakeTailCache.get(state) === entry) stakeTailCache.delete(state);
+      return null;
+    });
+  const entry = { history, changes };
+  stakeTailCache.set(state, entry);
+  return changes;
+};
+
+// Each validator's realized yield over the trailing week, with the stakes of `state`
+// brought back to the history's end first. null when Cirrus could not answer either read:
+// the realized APYs are then unknown ("-"), not zero.
+const getRealizedYields = async (accessToken: string, state: Record<string, any>): Promise<Map<string, Ratio> | null> => {
+  const history = await getRewardHistory(accessToken);
+  if (!history) return null;
+  const tail = await getStakeTail(accessToken, state, history);
+  if (!tail) return null;
+  return realizedYields({ ...history, changes: [...history.changes, ...tail] }, recordStakes(v2ValidatorRecords(state)));
+};
+
+// A validator's yield over the window: STRATO earned per unit of stake, num / den, in one of
+// two bounded forms (never an exact fraction grown across segments, whose denominators
+// multiply into hundreds of thousands of bits on a busy week and stall the event loop):
+// - no stake change inside the window: { credited, stake }, the week's rewards over the one
+//   stake the validator had, so realizedApyBps gives exactly the plain
+//   credited * 365 * net / (7 * stake);
+// - otherwise fixed point: { Σ ceil(credited * seconds * YIELD_SCALE / stakeSeconds),
+//   YIELD_SCALE }. Each segment is rounded up, so the sum is an upper bound exceeding the
+//   exact yield by under 1e-36 per unit of stake per segment (under 1e-34 for the week).
+//   realizedApyBps then floors to the bps, which gives the exact figure's bps unless that
+//   figure lies within 1e-34 below a bps boundary; rounding down instead would turn every
+//   figure that is exactly a whole bps (7 on 3650 is 10.00%) into the bps below.
+type Ratio = { num: bigint; den: bigint };
+const YIELD_SCALE = 10n ** 36n;
+
+const ceilDiv = (a: bigint, b: bigint): bigint => (a + b - 1n) / b;
+
+// STRATO earned per unit of stake over the window, gross of commission, by validator:
+// the sum over segments of what the validator was credited in the segment over its
+// (time-weighted) stake during it. `currentStakes` is each record's selfBond +
+// delegatedStake now; the stake before each event in the window is rebuilt by undoing it.
+// A segment in which the validator had no stake is skipped; a validator with no stake now
+// earns nothing.
+export const realizedYields = (history: RewardHistory | null, currentStakes: Map<string, bigint>): Map<string, Ratio> => {
+  const yields = new Map<string, Ratio>();
+  if (!history) return yields;
+
+  const changesByValidator = new Map<string, StakeChange[]>();
+  for (const change of history.changes) {
+    const list = changesByValidator.get(change.validator) || [];
+    list.push(change);
+    changesByValidator.set(change.validator, list);
+  }
+
+  for (const [validator, currentStake] of currentStakes) {
+    if (currentStake <= 0n) continue;
+
+    // Piecewise-constant stake over [since, until], walking back from now. Changes at one
+    // time apply together. The piece ending at a change carries the stake from before it,
+    // which is what a reward in that second was credited on (see sumSegment), and the
+    // (start, end] segments put such a reward in the segment that piece covers. Changes
+    // after `until` (see getStakeTail) are undone without covering any segment.
+    const changes = [...(changesByValidator.get(validator) || [])].sort((a, b) => a.time - b.time);
+    const pieces: Array<{ from: number; to: number; stake: bigint }> = [];
+    let stake = currentStake;
+    let to = history.until;
+    for (let i = changes.length - 1; i >= 0;) {
+      const time = changes[i].time;
+      pieces.push({ from: time, to, stake });
+      while (i >= 0 && changes[i].time === time) stake -= changes[i--].delta;
+      to = time;
+    }
+    pieces.push({ from: history.since, to, stake });
+
+    const inWindow = pieces.filter((piece) => Math.min(piece.to, history.until) > Math.max(piece.from, history.since));
+    if (inWindow.length === 1) {
+      // One stake all week: the exact form.
+      const credited = history.segments.reduce((sum, segment) => sum + (segment.credited.get(validator) || 0n), 0n);
+      if (credited > 0n && inWindow[0].stake > 0n) yields.set(validator, { num: credited, den: inWindow[0].stake });
+      continue;
+    }
+
+    let scaled = 0n;
+    for (const segment of history.segments) {
+      const credited = segment.credited.get(validator) || 0n;
+      if (credited <= 0n) continue;
+      // A segment cut at the stake changes lies inside one piece; a merged one is divided
+      // by the stake averaged over its length.
+      const end = Math.min(segment.end, history.until);
+      let stakeSeconds = 0n;
+      for (const piece of inWindow) {
+        const overlap = Math.min(piece.to, end) - Math.max(piece.from, segment.start);
+        if (overlap > 0 && piece.stake > 0n) stakeSeconds += piece.stake * BigInt(overlap);
+      }
+      const seconds = BigInt(end - segment.start);
+      if (stakeSeconds <= 0n || seconds <= 0n) continue;
+      scaled += ceilDiv(credited * seconds * YIELD_SCALE, stakeSeconds);
+    }
+    if (scaled > 0n) yields.set(validator, { num: scaled, den: YIELD_SCALE });
+  }
+  return yields;
+};
+
+const netOfCommissionBps = (commissionBps: bigint): bigint =>
+  BPS_DIVISOR - (commissionBps >= BPS_DIVISOR ? BPS_DIVISOR : commissionBps);
+
+// A window's per-stake yield, net of commission, annualised, in bps. Delegators receive
+// amount * delegated/weight * (1 - commission), i.e. amount * (1 - commission) / weight per
+// unit. Commission is today's for the whole window: it changes rarely (CommissionUpdated)
+// and its history is not rebuilt.
+const realizedApyBps = (yieldRatio: Ratio | undefined, commissionBps: bigint): bigint => {
+  if (!yieldRatio || yieldRatio.num <= 0n || yieldRatio.den <= 0n) return 0n;
+  return (yieldRatio.num * 365n * netOfCommissionBps(commissionBps)) / (REWARD_WINDOW_DAYS * yieldRatio.den);
 };
 
 // Commission as StratoStaking charges it: capped at maxCommissionBps.
@@ -975,11 +1283,119 @@ const effectiveCommissionBps = (state: Record<string, any>, commissionBps: bigin
   return commissionBps < cap ? commissionBps : cap;
 };
 
-const networkApyBps = (state: Record<string, any>, credited: Map<string, bigint>): bigint => {
-  let total = 0n;
-  for (const amount of credited.values()) total += amount;
-  return realizedApyBps(total, parseBigIntLike(state.totalRewardableStake), 0n);
+const recordStakes = (records: V2ValidatorRecord[]): Map<string, bigint> =>
+  new Map(records.map((record) => [record.validator, record.totalStake]));
+
+// The network's realized APY, gross of commission: each listed record's realized yield
+// weighted by its stake now. With no stake changes in the window this is the week's
+// rewards over the rewardable stake.
+//
+// Summed in YIELD_SCALE fixed point. A yield in the exact form contributes
+// credited * stake * YIELD_SCALE / stake, which divides exactly when its stake is today's,
+// so with no stake changes at all this is exactly Σ credited / Σ stake; a fixed-point yield
+// contributes exactly num * stake. Only a validator with changes after the history (see
+// getStakeTail) rounds, up by less than one unit of YIELD_SCALE, as realizedYields does.
+const networkApyBps = (records: V2ValidatorRecord[], yields: Map<string, Ratio> | null): bigint => {
+  if (!yields) return 0n;
+  let stake = 0n;
+  let weighted = 0n;
+  for (const record of records) {
+    if (!record.active || record.totalStake <= 0n) continue;
+    stake += record.totalStake;
+    const ratio = yields.get(record.validator);
+    if (ratio) weighted += ceilDiv(ratio.num * record.totalStake * YIELD_SCALE, ratio.den);
+  }
+  return stake > 0n ? realizedApyBps({ num: weighted, den: YIELD_SCALE * stake }, 0n) : 0n;
 };
+
+// ---- v2 expected APY ----
+
+// StratoStaking._sqrt: integer square root rounded down (Babylonian).
+const sqrtBigInt = (x: bigint): bigint => {
+  if (x <= 0n) return 0n;
+  let z = (x + 1n) / 2n;
+  let y = x;
+  while (z < y) {
+    y = z;
+    z = (x / z + z) / 2n;
+  }
+  return y;
+};
+
+// StratoStaking.emissionAnnualRate: E0 * sqrt(S / S0) * (R / R0) STRATO a year, at consensus
+// weight S (selfBond + delegatedStake over the set) and reserve R; 0 before the schedule is
+// committed.
+export const emissionAnnualRate = (state: Record<string, any>, consensusWeight: bigint): bigint => {
+  if (parseBigIntLike(state.emissionStartTime) === 0n) return 0n;
+  const e0 = parseBigIntLike(state.emissionRateE0);
+  const s0 = parseBigIntLike(state.emissionStakeS0);
+  const r0 = parseBigIntLike(state.emissionReserveR0);
+  const reserve = parseBigIntLike(state.emissionReserve);
+  if (consensusWeight <= 0n || reserve <= 0n || s0 <= 0n || r0 <= 0n) return 0n;
+  const annual = (e0 * sqrtBigInt(consensusWeight * s0)) / s0;
+  return (annual * reserve) / r0;
+};
+
+type ExpectedYield = {
+  annualEmission: bigint;
+  // Each validator's weight in the proposer draw, and the draw's total.
+  proposerWeights: Map<string, bigint>;
+  totalProposerWeight: bigint;
+};
+
+// The schedule's yearly release, at the consensus set's full stake as the contract measures
+// it, and the proposer draw it is shared by. Every seated record counts, active or not, as in
+// StratoStaking.consensusWeight: a record kicked while the governance link is off stays
+// seated with its delegated stake, draws proposals and is paid nothing (expectedApyBps).
+// Consensus draws by the weights governance publishes (publishedProposerWeights), over every
+// validator governance lists, including any staking does not pay. Without them (link off,
+// nothing published, read failed) the staking contract's voting weights stand in: stake
+// less what is still waiting out the stake delay.
+const expectedYieldBasis = (
+  state: Record<string, any>,
+  records: V2ValidatorRecord[],
+  published: Map<string, bigint> | null = null
+): ExpectedYield => {
+  let consensusWeight = 0n;
+  const votingWeights = new Map<string, bigint>();
+  for (const record of records) {
+    if (!record.isValidator) continue;
+    consensusWeight += record.totalStake;
+    votingWeights.set(record.validator, record.votingWeight);
+  }
+  const proposerWeights = published ?? votingWeights;
+  let totalProposerWeight = 0n;
+  for (const weight of proposerWeights.values()) totalProposerWeight += weight;
+  return { annualEmission: emissionAnnualRate(state, consensusWeight), proposerWeights, totalProposerWeight };
+};
+
+// What a unit of stake behind this validator would earn in a year at today's stake, proposer
+// weight, reserve and commission, in bps: the emission times its share of the proposer draw,
+// over its full stake (what _creditRewards divides by). A projection: missed proposals,
+// jailing and later stake moves are not modelled. Outside the consensus set it is paid
+// nothing.
+const expectedApyBps = (basis: ExpectedYield, record: V2ValidatorRecord, commissionBps: bigint): bigint => {
+  if (!record.isValidator || !record.active || record.totalStake <= 0n) return 0n;
+  if (basis.annualEmission <= 0n || basis.totalProposerWeight <= 0n) return 0n;
+  const weight = basis.proposerWeights.get(record.validator) ?? 0n;
+  return (basis.annualEmission * weight * netOfCommissionBps(commissionBps))
+    / (basis.totalProposerWeight * record.totalStake);
+};
+
+// The network's expected APY, gross of commission, weighted like networkApyBps.
+const networkExpectedApyBps = (basis: ExpectedYield, records: V2ValidatorRecord[]): bigint => {
+  let stake = 0n;
+  let weighted = 0n;
+  for (const record of records) {
+    if (!record.active || record.totalStake <= 0n) continue;
+    stake += record.totalStake;
+    weighted += expectedApyBps(basis, record, 0n) * record.totalStake;
+  }
+  return stake > 0n ? weighted / stake : 0n;
+};
+
+// Account-level APYs: "-" when there is nothing to show.
+const apyOrDash = (bps: bigint): string => (bps > 0n ? formatBpsAsPercent(bps) : "-");
 
 // Total STRATO the user has locked in the staking contract: delegated stake,
 // operator self-bond, and unclaimed unbonding amounts. Consumed by the tokens
@@ -1202,16 +1618,16 @@ const validatorApyBps = (
 };
 
 // Network staking APY for the Earn page. v1: best available net schedule APY across
-// active operators. v2: realized trailing-week block rewards over the rewardable stake.
-// Consumed by the earn service so the portfolio STRATO row can show combined native +
-// rewards APY.
+// active operators. v2: realized trailing-week block rewards, on the stake each validator
+// had when they were earned, weighted by stake (networkApyBps). Consumed by the earn service
+// so the portfolio STRATO row can show combined native + rewards APY.
 export const getStratoStakingNetworkApy = async (accessToken: string): Promise<string | null> => {
   const contractState = await getContractState(accessToken);
   if (!contractState) return null;
 
   const { state, version } = contractState;
   if (version === "v2") {
-    const apyBps = networkApyBps(state, await getRecentBlockRewards(accessToken));
+    const apyBps = networkApyBps(v2ValidatorRecords(state), await getRealizedYields(accessToken, state));
     return apyBps > 0n ? formatBpsAsPercent(apyBps) : null;
   }
 
@@ -1238,7 +1654,7 @@ export const getStratoStakingInfo = async (
   if (!contractState) return emptyInfo();
 
   return contractState.version === "v2"
-    ? getV2StakingInfo(accessToken, contractState.state, userAddress)
+    ? getV2StakingInfo(accessToken, contractState.state, userAddress, fresh)
     : getV1StakingInfo(accessToken, contractState.state, userAddress);
 };
 
@@ -1364,6 +1780,7 @@ const getV1StakingInfo = async (
       delegatedStake: delegatedStake.toString(),
       totalStake: totalStake.toString(),
       estimatedApy: formatBpsAsPercent(apyBps),
+      expectedApy: formatBpsAsPercent(apyBps),
       userStake: userStake.toString(),
       pendingRewards: pendingRewards.toString(),
       pendingFees: "0",
@@ -1413,6 +1830,7 @@ const getV1StakingInfo = async (
     baseRewardRate: currentIndexes.baseRewardRate.toString(),
     stakeRewardRate: currentIndexes.stakeRewardRate.toString(),
     estimatedApy,
+    expectedApy: estimatedApy,
     minStake: "0",
     minSelfBond: "0",
     selfBondGraceUntil: "0",
@@ -1473,7 +1891,8 @@ const getV1StakingInfo = async (
 const getV2StakingInfo = async (
   accessToken: string,
   state: Record<string, any>,
-  userAddress?: string
+  userAddress?: string,
+  fresh = false
 ): Promise<StratoStakingInfo> => {
   const tokenAddress = normalizeAddress(state.stratoToken) || stratoTokenAddress();
   const user = normalizeAddress(userAddress);
@@ -1484,16 +1903,16 @@ const getV2StakingInfo = async (
     validatorProfiles,
     lifetimeClaimedRewards,
     stratoPriceWad,
-    recentRewards,
-    pinnedOut,
+    yields,
+    governanceState,
   ] = await Promise.all([
     getTokenInfo(accessToken, tokenAddress),
     getTokenBalance(accessToken, tokenAddress, user),
     getValidatorProfiles(accessToken, "v2"),
     getLifetimeClaimedRewards(accessToken, user),
     getStratoTokenPriceWad(accessToken),
-    getRecentBlockRewards(accessToken),
-    getPinnedOut(accessToken, state),
+    getRealizedYields(accessToken, state),
+    getLinkedGovernanceState(accessToken, state, fresh),
   ] as const);
 
   const now = BigInt(Math.floor(Date.now() / 1000));
@@ -1510,11 +1929,13 @@ const getV2StakingInfo = async (
   let claimableRewards = 0n;
   let claimableFees = 0n;
   let userWeightedApyBps = 0n;
+  let userWeightedExpectedBps = 0n;
   let activeValidatorCount = 0n;
   let operatorClaimableTotal = 0n;
   const operated: Array<{ record: V2ValidatorRecord; rewards: bigint; fees: bigint }> = [];
 
-  const records = v2ValidatorRecords(state, pinnedOut);
+  const records = v2ValidatorRecords(state, pinnedOutOf(governanceState));
+  const expectedBasis = expectedYieldBasis(state, records, publishedProposerWeights(governanceState));
   const validators = records.map((record): StratoOperatorInfo => {
     const { validator, value } = record;
     const profile = validatorProfiles.get(validator) || {};
@@ -1537,11 +1958,9 @@ const getV2StakingInfo = async (
       + parseBigIntLike(value.pendingBaseRewards);
     const operatorPendingFees = parseBigIntLike(value.pendingSelfBondFees) + parseBigIntLike(value.pendingFeeCommission);
 
-    const apyBps = realizedApyBps(
-      recentRewards.get(validator) || 0n,
-      record.totalStake,
-      effectiveCommissionBps(state, record.commissionBps)
-    );
+    const commissionBps = effectiveCommissionBps(state, record.commissionBps);
+    const apyBps = realizedApyBps(yields?.get(validator), commissionBps);
+    const expectedBps = expectedApyBps(expectedBasis, record, commissionBps);
 
     if (user && record.operator === user) {
       operated.push({ record, rewards: operatorPendingRewards, fees: operatorPendingFees });
@@ -1549,7 +1968,8 @@ const getV2StakingInfo = async (
       // Self-bond is part of the operator's position; _creditRewards pays it the per-stake
       // rate with no commission taken.
       userTotalStake += record.selfBond;
-      userWeightedApyBps += record.selfBond * realizedApyBps(recentRewards.get(validator) || 0n, record.totalStake, 0n);
+      userWeightedApyBps += record.selfBond * realizedApyBps(yields?.get(validator), 0n);
+      userWeightedExpectedBps += record.selfBond * expectedApyBps(expectedBasis, record, 0n);
     }
     if (record.active) activeValidatorCount += 1n;
 
@@ -1557,6 +1977,7 @@ const getV2StakingInfo = async (
     claimableRewards += pendingRewards;
     claimableFees += pendingFees;
     userWeightedApyBps += userStake * apyBps;
+    userWeightedExpectedBps += userStake * expectedBps;
 
     return {
       address: validator,
@@ -1583,7 +2004,9 @@ const getV2StakingInfo = async (
       selfBond: record.selfBond.toString(),
       delegatedStake: record.delegatedStake.toString(),
       totalStake: record.totalStake.toString(),
-      estimatedApy: formatBpsAsPercent(apyBps),
+      // "-" while the week's history is unavailable; "0.00" when it was read and paid nothing.
+      estimatedApy: yields ? formatBpsAsPercent(apyBps) : "-",
+      expectedApy: formatBpsAsPercent(expectedBps),
       userStake: userStake.toString(),
       pendingRewards: pendingRewards.toString(),
       pendingFees: pendingFees.toString(),
@@ -1592,14 +2015,13 @@ const getV2StakingInfo = async (
     };
   });
 
-  // Your actual (stake-weighted) APY once you hold stake; the network's realized APY
-  // until then.
-  const networkBps = networkApyBps(state, recentRewards);
-  const estimatedApy = userTotalStake > 0n
-    ? formatBpsAsPercent(userWeightedApyBps / userTotalStake)
-    : networkBps > 0n
-      ? formatBpsAsPercent(networkBps)
-      : "-";
+  // Your actual (stake-weighted) APYs once you hold stake; the network's until then.
+  const estimatedApy = !yields
+    ? "-"
+    : apyOrDash(userTotalStake > 0n ? userWeightedApyBps / userTotalStake : networkApyBps(records, yields));
+  const expectedApy = apyOrDash(
+    userTotalStake > 0n ? userWeightedExpectedBps / userTotalStake : networkExpectedApyBps(expectedBasis, records)
+  );
 
   const primary = operated[0];
   const totalRewardableStake = parseBigIntLike(state.totalRewardableStake);
@@ -1635,6 +2057,7 @@ const getV2StakingInfo = async (
     baseRewardRate: "0",
     stakeRewardRate: "0",
     estimatedApy,
+    expectedApy,
     minStake: uintString(state.minStake),
     minSelfBond: selfBondMinimumOf(state).toString(),
     selfBondGraceUntil: uintString(state.selfBondGraceUntil),
