@@ -6,14 +6,18 @@
 -- the ≤16GB tiers compact the oldest generation (@-c@) instead.
 --
 -- Also pins how strato-setup reads @--role@, and which roles may turn
--- monitoring off, run local auth or run Cirrus.
+-- monitoring off, run local auth or run Cirrus, and how it reads the image
+-- tags from BUILD_METADATA.
 module Main (main) where
 
+import Blockchain.Init.BuildMetadata
 import Blockchain.Init.Role
 import Blockchain.Init.RtsFlags
 import Control.Monad (forM_)
 import Data.Either (isLeft)
-import Data.List (isPrefixOf)
+import Data.List (isInfixOf, isPrefixOf)
+import System.FilePath ((</>))
+import System.IO.Temp (withSystemTempDirectory)
 import Test.Hspec
 
 main :: IO ()
@@ -114,3 +118,42 @@ main = hspec $ do
     it "every role but a validator runs Cirrus (slipstream, vmevents, the state mirror); the SQL block index is not a role choice" $
       filter roleRunsCirrus [RoleNode, RoleCore, RoleApi, RoleValidator, RoleApiNode]
         `shouldBe` [RoleNode, RoleCore, RoleApi, RoleApiNode]
+
+  describe "loadBuildMetadataFrom" $ do
+    let complete = unlines
+          [ "VERSION=19.18-82b05c4", "HASH_STRATO=2d078c5f5773", "HASH_APP_BACKEND=fa2c29d1c731"
+          , "HASH_APP_UI=853c37361e4d", "HASH_SMD=67c140726ed2", "HASH_APEX=a242eaa4d36a"
+          , "HASH_POSTGREST=6c6a6fbc18c8", "HASH_POSTGRES=30b571de02dc", "HASH_NGINX=826d35746fe5"
+          , "HASH_PROMETHEUS=388f227bed62", "HASH_LOCAL_AUTH=ce34c8394f45" ]
+    it "reads every value from the first file found" $
+      withSystemTempDirectory "strato-init" $ \dir -> do
+        let file = dir </> "BUILD_METADATA"
+        writeFile file complete
+        loadBuildMetadataFrom [dir </> "missing", file] `shouldReturn` Right BuildMetadata
+          { version = "19.18-82b05c4", hashStrato = "2d078c5f5773", hashAppBackend = "fa2c29d1c731"
+          , hashAppUi = "853c37361e4d", hashSmd = "67c140726ed2", hashApex = "a242eaa4d36a"
+          , hashPostgrest = "6c6a6fbc18c8", hashPostgres = "30b571de02dc", hashNginx = "826d35746fe5"
+          , hashPrometheus = "388f227bed62", hashLocalAuth = "ce34c8394f45" }
+    it "refuses a file without a key, naming the key, the file and the paths searched" $
+      withSystemTempDirectory "strato-init" $ \dir -> do
+        let file = dir </> "BUILD_METADATA"
+            searched = [dir </> "missing", file]
+        writeFile file $ unlines $ filter (not . ("HASH_APEX=" `isPrefixOf`)) $ lines complete
+        result <- loadBuildMetadataFrom searched
+        case result of
+          Right _ -> expectationFailure "loaded metadata without HASH_APEX"
+          Left err -> forM_ ("HASH_APEX" : file : searched) $ \s -> err `shouldSatisfy` (s `isInfixOf`)
+    it "counts an empty value as missing" $
+      withSystemTempDirectory "strato-init" $ \dir -> do
+        let file = dir </> "BUILD_METADATA"
+            blank l = if "HASH_STRATO=" `isPrefixOf` l then "HASH_STRATO=" else l
+        writeFile file $ unlines $ map blank $ lines complete
+        result <- loadBuildMetadataFrom [file]
+        either id show result `shouldSatisfy` ("has no (or an empty) HASH_STRATO " `isInfixOf`)
+    it "refuses when no file exists, naming the paths searched" $
+      withSystemTempDirectory "strato-init" $ \dir -> do
+        let searched = [dir </> "one", dir </> "two"]
+        result <- loadBuildMetadataFrom searched
+        case result of
+          Right _ -> expectationFailure "loaded metadata from no file"
+          Left err -> forM_ ("VERSION" : searched) $ \s -> err `shouldSatisfy` (s `isInfixOf`)

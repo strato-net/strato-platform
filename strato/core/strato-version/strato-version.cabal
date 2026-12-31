@@ -13,14 +13,31 @@ build-type:     Simple
 library
   exposed-modules:
       Strato.Version
+      Strato.Version.Metadata
   other-modules:
-      Strato.Version.TH
       Paths_strato_version
   hs-source-dirs:
       src
   ghc-options: -Wall
   build-depends:
       base
-    , process
-    , template-haskell
+    , directory
+    , filepath
+  default-language: Haskell2010
+
+test-suite strato-version-test
+  type: exitcode-stdio-1.0
+  main-is: Main.hs
+  other-modules:
+      Paths_strato_version
+  hs-source-dirs:
+      test
+  ghc-options: -Wall -threaded
+  build-depends:
+      base
+    , directory
+    , filepath
+    , hspec
+    , strato-version
+    , temporary
   default-language: Haskell2010

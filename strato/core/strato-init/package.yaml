@@ -23,7 +23,6 @@ library:
     - Blockchain.Init.Generator
     - Blockchain.Init.LocalAuth
     - Blockchain.Init.BuildMetadata
-    - Blockchain.Init.BuildMetadata.TH
     - Blockchain.Init.Monad
     - Blockchain.Init.Options
     - Blockchain.Init.Role
@@ -63,7 +62,6 @@ library:
   - strato-version
   - streaming
   # - strato-p2p
-  - template-haskell
   - transformers
   - turtle
   - unix
@@ -76,8 +74,10 @@ tests:
     main: Main.hs
     other-modules: []
     dependencies:
+      - filepath
       - hspec
       - strato-init
+      - temporary
     ghc-options: -Wall -threaded
 
 executables:

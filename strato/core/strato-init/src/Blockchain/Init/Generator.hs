@@ -12,6 +12,7 @@ import Blockchain.Data.GenesisInfo (GenesisInfo)
 import qualified Blockchain.Data.GenesisInfo as GI
 import Blockchain.DB.CodeDB
 import Blockchain.Data.GenesisBlock (populateMPTAndWriteGenesis, populateMPTFromGenesis)
+import Blockchain.Init.BuildMetadata (loadBuildMetadataFrom)
 import Blockchain.Init.DockerCompose
 import Blockchain.Init.EthConf
 import qualified Blockchain.EthConf.Model as EC
@@ -32,6 +33,7 @@ import qualified Data.ByteString.Lazy as BL
 import Data.Maybe
 import qualified Data.Yaml as YAML
 import System.Environment (lookupEnv)
+import System.Exit (die)
 import System.FilePath ((</>))
 import System.Entropy (getEntropy)
 import qualified Data.ByteString as BS
@@ -39,6 +41,7 @@ import Data.Char (toLower)
 import UnliftIO.Directory
 import System.Posix.Files (setFileMode, ownerModes, groupModes, otherModes, ownerReadMode, ownerWriteMode)
 import Data.Bits ((.|.))
+import Strato.Version.Metadata (metadataSearchPaths)
 
 -- | Create a GenesisInfo from network name. Does NOT write to file.
 -- The stateRoot in the returned GenesisInfo is a placeholder - the real
@@ -190,6 +193,10 @@ mkFilesAndGenesis nodeDir hasFlags network = do
     else do
       source <- canonicalizePath flags_syncFromFile
       pure $ Just source
+  -- Where BUILD_METADATA (the image tags) is looked for, settled before the cd
+  -- below so that a relative $STRATO_BUILD_METADATA means the caller's directory.
+  -- It is read only if the node is set up: an existing one needs no tags.
+  metadataPaths <- liftIO metadataSearchPaths
   -- Create node directory and cd to it
   liftIO $ do
     createDirectoryIfMissing True nodeDir
@@ -218,6 +225,9 @@ mkFilesAndGenesis nodeDir hasFlags network = do
 
   unless (nodeExists && not flags_regenerate) $ do
     let role = currentRole
+    -- Before any of the node's files are written: without the image tags there
+    -- is no docker-compose.yml, and a half set-up directory would be left.
+    buildMetadata <- liftIO $ loadBuildMetadataFrom metadataPaths >>= either (die . ("strato-setup: " ++)) pure
     liftIO $ putStrLn $ "Setting up STRATO " ++ roleName role ++ ": " ++ nodeDir
     unless nodeExists $ liftIO $ mapM_ (\source -> do
       exists <- doesFileExist source
@@ -393,7 +403,7 @@ mkFilesAndGenesis nodeDir hasFlags network = do
       writeFile defaultNodeFile cwd
 
     -- Generate docker-compose.yml
-    liftIO $ generateDockerCompose role
+    liftIO $ generateDockerCompose buildMetadata role
 
     liftIO $ createCommandsFile role
     liftIO $ putStrLn "  ✓ Generated commands.txt"

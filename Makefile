@@ -76,22 +76,38 @@ HASH_LOCAL_AUTH := $(call dir_hash,local-auth)
 # Usage: $(call image_missing,image_name_with_tag)
 image_missing = ! docker image inspect $(1) >/dev/null 2>&1
 
-# Generate BUILD_METADATA file with version and all hashes for Haskell to read
-# This file is the single source of truth for build metadata
+# Generate BUILD_METADATA file with version and all hashes. Programs read it
+# when they run (strato-setup for the image tags, the node for its version),
+# from the copy installed next to them: ~/.local/share/strato on a host
+# (INSTALL_BUILD_METADATA), /etc/strato in the strato image
+# (STAGE_BUILD_METADATA). Nothing reads it at compile time, so a change to it
+# rebuilds no Haskell package. The file is replaced only when its content
+# changes, so a no-op build leaves its mtime alone.
 .PHONY: generate-version-file
 generate-version-file:
-	@echo "VERSION=$(VERSION)" > BUILD_METADATA
-	@echo "HASH_STRATO=$(HASH_STRATO)" >> BUILD_METADATA
-	@echo "HASH_APP_BACKEND=$(HASH_APP_BACKEND)" >> BUILD_METADATA
-	@echo "HASH_APP_UI=$(HASH_APP_UI)" >> BUILD_METADATA
-	@echo "HASH_SMD=$(HASH_SMD)" >> BUILD_METADATA
-	@echo "HASH_APEX=$(HASH_APEX)" >> BUILD_METADATA
-	@echo "HASH_POSTGREST=$(HASH_POSTGREST)" >> BUILD_METADATA
-	@echo "HASH_POSTGRES=$(HASH_POSTGRES)" >> BUILD_METADATA
-	@echo "HASH_NGINX=$(HASH_NGINX)" >> BUILD_METADATA
-	@echo "HASH_PROMETHEUS=$(HASH_PROMETHEUS)" >> BUILD_METADATA
-	@echo "HASH_LOCAL_AUTH=$(HASH_LOCAL_AUTH)" >> BUILD_METADATA
-	@echo "Generated BUILD_METADATA file"
+	@{ echo "VERSION=$(VERSION)"; \
+	  echo "HASH_STRATO=$(HASH_STRATO)"; \
+	  echo "HASH_APP_BACKEND=$(HASH_APP_BACKEND)"; \
+	  echo "HASH_APP_UI=$(HASH_APP_UI)"; \
+	  echo "HASH_SMD=$(HASH_SMD)"; \
+	  echo "HASH_APEX=$(HASH_APEX)"; \
+	  echo "HASH_POSTGREST=$(HASH_POSTGREST)"; \
+	  echo "HASH_POSTGRES=$(HASH_POSTGRES)"; \
+	  echo "HASH_NGINX=$(HASH_NGINX)"; \
+	  echo "HASH_PROMETHEUS=$(HASH_PROMETHEUS)"; \
+	  echo "HASH_LOCAL_AUTH=$(HASH_LOCAL_AUTH)"; } > BUILD_METADATA.tmp
+	@if cmp -s BUILD_METADATA.tmp BUILD_METADATA; then \
+	  rm -f BUILD_METADATA.tmp; echo "BUILD_METADATA is up to date"; \
+	else \
+	  mv -f BUILD_METADATA.tmp BUILD_METADATA; echo "Generated BUILD_METADATA file"; \
+	fi
+
+# Installs BUILD_METADATA for the binaries `stack install` put in ~/.local/bin.
+INSTALL_BUILD_METADATA = mkdir -p $(HOME)/.local/share/strato && install -m 644 BUILD_METADATA $(HOME)/.local/share/strato/BUILD_METADATA
+# Stages BUILD_METADATA as /etc/strato/BUILD_METADATA of the strato image
+# (Dockerfile.multi copies ${STRATODIR} to /), where strato-setup and the node
+# processes in the image find it. Recipes using it depend on generate-version-file.
+STAGE_BUILD_METADATA = mkdir -p ${STRATODIR}/etc/strato && install -m 644 BUILD_METADATA ${STRATODIR}/etc/strato/BUILD_METADATA
 
 # Sed substitutions for docker-compose templates
 HASH_SUBS = -e 's|<HASH_STRATO>|$(HASH_STRATO)|g' \
@@ -354,6 +370,7 @@ build_common: generate-version-file
 	@install -m 755 bin/strato-authorize-operator $(HOME)/.local/bin/
 	@mkdir -p $(HOME)/.local/share/strato
 	@install -m 644 strato/tools/airlock/data/english.txt $(HOME)/.local/share/strato/bip39-english.txt
+	@$(INSTALL_BUILD_METADATA)
 	@case ":$$PATH:" in \
 	  *":$(HOME)/.local/bin:"*) ;; \
 	  *) \
@@ -383,9 +400,10 @@ build_common_with_tests: generate-version-file
 	mkdir -p ${VAULTDIR}
 	cd strato && stack install ${NIX_FLAG} \
 	  --test --no-run-tests $(BUILD_TEST_TARGETS)
+	@$(INSTALL_BUILD_METADATA)
 
 build_common_profiled: generate-version-file
-	@echo building haskell libraries and creating directories (profiled)
+	@echo "building haskell libraries and creating directories (profiled)"
 	mkdir -p ${HIGHWAYDIR}
 	mkdir -p ${STRATODIR}
 	mkdir -p ${VAULTDIR}
@@ -394,7 +412,7 @@ build_common_profiled: generate-version-file
 		--copy-bins --local-bin-path=${FAKEROOT}/usr/local/bin
 
 build_common_fast: generate-version-file
-	@echo building haskell libraries and creating directories (fast)
+	@echo "building haskell libraries and creating directories (fast)"
 	mkdir -p ${STRATODIR}
 	mkdir -p ${VAULTDIR}
 	cd strato && stack build ${NIX_FLAG} \
@@ -434,6 +452,7 @@ highway-nginx:
 strato: build_common
 	@echo Now building core-strato...
 	cp -fr strato/extraFiles/* ${STRATODIR}
+	$(STAGE_BUILD_METADATA)
 	mkdir -p ${FAKEROOT}/usr/local/bin && install -m 755 bin/strato-logrotate ${FAKEROOT}/usr/local/bin/
 	docker build --target strato --tag ${REPO_GHCR_URL}strato:${VERSION}-${HASH_STRATO} --file Dockerfile.multi ${FAKEROOT}
 	docker tag ${REPO_GHCR_URL}strato:${VERSION}-${HASH_STRATO} strato:${VERSION}-${HASH_STRATO}
@@ -441,6 +460,7 @@ strato: build_common
 strato_docker: build_common_docker
 	@echo Now building core-strato for docker...
 	cp -fr strato/extraFiles/* ${STRATODIR}
+	$(STAGE_BUILD_METADATA)
 	mkdir -p ${FAKEROOT}/usr/local/bin && install -m 755 bin/strato-logrotate ${FAKEROOT}/usr/local/bin/
 	docker build --target strato --tag ${REPO_GHCR_URL}strato:${VERSION}-${HASH_STRATO} --file Dockerfile.multi ${FAKEROOT}
 	docker tag ${REPO_GHCR_URL}strato:${VERSION}-${HASH_STRATO} strato:${VERSION}-${HASH_STRATO}
@@ -448,6 +468,7 @@ strato_docker: build_common_docker
 develop: build_common_fast
 	@echo Now building core-strato using --fast...
 	cp -fr strato/extraFiles/* ${STRATODIR}
+	$(STAGE_BUILD_METADATA)
 	mkdir -p ${FAKEROOT}/usr/local/bin && install -m 755 bin/strato-logrotate ${FAKEROOT}/usr/local/bin/
 	docker build --target strato --tag ${REPO_GHCR_URL}strato:${VERSION}-${HASH_STRATO} --file Dockerfile.multi ${FAKEROOT}
 	docker tag ${REPO_GHCR_URL}strato:${VERSION}-${HASH_STRATO} strato:${VERSION}-${HASH_STRATO}
@@ -455,6 +476,7 @@ develop: build_common_fast
 profile: build_common_profiled
 	@echo Now building core-strato using --profile...
 	cp -fr strato/extraFiles/* ${STRATODIR}
+	$(STAGE_BUILD_METADATA)
 	mkdir -p ${FAKEROOT}/usr/local/bin && install -m 755 bin/strato-logrotate ${FAKEROOT}/usr/local/bin/
 	docker build --target strato --tag ${REPO_GHCR_URL}strato:${VERSION}-${HASH_STRATO} --file Dockerfile.multi ${FAKEROOT}
 	docker tag ${REPO_GHCR_URL}strato:${VERSION}-${HASH_STRATO} strato:${VERSION}-${HASH_STRATO}
@@ -504,8 +526,8 @@ docker-compose:
 # with push-node-images; images a build did not make are skipped. The strato
 # image also gets a plain <ver> alias: bin/strato-up --prebuilt resolves it
 # from the VERSION file, and strato-setup inside it knows the other tags from
-# its BUILD_METADATA. The ECR services (vault, highway, bridge) are pushed
-# from their compose files with scripts/docker-push-ecr.sh.
+# the image's /etc/strato/BUILD_METADATA. The ECR services (vault, highway,
+# bridge) are pushed from their compose files with scripts/docker-push-ecr.sh.
 NODE_IMAGES = strato:$(VERSION)-$(HASH_STRATO) nginx:$(VERSION)-$(HASH_NGINX) apex:$(VERSION)-$(HASH_APEX) postgres:$(VERSION)-$(HASH_POSTGRES) postgrest:$(VERSION)-$(HASH_POSTGREST) prometheus:$(VERSION)-$(HASH_PROMETHEUS) smd:$(VERSION)-$(HASH_SMD) local-auth:$(VERSION)-$(HASH_LOCAL_AUTH) app-backend:$(VERSION)-$(HASH_APP_BACKEND) app-ui:$(VERSION)-$(HASH_APP_UI) app-nginx:$(VERSION)-$(HASH_APP_NGINX) history:$(VERSION)-$(HASH_HISTORY)
 
 push-node-images:
@@ -521,8 +543,9 @@ push-release-alias:
 	docker tag $(REPO_GHCR_URL)strato:$(VERSION)-$(HASH_STRATO) $(REPO_GHCR_URL)strato:$(RELEASE_TAG)
 	docker push $(REPO_GHCR_URL)strato:$(RELEASE_TAG)
 
-docker-build:
+docker-build: generate-version-file
 	cp -fr strato/extraFiles/* ${STRATODIR}
+	$(STAGE_BUILD_METADATA)
 	mkdir -p ${FAKEROOT}/usr/local/bin && install -m 755 bin/strato-logrotate ${FAKEROOT}/usr/local/bin/
 	docker build --target strato --tag ${REPO_GHCR_URL}strato:${VERSION}-${HASH_STRATO} --file Dockerfile.multi ${FAKEROOT}
 	docker tag ${REPO_GHCR_URL}strato:${VERSION}-${HASH_STRATO} strato:${VERSION}-${HASH_STRATO}
@@ -589,4 +612,5 @@ uninstall:
 	@rm -f $(HOME)/.local/bin/strato-authorize-operator
 	@rm -f $(HOME)/.local/bin/strato-setup
 	@rm -f $(HOME)/.local/bin/convoke
+	@rm -f $(HOME)/.local/share/strato/BUILD_METADATA
 	@echo "Done"
