@@ -1,10 +1,12 @@
 import { Check } from "lucide-react";
 import { TradePool, TradeQuote } from "@/interface";
 import { formatAmount, formatUnits } from "@/utils/numberUtils";
+import { RoutePath } from "@/components/swap/RoutePath";
 
 // ============================================================================
 // POOL SELECTOR
-// One card per pool the pair trades on (V2, stable, and every V3 fee tier).
+// One card per pool the pair trades on (V2, stable, and every V3 fee tier),
+// plus one per multi-hop route (its hop path shown under the label).
 // The pool quoting the best rate is auto-selected and labeled; the user can
 // still pick any other pool.
 // ============================================================================
@@ -13,6 +15,7 @@ const SUBTITLES: Record<TradePool["poolType"], string> = {
   v2: "Classic pool",
   stable: "Stable pool",
   v3: "Concentrated liquidity",
+  route: "Multi-hop route",
 };
 
 interface PoolSelectorProps {
@@ -101,6 +104,9 @@ export const PoolSelector = ({
                 ) : null}
               </div>
               <div className="text-[11px] text-muted-foreground mt-0.5">{SUBTITLES[pool.poolType]}</div>
+              {pool.route && (
+                <RoutePath route={pool.route} className="block text-[11px] text-muted-foreground mt-0.5 truncate" />
+              )}
               <div className="text-[11px] text-muted-foreground mt-1 truncate">{detailFor(pool)}</div>
             </button>
           );

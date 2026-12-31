@@ -39,7 +39,12 @@ router.get("/tokens/:tokenAddress/pairs", authHandler.authorizeRequest(), TradeC
  * @openapi
  * /trade/pools/{tokenAddress1}/{tokenAddress2}:
  *   get:
- *     summary: All pools that can trade the pair, normalized across pool types (V2, stable, V3 fee tiers)
+ *     summary: All pools that can trade the pair, normalized across pool types (V2, stable, V3 fee tiers), plus multi-hop routes
+ *     description: >
+ *       With a TokenRouter configured, two-hop routes through a hub token (default USDST) are listed too, as
+ *       poolType "route" with address "route:<pool1>:<pool2>" and their hops in `route` (pool, type, label,
+ *       oriented sides, fee). A route's sides are its first hop's input and last hop's output, feeBps sums the
+ *       hops, spotRateWad multiplies them, and TVL is the shallowest hop's.
  *     tags: [Trade]
  *     parameters:
  *       - name: tokenAddress1
@@ -55,7 +60,7 @@ router.get("/tokens/:tokenAddress/pairs", authHandler.authorizeRequest(), TradeC
  *           type: string
  *     responses:
  *       200:
- *         description: Normalized TradePool list (label, fee, oriented balances, spot and oracle rates, TVL)
+ *         description: Normalized TradePool list (label, fee, oriented balances, spot and oracle rates, TVL; hops for routes)
  */
 router.get("/pools/:tokenAddress1/:tokenAddress2", authHandler.authorizeRequest(true), TradeController.pools);
 
@@ -64,6 +69,10 @@ router.get("/pools/:tokenAddress1/:tokenAddress2", authHandler.authorizeRequest(
  * /trade/quote:
  *   get:
  *     summary: Exact quotes for a pair across every candidate pool, computed with each contract's own math
+ *     description: >
+ *       Route candidates (poolType "route", poolAddress "route:<pool1>:<pool2>") are quoted hop by hop; their
+ *       amountIn/amountOut are end to end, feeAmount is "0" and `route` carries each hop's amounts and fee.
+ *       A route is the best pool only when it beats every direct pool.
  *     tags: [Trade]
  *     parameters:
  *       - name: tokenIn
@@ -100,6 +109,9 @@ router.get("/quote", authHandler.authorizeRequest(true), TradeController.quote);
  * /trade/swap:
  *   post:
  *     summary: Execute a swap on any pool type; the pool address determines the contract call
+ *     description: >
+ *       A route id executes approve + TokenRouter.executeRouteWithActions; the hops, hub and parameters are
+ *       resolved server-side from the route's pools, and minAmountOut is the route's final minimum.
  *     tags: [Trade]
  *     requestBody:
  *       required: true
@@ -116,6 +128,7 @@ router.get("/quote", authHandler.authorizeRequest(true), TradeController.quote);
  *             properties:
  *               poolAddress:
  *                 type: string
+ *                 description: Pool address, or a route id ("route:<pool1>:<pool2>") from /trade/quote
  *               tokenIn:
  *                 type: string
  *               tokenOut:

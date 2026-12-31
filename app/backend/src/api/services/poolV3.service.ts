@@ -1241,6 +1241,55 @@ const fetchPoolTokens = async (
   return { token0: row.token0, token1: row.token1 };
 };
 
+/**
+ * The price limit for a swap that names none ("0" = contract default): the pool's
+ * outermost initialized tick instead of the tick-domain edge. Beyond that tick
+ * liquidity is zero, so the fill is identical either way — but the edge default lets a
+ * draining swap pin the price at ~2^±128 ("infinity"), where no position can ever be in
+ * range and the drained token can never be re-deposited. This is the same layer that
+ * owns the 0-default in canonical Uniswap (SwapRouter); explicit limits pass through.
+ * Also returns the ticks it read, for callers that simulate the swap.
+ */
+const defaultSwapPriceLimit = async (
+  accessToken: string,
+  raw: RawV3Pool,
+  zeroForOne: boolean
+): Promise<{ clamped: bigint; ticks: v3.TickData[] }> => {
+  const ticks = await fetchInitializedTicks(accessToken, raw.address);
+  const clamped = v3.clampedPriceLimit(ticks, zeroForOne);
+  if (clamped === null) throw new Error("Pool has no liquidity");
+  if (zeroForOne ? clamped >= BigInt(raw.sqrtPriceX96) : clamped <= BigInt(raw.sqrtPriceX96)) {
+    // would fail the contract's SPL require: every initialized tick is behind the price
+    const outSymbol = zeroForOne ? raw.token1._symbol : raw.token0._symbol;
+    throw new Error(
+      `No ${outSymbol} available: the pool's liquidity is entirely ${zeroForOne ? "above" : "below"} the current price`
+    );
+  }
+  return { clamped, ticks };
+};
+
+/**
+ * A current-factory pool's swap step for tokenIn -> tokenOut, for a TokenRouter route:
+ * its direction and the default price limit. null when the address is not a V3 pool
+ * recorded by the configured factory (the router only accepts those).
+ */
+export const getRouteSwapStep = async (
+  accessToken: string,
+  poolAddress: string,
+  tokenIn: string,
+  tokenOut: string
+): Promise<{ zeroForOne: boolean; sqrtPriceLimitX96: string } | null> => {
+  const raw = (await fetchRawPools(accessToken, { address: `eq.${normalizeAddress(poolAddress)}` }))[0];
+  if (!raw) return null;
+  const zeroForOne = raw.token0.address === tokenIn;
+  if (!zeroForOne && raw.token1.address !== tokenIn) throw new Error(`Token ${tokenIn} not found in pool ${raw.address}`);
+  if ((zeroForOne ? raw.token1.address : raw.token0.address) !== tokenOut) {
+    throw new Error(`Token ${tokenOut} not found in pool ${raw.address}`);
+  }
+  const { clamped } = await defaultSwapPriceLimit(accessToken, raw, zeroForOne);
+  return { zeroForOne, sqrtPriceLimitX96: clamped.toString() };
+};
+
 export const swap = async (
   accessToken: string,
   params: PoolV3SwapParams,
@@ -1256,24 +1305,9 @@ export const swap = async (
   // exact input: approve the input amount; exact output: approve the max input (amountLimit)
   const approvalAmount = specified > 0n ? specified.toString() : amountLimit;
 
-  // When the caller doesn't pick a price limit ("0" = contract default), clamp it to the
-  // pool's outermost initialized tick instead of the tick-domain edge. Beyond that tick
-  // liquidity is zero, so the fill is identical either way — but the edge default lets a
-  // draining swap pin the price at ~2^±128 ("infinity"), where no position can ever be in
-  // range and the drained token can never be re-deposited. This is the same layer that
-  // owns the 0-default in canonical Uniswap (SwapRouter); explicit limits pass through.
   let sqrtPriceLimitX96 = params.sqrtPriceLimitX96;
   if (!sqrtPriceLimitX96 || sqrtPriceLimitX96 === "0") {
-    const ticks = await fetchInitializedTicks(accessToken, poolAddress);
-    const clamped = v3.clampedPriceLimit(ticks, zeroForOne);
-    if (clamped === null) throw new Error("Pool has no liquidity");
-    if (zeroForOne ? clamped >= BigInt(raw.sqrtPriceX96) : clamped <= BigInt(raw.sqrtPriceX96)) {
-      // would fail the contract's SPL require: every initialized tick is behind the price
-      const outSymbol = zeroForOne ? raw.token1._symbol : raw.token0._symbol;
-      throw new Error(
-        `No ${outSymbol} available: the pool's liquidity is entirely ${zeroForOne ? "above" : "below"} the current price`
-      );
-    }
+    const { clamped, ticks } = await defaultSwapPriceLimit(accessToken, raw, zeroForOne);
     sqrtPriceLimitX96 = clamped.toString();
 
     // Exact output with no explicit limit means full fill (canonical SwapRouter

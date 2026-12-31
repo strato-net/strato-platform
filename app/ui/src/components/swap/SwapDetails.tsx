@@ -4,12 +4,15 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { SWAP_CALLS } from "@/lib/constants";
 import NetworkFee from "@/components/NetworkFee";
 import { LoadingSpinner } from "@/components/swap/TokenInputPanel";
+import { RoutePath } from "@/components/swap/RoutePath";
+import { TradeRouteLeg } from "@/interface";
 
 // ============================================================================
 // SWAP DETAILS
 // Exchange rate (with oracle spot reference), transaction fee, price impact,
 // and warnings — one rendering path for every pool type, fed by the quote.
-// The routing pool itself is shown by the widget's collapsible Pool row.
+// The routing pool itself is shown by the widget's collapsible Pool row; a
+// multi-hop route also lists its hops here.
 // ============================================================================
 interface SwapDetailsProps {
   tokenInSymbol: string;
@@ -20,6 +23,8 @@ interface SwapDetailsProps {
   invertedOracleExchangeRate?: string;
   priceImpact: number | null;
   warnings: string[];
+  /** hops of the active multi-hop route, if the trade is routed */
+  route?: TradeRouteLeg[];
   /** slippage control slot */
   children?: ReactNode;
 }
@@ -33,6 +38,7 @@ export const SwapDetails = ({
   invertedOracleExchangeRate,
   priceImpact,
   warnings,
+  route,
   children,
 }: SwapDetailsProps) => (
   <div className="flex flex-col gap-3 bg-muted/50 p-3 md:p-4 rounded-lg border border-border">
@@ -96,6 +102,19 @@ export const SwapDetails = ({
       <p className="text-yellow-600 text-sm mt-1">
         ⚠️ High price impact — you may receive fewer tokens than expected.
       </p>
+    )}
+
+    {route && (
+      <div className="flex flex-col md:flex-row md:justify-between gap-1 text-sm">
+        <span className="text-muted-foreground">Route</span>
+        <span className="flex flex-col md:items-end gap-0.5 text-xs md:text-sm">
+          {route.map((leg) => (
+            <span key={leg.poolAddress} className="font-medium">
+              {leg.poolLabel} · <RoutePath route={[leg]} />
+            </span>
+          ))}
+        </span>
+      </div>
     )}
 
     {warnings.map((warning) => (

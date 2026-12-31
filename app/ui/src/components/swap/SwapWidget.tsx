@@ -206,8 +206,9 @@ const SwapWidget = ({ userRewards, guestMode = false }: SwapWidgetProps) => {
     warnings.push("No pool can fill this trade right now — try a smaller amount.");
   }
 
+  // a routed trade reaches each pool through the TokenRouter, so it earns no pool's swap rewards
   const rewardsActivity = useMemo(() => {
-    if (!activePool || activePool.poolType === "v3") return null;
+    if (!activePool || (activePool.poolType !== "v2" && activePool.poolType !== "stable")) return null;
     return userRewards?.activities?.find(
       (a) => a.activity.sourceContract?.toLowerCase() === activePool.address.toLowerCase()
     ) ?? null;
@@ -283,6 +284,7 @@ const SwapWidget = ({ userRewards, guestMode = false }: SwapWidgetProps) => {
         invertedOracleExchangeRate={invertedOracleExchangeRate}
         priceImpact={priceImpact}
         warnings={warnings}
+        route={activeQuote?.route ?? activePool?.route}
       >
         {/* Pool routing — automatic by default (best rate); the selector is
             advanced, opt-in UI so casual users never have to think about pools */}
@@ -358,6 +360,7 @@ const SwapWidget = ({ userRewards, guestMode = false }: SwapWidgetProps) => {
         invertedExchangeRate={invertedExchangeRate}
         isHighPriceImpact={(priceImpact ?? 0) >= 5}
         toAmountMin={formatAmount(formatUnits(minAmountOutWei.toString()))}
+        route={activeQuote?.route ?? activePool?.route}
         onConfirm={handleSwap}
         isLoading={tradeSwap.isPending}
       />

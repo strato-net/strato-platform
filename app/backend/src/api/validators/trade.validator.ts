@@ -1,5 +1,6 @@
 import Joi from "joi";
 import { validateAddressField, numericStringField } from "./common.validators";
+import { TRADE_ROUTE_ID_PATTERN } from "../../config/swapConstants";
 
 export function validateTradeTokenArgs(args: any) {
   const schema = Joi.object({
@@ -43,7 +44,14 @@ export function validateTradeQuoteArgs(args: any) {
 
 export function validateTradeSwapArgs(args: any) {
   const schema = Joi.object({
-    poolAddress: validateAddressField("poolAddress").required(),
+    // a pool address, or a multi-hop route id from /trade/quote ("route:<pool1>:<pool2>")
+    poolAddress: Joi.alternatives()
+      .try(Joi.string().trim().pattern(TRADE_ROUTE_ID_PATTERN), validateAddressField("poolAddress"))
+      .required()
+      .messages({
+        "alternatives.match": `"poolAddress" must be a pool address or a route id (route:<pool>:<pool>)`,
+        "any.required": `"poolAddress" is required`,
+      }),
     tokenIn: validateAddressField("tokenIn").required(),
     tokenOut: validateAddressField("tokenOut").required(),
     amountIn: numericStringField("amountIn").required(),

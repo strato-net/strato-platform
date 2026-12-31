@@ -7,8 +7,9 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { SwapToken } from "@/interface";
+import { SwapToken, TradeRouteLeg } from "@/interface";
 import { LoadingSpinner } from "@/components/swap/TokenInputPanel";
+import { RoutePath } from "@/components/swap/RoutePath";
 
 // ============================================================================
 // CONFIRM TRADE DIALOG
@@ -24,6 +25,8 @@ interface SwapConfirmDialogProps {
   invertedExchangeRate?: string;
   isHighPriceImpact: boolean;
   toAmountMin: string;
+  /** hops of a multi-hop route, if the trade is routed */
+  route?: TradeRouteLeg[];
   onConfirm: () => void;
   isLoading: boolean;
 }
@@ -39,6 +42,7 @@ export const SwapConfirmDialog = ({
   invertedExchangeRate,
   isHighPriceImpact,
   toAmountMin,
+  route,
   onConfirm,
   isLoading
 }: SwapConfirmDialogProps) => (
@@ -78,6 +82,12 @@ export const SwapConfirmDialog = ({
             )}
           </span>
         </div>
+        {route && (
+          <div className="flex justify-between items-start gap-2">
+            <span className="text-sm md:text-base text-muted-foreground flex-shrink-0">Route:</span>
+            <RoutePath route={route} className="font-semibold text-xs md:text-sm text-right break-words" />
+          </div>
+        )}
         {isHighPriceImpact && (
           <div className="text-yellow-600 text-xs md:text-sm mt-2">
             ⚠️ High price impact — you may receive fewer tokens than expected.

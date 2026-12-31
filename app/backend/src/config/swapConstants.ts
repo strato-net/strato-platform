@@ -68,3 +68,18 @@ export const SWAP_HISTORY_SELECT_FIELDS = [
   "amountOut::text",
   "pool:BlockApps-Pool(tokenA:tokenA_fkey(address,symbol:_symbol),tokenB:tokenB_fkey(address,symbol:_symbol),isStable)"
 ] as const;
+
+// ============================================================================
+// MULTI-HOP ROUTES (TokenRouter)
+// ============================================================================
+
+/** Route id carried in a trade's poolAddress: "route:<pool1>:<pool2>" (two hops) */
+export const TRADE_ROUTE_ID_PREFIX = "route:";
+export const TRADE_ROUTE_ID_PATTERN = /^route(:(0x)?[0-9a-fA-F]{40}){2}$/;
+
+/** RouterTypes.RouteAction ordinals sent in RouteStepData.action */
+export const ROUTE_ACTION = {
+  SWAP_V2: 1,
+  SWAP_STABLE: 2,
+  SWAP_V3: 3,
+} as const;
