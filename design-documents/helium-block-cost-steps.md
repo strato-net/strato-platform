@@ -57,15 +57,16 @@ Helium is network ID 114784819836269.
 
 ### Proven by code
 
-Two pieces of per-block node work start at 250,000.
+Two pieces of node work that decide nothing start at 250,000.
 
-- **Receipts were built twice per block.** From the receipts-root fork the
-  verifier builds one `Receipt` per transaction to check the header's root, and
-  `addBlock` built the same list again for the indexer's `RanBlock` event.
+- **Receipts were built twice for every block.** From the receipts-root fork
+  the verifier builds one `Receipt` per transaction to check the header's root,
+  and `addBlock` built the same list again for the indexer's `RanBlock` event.
   Building a receipt (`txRunResultToReceipt`,
   `strato/core/vm-tools/src/Blockchain/Bagger/Transactions.hs:589`) walks every
-  event arg through `valueToTypedArg`, reading the IORefs of aggregate args, so
-  the second walk was pure waste. **Removed here**: see "Changes made".
+  event of the transaction and every arg through `valueToTypedArg`, reading the
+  IORef of each element of an aggregate arg, so the second walk was pure waste.
+  **Removed here**: see "Changes made".
 - **A shadow derivation of the consensus changes ran every block.** While
   staking is active and the consensus-from-state fork is not, i.e. helium
   blocks 250,000 to 1,199,999 and forktest blocks below 10,000,
@@ -80,18 +81,24 @@ Two pieces of per-block node work start at 250,000.
   same height), and neither did networks without staking. **Now off by
   default**: see "Changes made".
 
-Both are per-block constants. Neither scales with the number of transactions,
-so neither can account for a ×2.9 rise in Other tx or ×2.0 in Storage.
+The two scale differently. The shadow derivation is a fixed cost per block:
+1 + 2n reads whatever the block holds, so it cannot account for a ×2.9 rise in
+Other tx or ×2.0 in Storage. The duplicate receipt build was not a fixed cost:
+it grew with the number of transactions in the block and with the number and
+size of each transaction's events and aggregate args, so it grew with the
+workload. How much of the 250k→300k rise it made up, and which benchmark
+column timed it, is **unmeasured**; it is not ruled out.
 
-Nothing else fork-gated at 250,000 or 300,000 runs per transaction. The
-300,000 changes select whose events carry stake weights and fold the
-block-reward call's events into the first receipt, both per block.
+Apart from receipt building, nothing fork-gated at 250,000 or 300,000 runs per
+transaction. The 300,000 changes select whose events carry stake weights and
+fold the block-reward call's events into the first receipt, both per block.
 
 ### Not provable without data
 
 The columns that moved most, Other tx (0.64 → 1.83) and Storage (1.08 → 2.23),
-are transaction execution and storage-trie writes, and no fork-gated code runs
-there. An earlier profile of helium around block 105k
+are transaction execution and storage-trie writes. Apart from the receipt walk
+above, whose column is not known, no fork-gated code runs there. An earlier
+profile of helium around block 105k
 (`strato-platform-private`: `strato/VM/SolidVM/solid-vm-native/notes/VM_SPEEDUP_NOTES.md`)
 found per-transaction cost uniform (0.538 ms/tx, with only 32 of 182k
 transactions above 50 ms) and `flushMemStorageDB` at 0.738 ms/block, growing
@@ -101,9 +108,9 @@ block, between 250k and 300k. DeFi contracts going live in that range would
 explain it; that is a guess.
 
 **Unmeasured**: the benchmark has no transactions/block or storage-writes/block
-column, so how much of the step is workload cannot be stated. The two
-per-block items above are expected to be a small part of it; their size is
-also unmeasured.
+column, so how much of the step is workload cannot be stated. The size of the
+two items above is also unmeasured: the shadow derivation is expected to be
+small, and the duplicate receipt build grew with the same workload.
 
 ## Step 2: 900,000 → 950,000 (Total 6.18 → 17.19)
 
@@ -118,55 +125,78 @@ calls is the same before and after 900,000; what they execute is on-chain
 contract code.
 
 On helium that contract is a FeeRouter. Its activation is 900,000
-(`networks.js:9`). Reading the source on develop
-(`app/contracts/concrete/Staking/FeeRouter.sol`):
+(`networks.js:9`). The runbook
+(`app/contracts/deploy/RUNBOOK-strato-gas-activation.md:17`) has
+HeliumFeeRouterV6 installed from block 863930, after V5 (858387) and V4
+(803253). So the windows just below 900,000 already run the router, on its
+pre-activation path, and that is the baseline to compare activation against.
+DeciderState's own `payFees`
+(`strato/core/strato-genesis/resources/strato/DeciderState.sol:38-47`: one
+voucher `burn` attempt, else one USDST `transfer`) is the baseline only before
+the first router install (V4 at 803253 per the runbook; earlier installs not
+checked). The rest of this section reads the source on develop
+(`app/contracts/concrete/Staking/FeeRouter.sol`).
 
-Before activation `payFees` (`FeeRouter.sol:305`) charges what
-`DeciderState.payFees` charges
-(`strato/core/strato-genesis/resources/strato/DeciderState.sol:38-47`), one
-voucher `burn` attempt and otherwise one USDST `transfer`, plus the
-`_staking()` lookup, the two events and `staking.processBlock()` listed below.
+**Before activation (863930 to 899,999)**, per transaction, `payFees`
+(`FeeRouter.sol:305`) runs:
 
-From activation, per transaction, for a payer without a voucher:
-
-- a voucher `burn` try (`:319`) that reverts for most payers;
 - `_staking()` (`:121-129`): governance `stakingContract()` inside a try;
-- `getImplContract()` on DeciderState, twice (`:333` and `:356`);
-- `stratoFeeQuote()` on the router and STRATO `balanceOf`;
-- if the payer holds enough STRATO: `approve`, then `sinkFee` (a call into the
-  router, which does `transferFrom`);
-- otherwise `_buyStratoShortfall` (`:384-390`): USDST `allowance`, `approve`
-  (whose cap `_maxShortfallInput` calls `token0()` and `quoteGasExactOutput`),
-  `buyAndSinkFee` (`:395-418`: `getImplContract`, `_maxShortfallInput` again,
-  `balanceOf`, `transferFrom`, `approve`, `token0()`, a full
-  concentrated-liquidity `pool.swap`, `approve(0)`, a refund `transfer`), and
-  an `approve` back to the old allowance;
-- two events, `FeePaid` and `GasFeeReceipt` (`:355-356`);
-- `staking.processBlock()` (`:358-362`) on every transaction. In
-  `StratoStaking.sol` it runs `_syncFees` (`:1646`, a USDST `balanceOf`) each
-  time, and `_processPrevBlock` and `_payProduction` (`:1675`, `:1698`) once
-  per block.
+- a voucher `burn` try (`:319`) that reverts for most payers;
+- otherwise one USDST `transfer` to the fee collector, as DeciderState charges;
+- two events, `FeePaid` and `GasFeeReceipt` (`:355-356`); the second calls
+  `getImplContract()` on DeciderState once;
+- `staking.processBlock()` (`:358-362`). In `StratoStaking.sol` it runs
+  `_syncFees` (`:1646`, a USDST `balanceOf`) each time, and `_processPrevBlock`
+  and `_payProduction` (`:1675`, `:1698`) once per block.
 
-From activation, per block, `FeeRouter.payBlockRewards` (`:193-200`):
+Per block, the node calls `getImplContract` and then the router's
+`payBlockRewards` (`:193-200`), which latches `lastRewardedBlock` and returns
+at `!_active()`.
+
+**What activation adds**, per transaction, for a payer without a voucher:
+
+- a second `getImplContract()` (`:333`), `stratoFeeQuote()` on the router and
+  STRATO `balanceOf`;
+- in place of the one USDST `transfer`, either
+  - if the payer holds enough STRATO: `approve`, then `sinkFee` (a call into
+    the router, which does `transferFrom`); or
+  - otherwise `_buyStratoShortfall` (`:384-390`): USDST `allowance`, `approve`
+    (whose cap `_maxShortfallInput` calls `token0()` and
+    `quoteGasExactOutput`), `buyAndSinkFee` (`:395-418`: `getImplContract`,
+    `_maxShortfallInput` again, `balanceOf`, `transferFrom`, `approve`,
+    `token0()`, a full concentrated-liquidity `pool.swap`, `approve(0)`, a
+    refund `transfer`), and an `approve` back to the old allowance.
+
+Per block, activation adds to `payBlockRewards`:
 
 - `_quoteStratoFee` / `_priceStratoFee` (`:210-259`), the pool TWAP: `token0`,
   `token1`, `decimals` twice, `liquidity`, `observe`, `getSqrtRatioAtTick`;
-- `_payBlockReward` (`:267-303`): the `_staking()` lookup, `stratoToken()`,
-  `approve`, and `creditBlockReward`, which on develop begins
-  `require(false, "SS: block reward disabled")` (`StratoStaking.sol:1497`). It
-  reverts, is caught, and no reward is paid, every block. The runbook
-  (`app/contracts/deploy/RUNBOOK-strato-gas-activation.md:17`, `:146`) says
-  helium has paid no block reward since 858387.
+- `_payBlockReward` (`:267-303`), which returns at once when `_blockReward()`
+  is 0. The runbook describes V6 as paying no block reward, and
+  `--block-reward 0` switches rewards off "as on helium"
+  (`RUNBOOK-strato-gas-activation.md:116`; `gen-feerouter-source.js` then
+  emits a `_blockReward()` override). So on helium the reward path most likely
+  stops at that check. Only with a nonzero reward does it go on to the
+  `_staking()` lookup, `stratoToken()`, `approve` and `creditBlockReward`,
+  which on develop's StratoStaking begins `require(false, "SS: block reward
+  disabled")` (`StratoStaking.sol:1497`), so it would revert and be caught
+  every block. **Not checked**: the deployed router's `_blockReward()` value.
 
 The earlier profile put `payBlockRewards` at about 3% of wall time when it was
-the DeciderState path (two VM calls per block); it is now a dozen or more.
+the DeciderState path (two VM calls per block). With an activated router and a
+zero reward it is those two calls plus the seven TWAP calls; with a nonzero
+reward, four more.
 
-Counting the calls listed: from activation a fee costs about a dozen internal
-calls when the payer holds the STRATO, and twenty or more, one of them a full
-pool swap, when it does not, against the one or two of the legacy path. A
-fixed extra cost per transaction of that size is consistent with Fees+rew
-jumping and then staying high (4.08, 7.18, 6.09). **Unmeasured**: the time per
-call and the share of payers on each path.
+Counting the calls listed: the pre-activation router already makes about six
+internal calls per fee (`stakingContract`, `burn`, `transfer`,
+`getImplContract`, `processBlock`, `balanceOf`). When the payer holds the
+STRATO, activation adds six (`getImplContract`, `stratoFeeQuote`, `balanceOf`,
+`approve`, `sinkFee` and its `transferFrom`) and drops the `transfer`, five
+more in all. When it does not, activation adds fifteen or more, one of them a
+full pool swap. Per block it adds the seven TWAP calls, plus the reward calls
+only if the reward is nonzero. An extra cost per transaction of that size is
+consistent with Fees+rew jumping and then staying high (4.08, 7.18, 6.09).
+**Unmeasured**: the time per call and the share of payers on each path.
 
 **Which code was read.** The call inventory above is the FeeRouter source on
 develop. Helium executes the bytes that were installed at each height. The
@@ -238,19 +268,21 @@ payload are unchanged, so there is no fork height and no upgrade order.
    blocks below 10,000 no longer log `consensusFromState/shadow` "events and
    state disagree" warnings. Anyone who wants that rehearsal turns the flag on.
 
-**Expected gain, unmeasured**: one receipt walk per block from 250,000, and
-1 + 2n governance reads per block for helium 250,000–1,199,999. Neither
-explains either step on its own.
+**Expected gain, unmeasured**: one receipt walk per block from 250,000, whose
+cost grows with the block's transactions and events, and 1 + 2n governance
+reads per block for helium 250,000–1,199,999. Neither is expected to explain
+either step on its own.
 
 ## What this means
 
 Step 1 is, as far as the code shows, workload: blocks from about 300k carry
-more execution and more storage writes, plus two per-block costs that are now
-gone. Step 2 is mostly the fee contract that activates at 900,000: from then
-on every transaction pays through a FeeRouter that makes a dozen to twenty or
-more internal calls, and that is fixed by chain history. The 950k Other-tx
-spike is a separate, transient workload. All three workload claims wait on the
-measurements below.
+more execution and more storage writes. Two costs that are now gone came on
+top: a fixed shadow read per block, and a second receipt walk that grew with
+that workload. Step 2 is mostly the fee contract that activates at 900,000:
+from then on every fee runs the router's STRATO path, about five more internal
+calls than before activation or fifteen or more with a pool swap, and that is
+fixed by chain history. The 950k Other-tx spike is a separate, transient
+workload. All three workload claims wait on the measurements below.
 
 ## How to confirm
 
@@ -265,8 +297,9 @@ Commands and timers to run against the replay dataset; no results here.
    between 940k and 960k and group the slowest transactions by target
    contract and function.
 3. **Check the deployed router.** Read DeciderState's `currentFeeContract` at a
-   block in each window from 850k to 1.15M and compare the code hash with
-   develop's FeeRouter. Note the window alignment while at it.
+   block in each window from 850k to 1.15M, compare the code hash with
+   develop's FeeRouter, and read that router's `blockReward()`. Note the window
+   alignment while at it.
 4. **A/B the two node changes.** Replay the 250k–300k and 900k–950k windows on
    develop before and after this change (and with `--shadowConsensusFromState`
    on), to put a number on what they saved.
@@ -276,11 +309,19 @@ Commands and timers to run against the replay dataset; no results here.
 Each needs a deployment decision and is not done here.
 
 - Read `getImplContract` once in `FeeRouter.payFees` instead of twice.
-- Stop calling `creditBlockReward` while the block reward is disabled (or make
-  `_blockReward()` return 0 on such networks), saving the `stratoToken`,
-  `approve` and reverting call every block.
-- Make `StratoStaking.processBlock`'s `_syncFees` a once-per-block read instead
-  of a `balanceOf` on every transaction.
+- For a router with a nonzero block reward (upquark, or a future helium
+  router), stop calling `creditBlockReward` while staking has the reward
+  disabled, or set `_blockReward()` to 0 there. That saves the `stratoToken`,
+  `approve` and reverting call every block. Helium's V6 already returns 0,
+  according to the runbook.
+- Cutting the per-transaction USDST `balanceOf` in `StratoStaking._syncFees`
+  needs block-aware settlement that keeps fee attribution unchanged.
+  `_syncFees` credits `balance - trackedUsdst` to `block.proposer` at the time
+  of the call (`StratoStaking.sol:1646-1668`). Gating it to once per block as it
+  stands would credit USDST received after the first sync to the next block's
+  proposer. One option is to settle the previous block's receipts to
+  `block.prevProposer` at the next block's first `processBlock`, next to
+  `_processPrevBlock` and `_payProduction`.
 
 These only help blocks sealed after the upgrade; replay of 900,000–1,150,000
 does not change.
