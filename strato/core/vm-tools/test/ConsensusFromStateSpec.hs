@@ -1,3 +1,7 @@
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE GeneralizedNewtypeDeriving #-}
+{-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
@@ -8,8 +12,10 @@ module ConsensusFromStateSpec (spec) where
 
 import Blockchain.Bagger (MineTransactions, TxMiningResult (..), discardsRewardRun, getBaggerState, makeNewBlock, processNewBestBlock, putBaggerState)
 import qualified Blockchain.Bagger.BaggerState as B
-import Blockchain.Bagger.Transactions (TransactionFailureCause (..), TxRunResult (..), blockConsensusDeltas, consensusDeltasFromHeld, consensusOutcome, governanceValidatorsAndStakes, shadowMismatch)
-import Blockchain.DB.SolidStorageDB (putSolidStorageKeyVal')
+import BlockApps.Logging (MonadLogger (..))
+import Blockchain.Bagger.Transactions (ConsensusDeltaSource (..), TransactionFailureCause (..), TxRunResult (..), blockConsensusDeltas, consensusDeltaSource, consensusDeltasBy, consensusDeltasFromHeld, consensusOutcome, governanceValidatorsAndStakes, shadowMismatch)
+import Blockchain.DB.RawStorageDB (RawStorageKey, RawStorageValue)
+import Blockchain.DB.SolidStorageDB (HasSolidStorageDB, putSolidStorageKeyVal')
 import Blockchain.Data.BlockHeader
 import Blockchain.Data.ExecResults (ExecResults (..), solidvmErrorResults)
 import Blockchain.Data.RLP (rlpDecode, rlpDeserialize)
@@ -20,11 +26,13 @@ import Blockchain.Strato.Model.ExtendedWord (Word256)
 import Blockchain.Strato.Model.Keccak256 (hash)
 import Blockchain.Strato.Model.StateRoot (StateRoot)
 import Blockchain.Strato.Model.Validator
+import Blockchain.VMOptions (flags_shadowConsensusFromState)
 import Blockchain.VMContext (ContextM, evalMemContextM, flushMemDBs, startFromStateRoot, withCurrentBlockHash)
 import Control.Monad (forM_)
 import qualified Control.Monad.Change.Alter as A
 import Control.Monad.Composable.Base (runEff, withNoLogger)
 import Control.Monad.IO.Class (liftIO)
+import Control.Monad.State.Strict (State, gets, modify', runState)
 import qualified Data.ByteString.Base16 as B16
 import qualified Data.ByteString.Char8 as BC
 import qualified Data.Map as M
@@ -51,15 +59,37 @@ applied inForce stakes held =
 
 -- | Governance's validators and weights, written where the node reads them
 -- ('governanceValidatorsAndStakes').
-writeGovernance :: [(Validator, Integer)] -> ContextM ()
+writeGovernance :: HasSolidStorageDB m => [(Validator, Integer)] -> m ()
 writeGovernance held = do
   put [Field "validators", Field "length"] (BInteger . fromIntegral $ length held)
   forM_ (zip [0 :: Int ..] held) $ \(i, (Validator v, w)) -> do
     put [Field "validators", Index (BC.pack $ show i)] (BAddress v)
     put [Field "validatorStake", Index (BC.pack $ show v)] (BInteger w)
   where
-    put :: [StoragePathPiece] -> BasicValue -> ContextM ()
     put path = putSolidStorageKeyVal' (Address 0x100) (StoragePath path)
+
+-- | Storage held in a map, with every read and every line logged counted, so a
+-- test can see whether a derivation touched governance at all.
+newtype Counted a = Counted (State (M.Map RawStorageKey RawStorageValue, Int, Int) a)
+  deriving (Functor, Applicative, Monad)
+
+instance A.Alters RawStorageKey RawStorageValue Counted where
+  lookup _ k = Counted $ do
+    modify' (\(m, reads', logged) -> (m, reads' + 1, logged))
+    gets (\(m, _, _) -> M.lookup k m)
+  insert _ k v = Counted $ modify' (\(m, reads', logged) -> (M.insert k v m, reads', logged))
+  delete _ k = Counted $ modify' (\(m, reads', logged) -> (M.delete k m, reads', logged))
+
+instance MonadLogger Counted where
+  monadLoggerLog _ _ _ _ = Counted $ modify' (\(m, reads', logged) -> (m, reads', logged + 1))
+
+-- | Run @body@ with governance holding @held@: its result, the storage reads
+-- it made and the lines it logged.
+runCounted :: [(Validator, Integer)] -> Counted r -> (r, Int, Int)
+runCounted held body =
+  let Counted run = writeGovernance held >> Counted (modify' (\(m, _, _) -> (m, 0, 0))) >> body
+      (r, (_, reads', logged)) = runState run (M.empty, 0, 0)
+   in (r, reads', logged)
 
 -- | A transaction as the builder holds it. Nothing here executes it.
 transfer :: OutputTx
@@ -223,6 +253,43 @@ spec = do
       let fromEvents = (toDelta [] [], M.fromList [(b, 0)])
       shadowMismatch inForce stakes fromEvents (fromState [(a, 10), (b, 0), (c, 30)]) `shouldBe` Nothing
       snd (consensusOutcome inForce stakes fromEvents) `shouldBe` M.fromList [(a, 10), (c, 30)]
+
+  describe "the consensus changes before the fork" $ do
+    let inForce = S.fromList [a, b]
+        stakes = M.fromList [(a, 100), (b, 100)]
+        -- governance re-weighed b; the block's events added d, which state does not hold
+        held = [(a, 100), (b, 300)]
+        published = (solidvmErrorResults undefined) {erException = Nothing, erNewValidators = [d], erStakeUpdates = M.fromList [(d, 1000)]}
+        trrs = [TxRunResult transfer (Right published) 0 M.empty M.empty []]
+        derive source = runCounted held $ consensusDeltasBy source 1000 inForce stakes trrs
+        fromEvents (vd, sd) = do
+          fromDelta vd `shouldBe` ([d], [])
+          sd `shouldBe` M.fromList [(d, 1000)]
+
+    it "are the events' and read no governance storage unless the node asks for the comparison" $ do
+      flags_shadowConsensusFromState `shouldBe` False
+      consensusDeltaSource True False flags_shadowConsensusFromState `shouldBe` DeltasFromEvents
+      let (deltas, reads', logged) = derive DeltasFromEvents
+      fromEvents deltas
+      reads' `shouldBe` 0
+      logged `shouldBe` 0
+
+    it "are the same with the comparison on, which reads governance and reports the disagreement" $ do
+      consensusDeltaSource True False True `shouldBe` DeltasFromEventsShadowed
+      let (deltas, reads', logged) = derive DeltasFromEventsShadowed
+      fromEvents deltas
+      reads' `shouldBe` 1 + 2 * length held -- validators.length, then each entry and its weight
+      logged `shouldBe` 1
+
+    it "come from state from the fork and from events before staking, whatever the flag says" $ do
+      forM_ [False, True] $ \shadow -> do
+        consensusDeltaSource True True shadow `shouldBe` DeltasFromState
+        forM_ [False, True] $ \fork -> consensusDeltaSource False fork shadow `shouldBe` DeltasFromEvents
+      let ((vd, sd), reads', logged) = derive DeltasFromState
+      fromDelta vd `shouldBe` ([], [])
+      sd `shouldBe` M.fromList [(b, 300)]
+      reads' `shouldBe` 1 + 2 * length held
+      logged `shouldBe` 0
 
   describe "a run that was to pay the block rewards" $ do
     it "is thrown away when it failed without running a transaction" $

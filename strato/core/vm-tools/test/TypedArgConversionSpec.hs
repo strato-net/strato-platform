@@ -6,12 +6,15 @@ module TypedArgConversionSpec (spec) where
 
 import Blockchain.Bagger.Transactions
 import Blockchain.Data.ExecResults
+import Blockchain.Data.RLP (rlpEncode, rlpSerialize)
 import Blockchain.Data.Receipt
 import qualified Blockchain.Data.TXOrigin as TO
 import Blockchain.Data.TransactionDef (Transaction (..))
 import Blockchain.Model.WrappedBlock (OutputTx (..))
 import Blockchain.Strato.Model.Address (Address)
 import Blockchain.Strato.Model.Keccak256 (zeroHash)
+import Blockchain.Verification (receiptsVerificationValue)
+import qualified Control.Monad.Composable.StateDB as MP
 import Data.IORef (newIORef)
 import qualified Data.Map as M
 import qualified Data.Set as S
@@ -179,3 +182,37 @@ spec = do
       case receiptLogs rec of
         [log_] -> rlogArgs log_ `shouldBe` [TAArray [TAInt 11, TAInt 22]]
         _ -> expectationFailure "expected exactly one log"
+
+  describe "blockReceipts" $ do
+    it "builds no receipts before the receipts-root fork" $ do
+      rs <- blockReceipts False [successTrr, successTrr]
+      rs `shouldBe` []
+      receiptsVerificationValue rs `shouldBe` MP.emptyTriePtr
+
+    it "builds one receipt per transaction from the fork, in order" $ do
+      ref <- newIORef (SInteger 7)
+      let ev =
+            Event
+              { evTxHash = zeroHash,
+                evTxSender = testAddr,
+                evContractName = "C",
+                evContractAddress = testAddr,
+                evName = "Sent",
+                evArgs = [("ids", SArray undeterminedType (V.fromList [Variable undeterminedType ref])), ("to", SAddress 0xdead False)],
+                evTopics = []
+              }
+          emitting = successTrr {trrResult = Right (successResults {erEvents = [ev]})}
+          failed = successTrr {trrResult = Left (TFNonceMismatch 0 1 (makeOutputTx 21000))}
+          trrs = [emitting, failed, successTrr]
+      rs <- blockReceipts True trrs
+      rs
+        `shouldBe` [ Receipt ReceiptSuccess 16000 [ReceiptLog testAddr "Sent" [TAArray [TAInt 7], TAAddress 0xdead]],
+                     Receipt ReceiptFailure 21000 [],
+                     Receipt ReceiptSuccess 16000 []
+                   ]
+      -- the one list gives the header's root and the indexer's bytes exactly
+      -- as building the receipts once for each did
+      perTx <- traverse txRunResultToReceipt trrs
+      receiptsVerificationValue rs `shouldBe` receiptsVerificationValue perTx
+      indexerBytes <- traverse (fmap (rlpSerialize . rlpEncode) . txRunResultToReceipt) trrs
+      map (rlpSerialize . rlpEncode) rs `shouldBe` indexerBytes

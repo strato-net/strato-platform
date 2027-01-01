@@ -43,6 +43,7 @@ import Blockchain.Data.AddressStateDB
 import Blockchain.Data.Block
 import Blockchain.Data.BlockHeader
 import Blockchain.Data.RLP (rlpEncode, rlpSerialize)
+import Blockchain.Data.Receipt (Receipt)
 import Blockchain.Data.BlockSummary
 import Blockchain.Data.ProposalFacts (ProposalFacts (..))
 import Blockchain.Data.DataDefs
@@ -225,8 +226,13 @@ addBlock b@OutputBlock {obBlockData = bd, obReceiptTransactions = otxs} =
 
         trrs <- addBlockTransactions b proposer
 
+        -- Built once: the receipts-root check and the RanBlock payload below
+        -- both read this list.
+        let blockNum = number bd
+        receipts <- blockReceipts (isReceiptsRootForkActive blockNum) trrs
+
         postRewardSR <- A.lookup (A.Proxy @MP.StateRoot) (Nothing :: Maybe Word256)
-        verifyBlockResult <- verifyBlock (outputBlockToBlock b) (trrs, postRewardSR) bSum
+        verifyBlockResult <- verifyBlockWithReceipts (outputBlockToBlock b) (trrs, postRewardSR) receipts bSum
         case verifyBlockResult of
           failures@(_:_) -> do
             P.incCounter vmBlocksInvalid
@@ -248,22 +254,36 @@ addBlock b@OutputBlock {obBlockData = bd, obReceiptTransactions = otxs} =
             -- receipts (matching the empty-trie sentinel in the header);
             -- post-fork blocks carry the real receipts that combine to give
             -- the header's receiptsRoot.
-            let blockNum = number $ obBlockData b
-            receiptsBytes <-
-              if not flags_disableSqlIndexing && isReceiptsRootForkActive blockNum
-                then traverse (fmap (rlpSerialize . rlpEncode) . txRunResultToReceipt) trrs
-                else pure []
+            let receiptsBytes =
+                  if flags_disableSqlIndexing
+                    then []
+                    else map (rlpSerialize . rlpEncode) receipts
             emitOut . OutIndexEvent $ RanBlock b receiptsBytes
             pure []
 
--- TODO: If we add more verifications, refactor tuple into a proper data type
+-- | Check a block against the results of running its transactions, building
+-- the receipts its header commits to. 'addBlock', which needs the receipts
+-- again for the indexer, builds them once and calls 'verifyBlockWithReceipts'.
 verifyBlock ::
   (HasStateDB m, HasSolidStorageDB m, MonadLogger m, MonadIO m) =>
   Block ->
   ([TxRunResult], Maybe MP.StateRoot) ->
   BlockSummary ->
   m [BlockVerificationFailureDetails]
-verifyBlock b@Block{blockBlockData = bh} (trrs, derivedSR) parentBSum = do
+verifyBlock b@Block{blockBlockData = bh} results@(trrs, _) parentBSum = do
+  receipts <- blockReceipts (isReceiptsRootForkActive $ number bh) trrs
+  verifyBlockWithReceipts b results receipts parentBSum
+
+-- | 'verifyBlock' given the block's receipts, as 'blockReceipts' builds them.
+-- TODO: If we add more verifications, refactor tuple into a proper data type
+verifyBlockWithReceipts ::
+  (HasStateDB m, HasSolidStorageDB m, MonadLogger m) =>
+  Block ->
+  ([TxRunResult], Maybe MP.StateRoot) ->
+  [Receipt] ->
+  BlockSummary ->
+  m [BlockVerificationFailureDetails]
+verifyBlockWithReceipts b@Block{blockBlockData = bh} (trrs, derivedSR) receiptsForRoot parentBSum = do
   validity <- checkValidity parentBSum b
   -- The same derivation the proposer used: from the fork, what governance's storage
   -- holds once the block's transactions have run (the state this node is on now),
@@ -292,14 +312,10 @@ verifyBlock b@Block{blockBlockData = bh} (trrs, derivedSR) parentBSum = do
       stakingActive = Conf.stakingActiveAt (networkConfig ethConf) (number bh)
       expectedVersion = if stakingActive then 3 else 2
       -- Receipts-root check: post-fork, every node must arrive at the same
-      -- root from the executed transactions. Pre-fork, the header carries
-      -- the empty-trie sentinel and the check is skipped.
-      blockNum = number bh
-  receiptsForRoot <-
-    if isReceiptsRootForkActive blockNum
-      then traverse txRunResultToReceipt trrs
-      else pure []
-  let derivedReceiptsRoot = V.receiptsVerificationValue receiptsForRoot
+      -- root from the executed transactions. Pre-fork there are no receipts
+      -- ('blockReceipts'), so the root is the empty-trie sentinel the
+      -- header carries.
+      derivedReceiptsRoot = V.receiptsVerificationValue receiptsForRoot
       receiptsRootCheck =
         if derivedReceiptsRoot == receiptsRoot bh
           then Nothing
