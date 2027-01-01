@@ -69,6 +69,7 @@ These flags are handled by `strato-up` itself and are not passed to `strato-setu
 | `--sqlDiff` | `true` | Write account state and storage to the SQL database. |
 | `--disableSqlIndexing` | `false` | Skip constructing SQL indexing messages in vm-runner, including state diffs, pending transactions, balance/nonce updates and receipt indexing payloads. Keep blocks and best-block updates for Redis. |
 | `--disableCirrusIndexing` | `false` | Skip constructing Cirrus actions and code-collection messages in vm-runner. Keep transaction results. |
+| `--shadowConsensusFromState` | `false` | Passed on to vm-runner. Before the consensus-from-state fork, once staking is active, also read governance's validators and weights after every block and log a warning wherever they would have given a different validator set or weights than the block's events. Only helium blocks 250,000 to 1,199,999 and forktest blocks below 10,000 are affected. It costs 1 + 2n governance storage reads per block (n validators) and changes nothing that is written to the chain. |
 
 For how the consensus settings are used, see [Consensus](../platform/consensus.md).
 

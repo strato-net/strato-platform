@@ -20,6 +20,7 @@ import Blockchain.Strato.Model.Validator (Validator (..))
 import Blockchain.EthConf (ethConf)
 import qualified Blockchain.EthConf.Model as Conf
 import Blockchain.Forks (isConsensusFromStateForkActive)
+import Blockchain.VMOptions (flags_shadowConsensusFromState)
 import SolidVM.Model.Delta
 import SolidVM.Model.Event
 import SolidVM.Model.Storable (BasicValue (..), StoragePath (..), StoragePathPiece (..))
@@ -458,11 +459,15 @@ consensusDeltasFromHeld inForce inForceStakes held =
 -- added up from the transactions' events. Proposer and verifier both come
 -- through here, which is what keeps them on the same rule at the same block.
 --
--- Before the fork, once staking is active, the state is read as well and
--- compared: a block where the two derivations would leave the consensus layer
--- with a different set or different weights is logged (see 'shadowMismatch').
--- Nothing else changes, so a node can run this for as long as it likes ahead of
--- the fork and report every block the fork would have decided differently.
+-- Before the fork, once staking is active, a node started with
+-- @--shadowConsensusFromState@ reads the state as well and compares: a block
+-- where the two derivations would leave the consensus layer with a different
+-- set or different weights is logged (see 'shadowMismatch'). Nothing else
+-- changes, so a node can run this for as long as it likes ahead of the fork
+-- and report every block the fork would have decided differently. The flag is
+-- off by default: the comparison costs 1 + 2n governance reads per block (n
+-- validators), and on helium, whose fork is long past, it only re-reports the
+-- blocks 250,000 to 1,199,999 on every replay.
 blockConsensusDeltas ::
   (HasSolidStorageDB m, MonadLogger m) =>
   Integer ->
@@ -470,14 +475,54 @@ blockConsensusDeltas ::
   M.Map Validator Integer ->
   [TxRunResult] ->
   m (ValidatorDelta, StakeDelta)
-blockConsensusDeltas blockNum inForce inForceStakes trrs
-  | not (Conf.stakingActiveAt (Conf.networkConfig ethConf) blockNum) = pure fromEvents
-  | isConsensusFromStateForkActive blockNum = fromState
-  | otherwise = do
-      shadow <- fromState
-      mapM_ (logWarnNS "consensusFromState/shadow" . T.pack . (("block " ++ show blockNum ++ ": ") ++)) $
-        shadowMismatch inForce inForceStakes fromEvents shadow
-      pure fromEvents
+blockConsensusDeltas blockNum =
+  consensusDeltasBy source blockNum
+  where
+    -- the flag is only looked at before the fork, once staking is active
+    source =
+      consensusDeltaSource
+        (Conf.stakingActiveAt (Conf.networkConfig ethConf) blockNum)
+        (isConsensusFromStateForkActive blockNum)
+        flags_shadowConsensusFromState
+
+-- | Where a block's consensus changes come from (see 'blockConsensusDeltas').
+data ConsensusDeltaSource
+  = -- | Added up from the transactions' events.
+    DeltasFromEvents
+  | -- | Read from governance's storage.
+    DeltasFromState
+  | -- | Added up from the events, with the state read and compared as well.
+    DeltasFromEventsShadowed
+  deriving (Eq, Show)
+
+-- | Given whether staking is active, whether the consensus-from-state fork is,
+-- and whether the node was asked for the shadow comparison.
+consensusDeltaSource :: Bool -> Bool -> Bool -> ConsensusDeltaSource
+consensusDeltaSource stakingActive forkActive shadow
+  | not stakingActive = DeltasFromEvents
+  | forkActive = DeltasFromState
+  | shadow = DeltasFromEventsShadowed
+  | otherwise = DeltasFromEvents
+
+-- | 'blockConsensusDeltas' with the source already chosen. Only
+-- 'DeltasFromState' and 'DeltasFromEventsShadowed' read storage, and the
+-- shadowed source returns exactly what 'DeltasFromEvents' does.
+consensusDeltasBy ::
+  (HasSolidStorageDB m, MonadLogger m) =>
+  ConsensusDeltaSource ->
+  Integer ->
+  S.Set Validator ->
+  M.Map Validator Integer ->
+  [TxRunResult] ->
+  m (ValidatorDelta, StakeDelta)
+consensusDeltasBy source blockNum inForce inForceStakes trrs = case source of
+  DeltasFromEvents -> pure fromEvents
+  DeltasFromState -> fromState
+  DeltasFromEventsShadowed -> do
+    shadow <- fromState
+    mapM_ (logWarnNS "consensusFromState/shadow" . T.pack . (("block " ++ show blockNum ++ ": ") ++)) $
+      shadowMismatch inForce inForceStakes fromEvents shadow
+    pure fromEvents
   where
     fromEvents = (getDeltasFromResults trrs, getStakeDeltasFromResults trrs)
     fromState = do
@@ -513,6 +558,18 @@ shadowMismatch inForce inForceStakes fromEvents fromState
     describe (set', stakes') =
       show (S.size set') ++ " validators " ++ show (map format $ S.toAscList set')
         ++ ", weights " ++ show [(format v, w) | (v, w) <- M.toAscList stakes']
+
+-- | The receipts a block's header commits to, given whether the receipts-root
+-- fork is active at the block: one per transaction, in order, from the fork,
+-- and none before it (the header then carries the empty-trie root).
+--
+-- Building them walks every event arg of every transaction, so the node does
+-- it once per block: the receipts-root check and the indexer's @RanBlock@
+-- payload both read the list 'BlockChain.addBlock' builds here.
+blockReceipts :: MonadIO m => Bool -> [TxRunResult] -> m [Receipt]
+blockReceipts receiptsRootForkActive trrs
+  | receiptsRootForkActive = traverse txRunResultToReceipt trrs
+  | otherwise = pure []
 
 -- | Convert a 'TxRunResult' to its canonical 'Receipt' for inclusion in the
 -- receipts trie (Phase 0 spec §6.2). Mirrors the gas/status accounting in

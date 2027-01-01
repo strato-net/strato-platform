@@ -113,6 +113,7 @@ defineFlag "sqlDiff" (True :: Bool) "Update account state and storage in SQL DB 
 defineFlag "diffPublish" (True :: Bool) "Publish state changes to streaming for indexer"
 defineFlag "disableSqlIndexing" (False :: Bool) "Skip VM SQL indexing messages; keep blocks and best-block updates for Redis"
 defineFlag "disableCirrusIndexing" (False :: Bool) "Skip VM Cirrus indexing messages; keep transaction results"
+defineFlag "shadowConsensusFromState" (False :: Bool) "Start vm-runner with --shadowConsensusFromState: before the consensus-from-state fork, warn on every block where governance state and the block's events give different validators or weights (helium 250000-1199999, forktest below 10000). Costs governance reads on every such block"
 
 -- Kafka log retention flags (defaults match Kafka's own defaults / the current
 -- generated config, so behavior is unchanged unless overridden). Nodes whose

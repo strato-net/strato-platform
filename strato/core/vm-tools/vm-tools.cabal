@@ -124,12 +124,14 @@ test-suite contextm-test
     , blockapps-datadefs
     , blockapps-mpdbs
     , bytestring
+    , common-log
     , composable-monads-base
     , containers
     , ethereum-rlp
     , hflags
     , hspec
     , monad-alter
+    , mtl
     , ordered-containers
     , quickcheck-instances
     , solid-vm-model
