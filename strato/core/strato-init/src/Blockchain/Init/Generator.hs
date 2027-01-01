@@ -16,7 +16,7 @@ import Blockchain.Init.DockerCompose
 import Blockchain.Init.EthConf
 import qualified Blockchain.EthConf.Model as EC
 import Blockchain.Init.LocalAuth (setupLocalAuthSecrets)
-import Blockchain.Init.Options (flags_ingressListen, flags_ingressPort, flags_jsonrpc, flags_localAuth, flags_httpPort, flags_monitoring, flags_password, flags_pghost, flags_pguser, flags_regenerate, flags_sslDir, flags_validatorBehavior, flags_vmQuery, flags_writer, flags_disableSqlIndexing, flags_disableCirrusIndexing, flags_syncFromFile)
+import Blockchain.Init.Options (flags_ingressListen, flags_ingressPort, flags_jsonrpc, flags_localAuth, flags_httpPort, flags_monitoring, flags_password, flags_pghost, flags_pguser, flags_regenerate, flags_sslDir, flags_validatorBehavior, flags_vmQuery, flags_writer, flags_disableSqlIndexing, flags_disableCirrusIndexing, flags_shadowConsensusFromState, flags_syncFromFile)
 import Blockchain.Init.Role
 import Blockchain.Init.RtsFlags
 import Control.Monad.Composable.Streaming.DockerConfig (brokerVolumeDirs)
@@ -140,6 +140,7 @@ createCommandsFile role = do
       , "vm-runner " ++ vmRunnerRts
           ++ (if flags_disableSqlIndexing then " --disableSqlIndexing" else "")
           ++ (if flags_disableCirrusIndexing then " --disableCirrusIndexing" else "")
+          ++ (if flags_shadowConsensusFromState then " --shadowConsensusFromState" else "")
           -- A validator keeps no account state in SQL: not the state mirror
           -- (sqlDiff, off through roleRunsCirrus in ethconf) and not the
           -- balance and nonce updates the VM publishes in its place.

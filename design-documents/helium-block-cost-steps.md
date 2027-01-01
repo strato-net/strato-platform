@@ -226,10 +226,11 @@ payload are unchanged, so there is no fork height and no upgrade order.
    evaluation gives what two did.
 2. **Shadow derivation behind a flag.** The pre-fork comparison now runs only
    with `--shadowConsensusFromState` (vm-runner, default off;
-   `strato/core/vm-tools/src/Blockchain/VMOptions.hs`). Off, the pre-fork
-   branch returns the events-derived changes with no storage read. On, it
-   behaves exactly as before. The returned changes are the same either way,
-   and the post-fork branch is untouched. The choice lives in
+   `strato/core/vm-tools/src/Blockchain/VMOptions.hs`; `strato-up` and
+   `strato-setup` take it and add it to vm-runner's command line). Off, the
+   pre-fork branch returns the events-derived changes with no storage read.
+   On, it behaves exactly as before. The returned changes are the same either
+   way, and the post-fork branch is untouched. The choice lives in
    `consensusDeltaSource` / `consensusDeltasBy` (`Transactions.hs:500`,
    `:510`).
 
@@ -247,8 +248,9 @@ Step 1 is, as far as the code shows, workload: blocks from about 300k carry
 more execution and more storage writes, plus two per-block costs that are now
 gone. Step 2 is mostly the fee contract that activates at 900,000: from then
 on every transaction pays through a FeeRouter that makes a dozen to twenty or
-more internal calls, and that is fixed by chain history. The 950k Other-tx spike is a separate,
-transient workload. All three workload claims wait on the measurements below.
+more internal calls, and that is fixed by chain history. The 950k Other-tx
+spike is a separate, transient workload. All three workload claims wait on the
+measurements below.
 
 ## How to confirm
 
